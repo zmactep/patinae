@@ -10,6 +10,7 @@
 pub mod align;
 pub mod dss;
 pub mod linalg;
+pub mod morph;
 pub mod surface;
 pub mod symmetry;
 

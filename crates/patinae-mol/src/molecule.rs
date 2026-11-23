@@ -453,6 +453,74 @@ impl ObjectMolecule {
         self.bonds.len()
     }
 
+    /// Copies selected atoms in order and retains bonds with both endpoints selected.
+    pub(crate) fn copy_topology(&self, indices: &[AtomIndex], name: &str) -> MolResult<Self> {
+        if indices.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(MolError::InvalidFragmentOrder);
+        }
+        if let Some(last) = indices.last().filter(|i| i.as_usize() >= self.atom_count()) {
+            return Err(MolError::atom_out_of_bounds(
+                last.as_u32(),
+                self.atom_count(),
+            ));
+        }
+
+        let mut result = ObjectMolecule::with_capacity(name, indices.len(), 0);
+        let mut remap = ahash::AHashMap::with_capacity(indices.len());
+        for &index in indices {
+            let mut atom = self.atoms_slice()[index.as_usize()].clone();
+            atom.state.bonded = false;
+            remap.insert(index, result.add_atom(atom));
+        }
+        for bond in self.bonds() {
+            if let (Some(&a), Some(&b)) = (remap.get(&bond.atom1), remap.get(&bond.atom2)) {
+                if let Some(index) = result.add_bond_unchecked(a, b, bond.order) {
+                    let copy = result.get_bond_mut(index).expect("just inserted bond");
+                    copy.stereo = bond.stereo;
+                    copy.symop = bond.symop;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Copy a fragment and its coordinates in one state or all states.
+    ///
+    /// Atoms without coordinates in a copied state are placed at the origin,
+    /// as in the create and extract commands. Indices follow selection order.
+    ///
+    /// # Errors
+    /// Returns an error if indices are out of bounds or not strictly increasing.
+    pub fn copy_fragment(
+        &self,
+        indices: &[AtomIndex],
+        name: &str,
+        state: Option<usize>,
+    ) -> MolResult<Self> {
+        let mut result = self.copy_topology(indices, name)?;
+        let states = match state {
+            Some(i) => self
+                .coord_sets
+                .get(i)
+                .map(std::slice::from_ref)
+                .unwrap_or_default(),
+            None => self.coord_sets.as_slice(),
+        };
+        for coords in states {
+            let values = indices
+                .iter()
+                .flat_map(|&atom| {
+                    coords
+                        .get_atom_coord(atom)
+                        .map_or([0.; 3], |p| [p.x, p.y, p.z])
+                })
+                .collect();
+            result.add_coord_set(CoordSet::from_coords(values));
+        }
+        result.classify_atoms();
+        Ok(result)
+    }
+
     /// Iterate over all bonds
     pub fn bonds(&self) -> impl Iterator<Item = &Bond> {
         self.bonds.iter()
@@ -1193,6 +1261,41 @@ mod tests {
         mol.add_coord_set(cs);
 
         mol
+    }
+
+    #[test]
+    fn fragment_remaps_bonds_and_copies_only_the_requested_states() {
+        let mut water = create_water();
+        let atoms = [AtomIndex(0), AtomIndex(2)];
+        let bond = water.find_bond(atoms[0], atoms[1]).unwrap();
+        water.get_bond_mut(bond).unwrap().stereo = crate::BondStereo::Up;
+        let mut sparse = CoordSet::default();
+        sparse.add_coord(atoms[1], Vec3::new(4., 5., 6.));
+        water.add_coord_set(sparse);
+
+        let all = water.copy_fragment(&atoms, "fragment", None).unwrap();
+        assert_eq!(
+            (all.atom_count(), all.bond_count(), all.state_count()),
+            (2, 1, 2)
+        );
+        let bond = all.find_bond(AtomIndex(0), AtomIndex(1)).unwrap();
+        assert_eq!(all.get_bond(bond).unwrap().stereo, crate::BondStereo::Up);
+        let single = water.copy_fragment(&atoms, "frame", Some(1)).unwrap();
+        assert_eq!(single.state_count(), 1);
+        assert_eq!(
+            single.get_coord(AtomIndex(0), 0),
+            Some(Vec3::new(0., 0., 0.))
+        );
+        assert_eq!(
+            single.get_coord(AtomIndex(1), 0),
+            Some(Vec3::new(4., 5., 6.))
+        );
+        assert!(water
+            .copy_fragment(&[atoms[1], atoms[1]], "duplicate", None)
+            .is_err());
+        assert!(water
+            .copy_fragment(&[AtomIndex(3)], "missing", None)
+            .is_err());
     }
 
     #[test]

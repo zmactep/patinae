@@ -108,6 +108,16 @@ pub fn select_with_context(
 pub(crate) fn visit_selected_instances(
     viewer: &dyn ViewerLike,
     selection: &str,
+    visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
+) -> CmdResult {
+    visit_selected_instances_at_state(viewer, selection, None, visit)
+}
+
+/// Evaluate at an explicit coordinate state without changing the displayed frame.
+pub(crate) fn visit_selected_instances_at_state(
+    viewer: &dyn ViewerLike,
+    selection: &str,
+    state: Option<usize>,
     mut visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
 ) -> CmdResult {
     // Gather all molecules from the registry
@@ -155,9 +165,29 @@ pub(crate) fn visit_selected_instances(
         }
     };
 
+    // Only refresh names reachable from this expression in the requested state.
+    let mut named = Vec::new();
+    let mut visited = ahash::AHashSet::new();
+    let mut pending = parsed_expr
+        .selection_references()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(entry) = viewer.selections().get(&name) {
+            if let Ok(ast) = patinae_select::parse(&entry.expression) {
+                pending.extend(ast.selection_references().into_iter().map(str::to_owned));
+                named.push((name, ast));
+            }
+        }
+    }
     let recent_aliases = parsed_expr
         .selection_references()
         .into_iter()
+        .chain(named.iter().flat_map(|(_, ast)| ast.selection_references()))
         .filter(|name| is_recent_atom_alias(name))
         .collect::<Vec<_>>();
     let recent_atoms = if recent_aliases.is_empty() {
@@ -200,39 +230,29 @@ pub(crate) fn visit_selected_instances(
         return Ok(());
     }
 
-    let labels_by_source = if parsed_expr.uses_atom_labels() {
-        let mut labels =
-            ahash::AHashMap::<&str, Vec<(patinae_mol::AtomIndex, Option<u32>, &str)>>::new();
-        for label_name in viewer.objects().names() {
-            let Some(label_object) = viewer.objects().get_label(label_name) else {
-                continue;
-            };
-            for entity in label_object.entities() {
-                let anchor = entity.anchor();
-                if !anchor.is_orphaned() {
-                    labels.entry(&anchor.object_name).or_default().push((
-                        anchor.atom_index,
-                        anchor.instance,
-                        entity.text(),
-                    ));
+    let labels_by_source =
+        if parsed_expr.uses_atom_labels() || named.iter().any(|(_, ast)| ast.uses_atom_labels()) {
+            let mut labels =
+                ahash::AHashMap::<&str, Vec<(patinae_mol::AtomIndex, Option<u32>, &str)>>::new();
+            for label_name in viewer.objects().names() {
+                let Some(label_object) = viewer.objects().get_label(label_name) else {
+                    continue;
+                };
+                for entity in label_object.entities() {
+                    let anchor = entity.anchor();
+                    if !anchor.is_orphaned() {
+                        labels.entry(&anchor.object_name).or_default().push((
+                            anchor.atom_index,
+                            anchor.instance,
+                            entity.text(),
+                        ));
+                    }
                 }
             }
-        }
-        labels
-    } else {
-        ahash::AHashMap::new()
-    };
-
-    // Parse stored expressions once, not once per object or copy.
-    let named = viewer
-        .selections()
-        .iter()
-        .filter_map(|(name, entry)| {
-            patinae_select::parse(&entry.expression)
-                .ok()
-                .map(|ast| (name.clone(), ast))
-        })
-        .collect::<Vec<_>>();
+            labels
+        } else {
+            ahash::AHashMap::new()
+        };
 
     let options = SelectionOptions {
         ignore_case: viewer.settings().behavior.ignore_case,
@@ -268,7 +288,7 @@ pub(crate) fn visit_selected_instances(
         for instance in copies {
             let mut ctx = viewer.selections().build_eval_context(
                 mol,
-                mol_obj.display_state(),
+                state.unwrap_or_else(|| mol_obj.display_state()),
                 obj_name,
                 &object_names,
                 options,
@@ -295,7 +315,7 @@ pub(crate) fn visit_selected_instances(
                     }
                 }
             }
-            ctx.resolve_instance_selections(&named)
+            ctx.resolve_named_expressions(&named, state.is_some())
                 .map_err(|error| CmdError::selection(error.to_string()))?;
             let selected = match patinae_select::evaluate(&parsed_expr, &ctx) {
                 Ok(result) => result,

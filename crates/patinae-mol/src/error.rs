@@ -11,6 +11,10 @@ pub enum MolError {
     #[error("Atom index {0} is out of bounds (max: {1})")]
     AtomIndexOutOfBounds(u32, usize),
 
+    /// Fragment indices must follow the source atom order.
+    #[error("Expected distinct atom indices in ascending order")]
+    InvalidFragmentOrder,
+
     /// Bond index is out of bounds
     #[error("Bond index {0} is out of bounds (max: {1})")]
     BondIndexOutOfBounds(u32, usize),

@@ -180,7 +180,8 @@ impl SymOp {
     /// Check if this is the identity operation
     #[inline]
     pub fn is_identity(&self) -> bool {
-        self.op == 0 && self.tx == 0 && self.ty == 0 && self.tz == 0
+        // Unspecified (0) and the explicit PDB identity (1_555) act alike.
+        self.op <= 1 && self.tx == 0 && self.ty == 0 && self.tz == 0
     }
 
     /// Create from PDB-style symmetry string (e.g., "1_555")
@@ -366,6 +367,10 @@ mod tests {
     #[test]
     fn test_symop() {
         let symop = SymOp::from_pdb_string("1_555").unwrap();
+        assert!(SymOp::IDENTITY.is_identity());
+        assert!(symop.is_identity());
+        assert!(!SymOp::from_pdb_string("2_555").unwrap().is_identity());
+        assert!(!SymOp::from_pdb_string("1_655").unwrap().is_identity());
         assert_eq!(symop.op, 1);
         assert_eq!(symop.tx, 0);
         assert_eq!(symop.ty, 0);

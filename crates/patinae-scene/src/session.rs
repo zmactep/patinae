@@ -251,6 +251,7 @@ impl<'de> Deserialize<'de> for Session {
             highlight_state: HighlightState::new(),
             hover_target: None,
         };
+        session.refresh_movie_state_count();
         session.reconcile_recent_atoms();
         Ok(session)
     }

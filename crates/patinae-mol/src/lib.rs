@@ -55,6 +55,7 @@ mod index;
 pub mod instancing;
 mod iterator;
 mod molecule;
+pub mod morph;
 mod residue;
 mod secondary;
 mod serde_atoms;

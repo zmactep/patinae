@@ -40,7 +40,16 @@ impl MoleculeObject {
 
     /// Resolves a source atom in a particular copy, in object-local coordinates.
     pub fn instance_coord(&self, atom: AtomIndex, instance: Option<u32>) -> Option<Vec3> {
-        let point = self.display_coord(atom)?;
+        self.instance_coord_at(atom, instance, self.display_state)
+    }
+
+    fn instance_coord_at(
+        &self,
+        atom: AtomIndex,
+        instance: Option<u32>,
+        state: usize,
+    ) -> Option<Vec3> {
+        let point = self.molecule.get_coord(atom, state)?;
         match (&self.state.instances, instance) {
             (None, None) => Some(point),
             (Some(table), Some(copy))
@@ -57,7 +66,17 @@ impl MoleculeObject {
 
     /// Resolves a source atom and optional copy into world coordinates.
     pub fn instance_world_coord(&self, atom: AtomIndex, instance: Option<u32>) -> Option<Vec3> {
-        let point = self.instance_coord(atom, instance)?;
+        self.instance_world_coord_at(atom, instance, self.display_state)
+    }
+
+    /// Resolves an atom's world coordinates in a specified zero-based state.
+    pub fn instance_world_coord_at(
+        &self,
+        atom: AtomIndex,
+        instance: Option<u32>,
+        state: usize,
+    ) -> Option<Vec3> {
+        let point = self.instance_coord_at(atom, instance, state)?;
         let world =
             self.state.transform.clone() * lin_alg::f32::Vec4::new(point.x, point.y, point.z, 1.0);
         Some(Vec3::new(world.x, world.y, world.z))

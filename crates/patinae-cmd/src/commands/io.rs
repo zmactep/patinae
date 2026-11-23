@@ -1731,8 +1731,7 @@ fn save_to(
             let mol_obj = ctx.viewer.objects().get_molecule(name)?;
             Some(extract_molecule(mol_obj.molecule(), sel, name, state_idx))
         })
-        .filter(|m| m.atom_count() > 0)
-        .collect();
+        .collect::<CmdResult<_>>()?;
 
     if filtered.is_empty() {
         return Err(CmdError::execution(

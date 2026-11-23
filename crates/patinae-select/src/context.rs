@@ -241,11 +241,21 @@ impl<'a> EvalContext<'a> {
         &mut self,
         expressions: &[(String, crate::SelectionExpr)],
     ) -> Result<(), crate::EvalError> {
+        self.resolve_named_expressions(expressions, false)
+    }
+
+    /// Refreshes named expressions for an explicit state or assembly instance.
+    pub fn resolve_named_expressions(
+        &mut self,
+        expressions: &[(String, crate::SelectionExpr)],
+        explicit_state: bool,
+    ) -> Result<(), crate::EvalError> {
         let mut sensitive = std::collections::BTreeSet::new();
         loop {
             let before = sensitive.len();
             for (name, expression) in expressions {
-                if expression.uses_instances()
+                if explicit_state
+                    || expression.uses_instances()
                     || expression
                         .selection_references()
                         .iter()

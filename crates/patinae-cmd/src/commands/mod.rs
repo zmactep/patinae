@@ -10,6 +10,7 @@ pub mod display;
 pub mod io;
 pub mod map;
 pub mod measuring;
+mod morph;
 pub mod movie;
 pub mod objects;
 pub mod picking;
@@ -41,6 +42,7 @@ pub fn register_all(registry: &mut CommandRegistry) {
 
     // Object commands
     objects::register(registry);
+    morph::register(registry);
 
     // Settings commands
     settings::register(registry);

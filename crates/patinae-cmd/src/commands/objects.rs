@@ -323,7 +323,7 @@ impl Command for CreateCommand {
             let src_mol = mol_obj.molecule();
 
             (
-                extract_molecule(src_mol, &sel_result, name, state_opt),
+                extract_molecule(src_mol, &sel_result, name, state_opt)?,
                 mol_obj.visible_reps(),
             )
         };
@@ -354,57 +354,9 @@ pub(crate) fn extract_molecule(
     selection: &patinae_select::SelectionResult,
     name: &str,
     source_state: Option<usize>,
-) -> ObjectMolecule {
-    use std::collections::HashMap;
-
-    let selected_indices: Vec<AtomIndex> = selection.indices().collect();
-    let mut new_mol = ObjectMolecule::with_capacity(name, selected_indices.len(), 0);
-
-    // Build old→new atom index mapping and copy atoms
-    let mut index_map: HashMap<u32, AtomIndex> = HashMap::new();
-    for &old_idx in &selected_indices {
-        let atom = src.get_atom(old_idx).unwrap().clone();
-        let new_idx = new_mol.add_atom(atom);
-        index_map.insert(old_idx.0, new_idx);
-    }
-
-    // Copy bonds where both endpoints are selected
-    for bond in src.bonds() {
-        if let (Some(&new_a1), Some(&new_a2)) =
-            (index_map.get(&bond.atom1.0), index_map.get(&bond.atom2.0))
-        {
-            let _ = new_mol.add_bond(new_a1, new_a2, bond.order);
-        }
-    }
-
-    // Determine which states to copy
-    let states: Vec<usize> = match source_state {
-        Some(s) => vec![s],
-        None => (0..src.state_count()).collect(),
-    };
-
-    // Copy coordinate sets (extract coords for selected atoms only)
-    for state in states {
-        if let Some(cs) = src.get_coord_set(state) {
-            let mut coords = Vec::with_capacity(selected_indices.len() * 3);
-            for &old_idx in &selected_indices {
-                if let Some(v) = cs.get_atom_coord(old_idx) {
-                    coords.push(v.x);
-                    coords.push(v.y);
-                    coords.push(v.z);
-                } else {
-                    coords.extend_from_slice(&[0.0, 0.0, 0.0]);
-                }
-            }
-            let new_cs = patinae_mol::CoordSet::from_coords(coords);
-            new_mol.add_coord_set(new_cs);
-        }
-    }
-
-    // Classify atoms (protein, nucleic, etc.)
-    new_mol.classify_atoms();
-
-    new_mol
+) -> CmdResult<ObjectMolecule> {
+    src.copy_fragment(&selection.indices().collect::<Vec<_>>(), name, source_state)
+        .map_err(|e| CmdError::execution(e.to_string()))
 }
 
 // ============================================================================
@@ -488,7 +440,7 @@ impl Command for CopyCommand {
                 .get_molecule(&src_name)
                 .ok_or_else(|| CmdError::object_not_found(src_name.clone()))?;
             (
-                extract_molecule(mol_obj.molecule(), &sel_result, target, None),
+                extract_molecule(mol_obj.molecule(), &sel_result, target, None)?,
                 mol_obj.visible_reps(),
             )
         };
@@ -1049,10 +1001,10 @@ impl Command for SplitStatesCommand {
             let mols: Vec<(String, ObjectMolecule)> = (first..last)
                 .map(|state_idx| {
                     let name = format!("{}{:04}", prefix, state_idx + 1);
-                    let mol = extract_molecule(src_mol, &all_sel, &name, Some(state_idx));
-                    (name, mol)
+                    let mol = extract_molecule(src_mol, &all_sel, &name, Some(state_idx))?;
+                    Ok((name, mol))
                 })
-                .collect();
+                .collect::<CmdResult<_>>()?;
             (mols, reps)
         };
 
@@ -1330,8 +1282,10 @@ impl Command for ExtractCommand {
                 .ok_or_else(|| CmdError::object_not_found(src_name.clone()))?;
             let src_mol = mol_obj.molecule();
 
-            let new_mol = extract_molecule(src_mol, &sel_result, name, state_opt);
             let remove_indices: Vec<AtomIndex> = sel_result.indices().collect();
+            let new_mol = src_mol
+                .copy_fragment(&remove_indices, name, state_opt)
+                .map_err(|e| CmdError::execution(e.to_string()))?;
             (new_mol, remove_indices)
         };
 

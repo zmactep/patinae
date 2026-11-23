@@ -98,7 +98,7 @@ polymer and not solvent
 
 **Commands:** interactive verbs with completion and scriptability, including
 `load`, `fetch`, `show`, `hide`, `color`, `select`, `zoom`, `center`, `orient`,
-`png`, `ray`, `align`, `cealign`, `symexp`, `biounit`, `materialize`, `isomesh`, `isosurface`, and
+`png`, `ray`, `align`, `cealign`, `morph`, `symexp`, `biounit`, `materialize`, `isomesh`, `isosurface`, and
 `isodot`.
 
 **Biological assemblies:** `biounit` reads assembly definitions retained from
