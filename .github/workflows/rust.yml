@@ -73,6 +73,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Check desktop GUI
         run: cargo clippy --locked -p patinae --all-targets -- -D warnings
+      - name: Check native headless-only build
+        run: cargo check --locked -p patinae --no-default-features --features headless
       - name: Test GUI event dispatch
         if: ${{ !cancelled() }}
         run: cargo test --locked -p patinae --bin patinae app::events::tests -- --test-threads=1
@@ -123,6 +125,18 @@ jobs:
       - name: Test dynamic plugin ABI
         if: ${{ !cancelled() }}
         run: make test-abi
+
+      - name: Exercise native headless rendering with a Vulkan adapter
+        env:
+          PATINAE_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          cargo build --locked -p patinae -p raytracer-plugin -p ipc-plugin --no-default-features --features patinae/headless
+          mkdir -p target/debug/plugins
+          cp target/debug/libraytracer_plugin.so target/debug/libipc_plugin.so target/debug/plugins/
+          cargo test --locked -p patinae --no-default-features --features headless gpu_oom_recovery -- --ignored
+          scripts/test-headless.sh target/debug/patinae
+          python3 scripts/test-headless-ipc.py target/debug/patinae
 
   bindings:
     name: Web and Python bindings

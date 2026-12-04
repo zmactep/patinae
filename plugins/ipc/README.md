@@ -25,7 +25,9 @@ and alternative installation directories.
 Set `PATINAE_IPC_SOCKET` before starting Patinae. Without it, the plugin loads
 but leaves the server disabled. Use a short socket path with an existing parent
 directory and a separate path for each application instance. A bind failure is
-reported in the startup log.
+reported in the startup log. Use `patinae --headless` with the same socket environment
+to serve a persistent display-free session. This mode requires a successful bind.
+Startup preserves occupied paths, including sockets left by a killed process.
 
 ## Protocol quick start
 
@@ -97,9 +99,11 @@ An invocation produces a `CallbackRequest` carrying `id`, `task_id`, `name`, and
 and handles `CallbackCancel` for cooperative cancellation. Commands issued from
 a callback can carry its task ID as `parent_id`.
 
-See [protocol.rs](src/protocol.rs) for the complete request/response schema and
-[handler.rs](src/handler.rs) for routing. The [Python package](../../python/README.md)
-contains the external scripting interface that uses this integration.
+See [protocol.rs](src/protocol.rs) for the request/response schema and
+[handler.rs](src/handler.rs) for routing. For a working Python client using
+the standard library, see the [headless IPC test](../../scripts/test-headless-ipc.py).
+It connects, submits commands, waits for a task after reconnecting, and shuts
+down the host.
 
 ## Limits and troubleshooting
 

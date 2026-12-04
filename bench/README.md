@@ -133,3 +133,36 @@ render paths. Moving synchronous load/DSS work into a cancellable background
 task changes command execution, data ownership, and UI completion flow, so it is
 separate architecture work. Existing async fetch paths are task-based with a
 timeout, and the Python worker already has cancellation-style plumbing.
+
+### Native batch wall time
+
+For an end-to-end comparison, build the default release binary and install
+its matching raytracer. Use the same GPU and binary for both runs. The
+following public PDB example includes loading, raster capture, two ray
+captures, readback and PNG encoding. Run it in a scratch directory.
+
+```sh
+curl -fLO https://files.rcsb.org/download/1FSD.cif
+cat > batch.pml <<'PML'
+load 1FSD.cif, sample
+hide everything
+show cartoon, sample
+orient sample
+png raster.png, 1024, 768
+ray 1024, 768, 2
+png front.png
+turn y, 30
+ray 1024, 768, 2
+png side.png
+PML
+cp batch.pml desktop.pml
+echo quit >> desktop.pml
+time patinae --headless batch.pml
+time patinae desktop.pml
+```
+
+Warm the driver cache once, alternate launch order and take the median of
+several runs. Keep the desktop display type and adapter in the report.
+`PATINAE_RT_PROFILE=1` records raytracer timings separately from whole-process
+wall time. For a persistent host, send `Execute` with `run batch.pml` and time
+through the terminal `WaitTask` reply. This excludes process startup.

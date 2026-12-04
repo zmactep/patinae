@@ -157,6 +157,73 @@ panels, mouse picking, native file workflows, and a GPU viewport.
 See [Renderer Memory Profiles](docs/render-memory-profiles.md) for GPU memory
 profiles and configuration.
 
+### Native headless rendering
+
+Native execution requires a hardware adapter by default. For headless testing
+on a CPU Vulkan driver, explicitly set `PATINAE_ALLOW_SOFTWARE_GPU=1`.
+
+Run a PML script without opening a window. The default build supports both
+desktop and headless execution. To build the headless-only executable and raytracer:
+
+```sh
+cargo build --release --locked -p patinae --no-default-features --features headless
+cargo build --release --locked -p raytracer-plugin
+```
+
+Install the matching raytracer using the [native plugin instructions](plugins/README.md),
+then run `patinae --headless batch.pml`. For a desktop-only build, use
+`--no-default-features --features gui`. A batch reuses one native GPU device
+across its commands. Relative structure and output paths use the working
+directory. The logical viewport defaults to 1024 × 768. The system theme uses
+the dark palette without a window. Set the same theme or explicit `bg_color`
+in both modes when comparing captures.
+
+```pml
+load protein.cif, sample
+show cartoon, sample
+orient sample
+png raster.png, 1920, 1080
+ray 1920, 1080, 2
+png front.png
+turn y, 90
+ray 1920, 1080, 2
+png side.png
+```
+
+Native PNG output omits viewport annotation text, including atom names and
+measurement labels, in both desktop and headless mode.
+
+For movie exports, select each frame explicitly (for example, `frame 3`)
+before capturing it. Headless mode has no playback clock.
+
+Batch mode waits for the script and its child tasks. Let the script end at EOF.
+A script failure or an interrupting `quit` returns a nonzero exit status.
+Files written by earlier commands are retained. With the matching
+[embedded Python plugin](plugins/python/README.md) installed, `run child.py`
+and `patinae --headless script.py` use the same host. On Linux, if importing a
+CPython extension reports an undefined Python symbol, preload the shared
+`libpython` linked by the plugin when launching the batch.
+
+To exercise both output paths, image invalidation and nested script failure, run
+`scripts/test-headless.sh /path/to/patinae` with the raytracer available.
+
+To keep the same scene and GPU alive between requests on Linux or macOS, install
+the [IPC plugin](plugins/ipc/README.md) and start the host without a script:
+
+```sh
+socket_dir=$(mktemp -d)
+PATINAE_IPC_SOCKET="$socket_dir/control.sock" patinae --headless
+```
+
+Connect with the existing IPC protocol, send `Execute` requests, and use
+`WaitTask` for returned task IDs. Reconnecting retains the scene. `Quit`
+replies with `Closing` and releases the listener. An occupied socket path or
+a missing IPC plugin causes startup to fail. A GPU memory exhaustion error fails
+the current command. The renderer prepares its recovery profile for the next
+request. A lost GPU device requires restarting the process. After a forced termination,
+use a fresh private directory or remove the old socket after confirming the
+previous process has stopped.
+
 ## Python And Notebooks
 
 The `patinae` Python package exposes a familiar command object for scripting,
