@@ -1,9 +1,9 @@
 //! IPC Protocol definitions
 //!
-//! Defines the messages exchanged between the GUI and external clients (like patinae-python).
+//! Defines the messages exchanged between the host and external clients (like patinae-python).
 //! The protocol is bidirectional:
-//! - Client → GUI: Send commands, register external commands, respond to callbacks
-//! - GUI → Client: Send responses, request callback execution for external commands
+//! - Client → host: Send commands, register external commands, respond to callbacks
+//! - host → Client: Send responses, request callback execution for external commands
 
 use patinae_plugin::tasks::{
     TaskCancelReply, TaskId, TaskListPage, TaskListRequest, TaskLookupError, TaskSnapshot,
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Version required before commands or executor messages are accepted.
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
-/// Message FROM client TO GUI
+/// Message FROM client TO host
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IpcRequest {
@@ -44,7 +44,7 @@ pub enum IpcRequest {
     },
 
     /// Register an external command (appears in autocomplete)
-    /// When invoked from GUI command line, sends CallbackRequest to client
+    /// When invoked from host command line, sends CallbackRequest to client
     RegisterCommand {
         /// Command name
         name: String,
@@ -62,7 +62,7 @@ pub enum IpcRequest {
         name: String,
     },
 
-    /// Response to a CallbackRequest from GUI
+    /// Response to a CallbackRequest from host
     /// Includes captured output from execution
     CallbackResponse {
         id: u64,
@@ -109,7 +109,7 @@ pub enum IpcRequest {
         protocol_version: u32,
     },
 
-    /// Close the GUI application
+    /// Close the host application
     Quit,
 
     /// Health check / keepalive
@@ -137,7 +137,7 @@ pub enum IpcRequest {
     },
 }
 
-/// Message FROM GUI TO client
+/// Message FROM host TO client
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IpcResponse {
@@ -198,8 +198,8 @@ pub enum IpcResponse {
         value: serde_json::Value,
     },
 
-    /// GUI requests client to execute an external command or script
-    /// Sent when user invokes a registered command from GUI command line
+    /// host requests client to execute an external command or script
+    /// Sent when user invokes a registered command from host command line
     CallbackRequest {
         task_id: TaskId,
         /// Request ID for matching responses
@@ -219,7 +219,7 @@ pub enum IpcResponse {
         id: u64,
     },
 
-    /// GUI is closing
+    /// host is closing
     Closing,
 }
 

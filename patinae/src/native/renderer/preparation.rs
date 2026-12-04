@@ -66,10 +66,10 @@ impl NativeRenderer {
         }
         let started = Instant::now();
         let adapter_info = device.adapter_info();
-        let info = Some(AdapterInfo {
+        let info = AdapterInfo {
             device_name: adapter_info.name.clone(),
             backend: format!("{:?}", adapter_info.backend),
-        });
+        };
         let memory_policy = crate::gpu_startup::memory_policy(
             &adapter_info,
             &device.limits(),

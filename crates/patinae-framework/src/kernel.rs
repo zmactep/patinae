@@ -105,7 +105,7 @@ impl AppKernel {
     /// Execute a command string.
     ///
     /// The command and its output are recorded in the [`OutputModel`].
-    /// `render_context` is supplied by the frontend (pass `None` for headless).
+    /// `render_context` is supplied by the frontend when GPU rendering is available.
     pub fn execute_command<'a>(
         &'a mut self,
         cmd: &str,

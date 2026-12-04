@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Slint-based GUI for Patinae"
+description = "Native desktop and headless application for Patinae"
 
 [[bin]]
 name = "patinae"

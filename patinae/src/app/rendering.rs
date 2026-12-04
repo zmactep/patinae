@@ -36,12 +36,10 @@ impl App {
         self.rendering.renderer = Some(renderer);
         self.mark_display_transition();
 
-        if let Some(info) = info {
-            log::info!("GPU: {} ({})", info.device_name, info.backend);
-            let vp = app.global::<ViewportState>();
-            vp.set_device_name(info.device_name.into());
-            vp.set_engine_name(info.backend.into());
-        }
+        log::info!("GPU: {} ({})", info.device_name, info.backend);
+        let vp = app.global::<ViewportState>();
+        vp.set_device_name(info.device_name.into());
+        vp.set_engine_name(info.backend.into());
 
         log::info!(
             "Viewport attached: {:.3} ms",

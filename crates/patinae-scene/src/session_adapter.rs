@@ -363,13 +363,6 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
             .map(|c| c.gpu_queue().as_ref())
     }
 
-    fn prepare_render(&mut self) {
-        // Per-frame rep prep happens on the host side (patinae's
-        // `state.sync()` already rebuilds dirty reps every frame). Commands
-        // that explicitly want a pre-upload (rare) can request a redraw via
-        // `request_redraw` and the host's next frame picks it up.
-    }
-
     fn capture_frame_png(
         &mut self,
         frame: usize,

@@ -48,9 +48,7 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     )
     .finish();
 
-    if let Some(info) = info {
-        log::info!("Headless adapter: {} ({})", info.device_name, info.backend);
-    }
+    log::info!("Headless adapter: {} ({})", info.device_name, info.backend);
     let mut kernel = AppKernel::new();
     kernel.resize(VIEWPORT.0, VIEWPORT.1);
     kernel.set_async_command_handler(Some(Box::new(crate::fetch::task_from_request)));
@@ -81,7 +79,6 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         .map(str::to_owned)
         .collect();
     let setting_names = patinae_settings::setting_names();
-    plugins.prepare_task_dispatch(&mut kernel);
     let root = if let Some(script) = script {
         let command = format!("run {}", serde_json::to_string(script)?);
         let receipt = kernel.execute_command(&command, false, Some(&mut renderer), VIEWPORT)?;

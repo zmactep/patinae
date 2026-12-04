@@ -172,11 +172,11 @@ pub(crate) struct PreparedViewport {
     state: patinae_render::PreparedRenderState,
     config: RenderConfig,
     wgpu_errors: WgpuErrorFlags,
-    info: Option<AdapterInfo>,
+    info: AdapterInfo,
 }
 
 impl PreparedViewport {
-    pub(crate) fn finish(self) -> (NativeRenderer, Option<AdapterInfo>) {
+    pub(crate) fn finish(self) -> (NativeRenderer, AdapterInfo) {
         (
             NativeRenderer::from_prepared(self.state.finish(), self.config, self.wgpu_errors),
             self.info,

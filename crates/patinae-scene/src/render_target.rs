@@ -1,9 +1,7 @@
 //! `CaptureRenderer` — abstract render-target trait used by `SessionAdapter`
 //! and the command kernel.
 //!
-//! Hosts plug in their own implementation: the interactive viewport uses
-//! `patinae_render::RenderState`, while headless callers can provide any
-//! renderer that can produce a PNG from the current scene state.
+//! The native desktop and headless hosts share a GPU renderer.
 
 use std::path::Path;
 use std::sync::Arc;

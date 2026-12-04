@@ -83,9 +83,6 @@ impl Command for RayCommand {
             .or_else(|| args.get_named_bool("quiet"))
             .unwrap_or(false);
 
-        // Ensure representations are built (mutable borrow, released immediately)
-        ctx.viewer.prepare_render();
-
         let ray_settings = read_ray_settings(
             |name, default| ctx.setting_bool(name, default),
             |name, default| ctx.setting_int(name, default),
@@ -102,7 +99,6 @@ impl Command for RayCommand {
 
         let start = Instant::now();
 
-        // Perform raytracing (handles borrow-checker dance internally)
         let output = raytrace_scene(
             ctx.viewer,
             &ray_settings,

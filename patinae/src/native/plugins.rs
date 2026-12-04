@@ -25,6 +25,7 @@ impl PluginPump<'_> {
     pub(crate) fn poll(&mut self, viewport_size: (u32, u32)) {
         // Drain ready acknowledgements without waiting for another host tick.
         // No wait or speculative polling: stop as soon as transport is empty.
+        self.plugins.prepare_task_dispatch(self.kernel);
         for pass in 0..self.kernel.tasks.config().batch_size {
             self.poll_plugins_once(viewport_size, pass == 0);
             self.plugins.prepare_task_dispatch(self.kernel);
@@ -39,7 +40,6 @@ impl PluginPump<'_> {
             return;
         }
 
-        self.plugins.prepare_task_dispatch(self.kernel);
         let scene_generation = scene_generation(self.kernel);
         {
             let gpu_device = self.renderer.as_ref().map(|r| r.gpu_device().as_ref());
