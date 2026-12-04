@@ -378,8 +378,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
         height: Option<u32>,
     ) -> Result<(), String> {
         self.session.record_untracked_access();
-        self.session.movie.goto_frame(frame);
-        self.session.sync_movie_frame();
+        self.movie_goto(frame);
         self.capture_png(path, width, height)
     }
 

@@ -113,6 +113,8 @@ impl From<patinae_cmd::OutputMessage> for OutputMessage {
 pub struct OutputModel {
     /// Output messages buffer (circular)
     pub buffer: VecDeque<OutputMessage>,
+    /// Optional terminal sink, called before the bounded history is updated.
+    pub on_message: Option<fn(&OutputMessage)>,
     /// Whether to auto-scroll output to bottom
     pub auto_scroll: bool,
     /// Monotonic generation bumped on output mutations.
@@ -130,6 +132,7 @@ impl OutputModel {
     pub fn new() -> Self {
         Self {
             buffer: VecDeque::with_capacity(MAX_OUTPUT_LINES),
+            on_message: None,
             auto_scroll: true,
             generation: 0,
         }
@@ -143,6 +146,9 @@ impl OutputModel {
 
     /// Add an output message to the buffer
     pub fn add(&mut self, message: OutputMessage) {
+        if let Some(sink) = self.on_message {
+            sink(&message);
+        }
         self.buffer.push_back(message);
         self.generation = self.generation.wrapping_add(1);
         // Trim if over capacity

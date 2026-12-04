@@ -839,7 +839,9 @@ pub trait ViewerLike {
 
     /// Sync the movie's current frame to all objects' display states and camera.
     fn sync_movie_to_objects(&mut self) {
-        self.session_mut().sync_movie_frame();
+        if self.session_mut().sync_movie_frame() {
+            self.clear_viewport_image();
+        }
     }
 
     /// Set frames per second

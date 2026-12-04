@@ -3,9 +3,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use patinae_cmd::tasks::TaskOutcomeStatus;
+use patinae_framework::model::output::{OutputKind, OutputMessage};
 use patinae_framework::{kernel::AppKernel, message::AppMessage};
 use patinae_plugin_host::{PluginDiscovery, PluginHost, PluginLoadSession};
-use patinae_settings::SettingEnum as _;
 
 use crate::native::{gpu, plugins::PluginPump, renderer::NativeRenderer};
 
@@ -59,6 +59,10 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     if let Ok(config) = &config {
         kernel.session.settings.ui.theme = config.theme;
     }
+    kernel.apply_headless_theme();
+    if script.is_some() {
+        kernel.output.on_message = Some(batch_output);
+    }
     let mut plugins = PluginHost::new();
     let mut loading = PluginLoadSession::discover(discovery.with_config(config))?;
     while !loading.finished() {
@@ -93,16 +97,7 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         }
         None
     };
-    let mut active_theme = None;
     loop {
-        let theme = kernel.session.settings.ui.theme;
-        if active_theme != Some(theme) {
-            // With no native window, System uses the desktop's dark fallback.
-            kernel.session.palette = patinae_color::ThemedPalette::by_name(theme.name());
-            let bg = kernel.session.palette.viewport_bg;
-            kernel.sync_clear_color(bg.to_array());
-            active_theme = Some(theme);
-        }
         PluginPump {
             kernel: &mut kernel,
             plugins: &mut plugins,
@@ -137,5 +132,13 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
             let idle_ms = if root.is_some() { 1 } else { 10 };
             std::thread::sleep(Duration::from_millis(idle_ms));
         }
+    }
+}
+
+fn batch_output(message: &OutputMessage) {
+    match message.kind {
+        OutputKind::Normal | OutputKind::Info => println!("{}", message.text),
+        OutputKind::Warning | OutputKind::Error => eprintln!("{}", message.text),
+        OutputKind::Command | OutputKind::Timing => {}
     }
 }

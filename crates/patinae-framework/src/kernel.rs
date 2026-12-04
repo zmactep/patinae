@@ -53,6 +53,7 @@ pub struct AppKernel {
     script_lineage: Vec<String>,
     needs_redraw: bool,
     command_generation: u64,
+    headless_theme: Option<patinae_settings::ThemeMode>,
 }
 
 impl AppKernel {
@@ -75,6 +76,7 @@ impl AppKernel {
             script_lineage: Vec::new(),
             needs_redraw: true,
             command_generation: 0,
+            headless_theme: None,
         }
     }
 
@@ -181,6 +183,7 @@ impl AppKernel {
         self.command_generation = self.command_generation.wrapping_add(1);
 
         let scene_epoch = self.session.task_epoch();
+        self.sync_headless_theme();
         let mut adapter = SessionAdapter {
             session: &mut self.session,
             render_context,
@@ -442,6 +445,7 @@ impl AppKernel {
         viewport_size: (u32, u32),
         f: impl FnOnce(&mut dyn ViewerLike) -> T,
     ) -> T {
+        self.sync_headless_theme();
         let mut adapter = SessionAdapter {
             session: &mut self.session,
             render_context,
@@ -801,6 +805,24 @@ impl AppKernel {
         let w = width.max(1);
         let h = height.max(1);
         self.session.camera.set_aspect(w as f32 / h as f32);
+    }
+
+    fn sync_headless_theme(&mut self) {
+        if self
+            .headless_theme
+            .is_some_and(|theme| theme != self.session.settings.ui.theme)
+        {
+            self.apply_headless_theme();
+        }
+    }
+
+    /// Use the windowless system-theme fallback and synchronize it before subsequent commands.
+    pub fn apply_headless_theme(&mut self) {
+        use patinae_settings::SettingEnum as _;
+        let theme = self.session.settings.ui.theme;
+        self.session.palette = patinae_color::ThemedPalette::by_name(theme.name());
+        self.sync_clear_color(self.session.palette.viewport_bg.to_array());
+        self.headless_theme = Some(theme);
     }
 
     /// Sync viewport background color from the theme.

@@ -40,14 +40,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     allocator_startup::initialize();
     #[cfg(feature = "gui")]
     let started = std::time::Instant::now();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    let mut args = std::env::args_os().skip(1);
+    let headless = args.next().as_deref() == Some(std::ffi::OsStr::new("--headless"));
+    let filter = if headless && args.len() == 1 {
+        "info,patinae_cmd::command=off"
+    } else {
+        "info"
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
         .filter_module("wgpu_core", log::LevelFilter::Warn)
         .filter_module("wgpu_hal", log::LevelFilter::Warn)
         .filter_module("naga", log::LevelFilter::Warn)
         .init();
 
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--headless")) {
+    if headless {
         #[cfg(feature = "headless")]
         {
             let path = args.next();

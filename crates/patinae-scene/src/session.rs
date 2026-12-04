@@ -735,8 +735,8 @@ impl Session {
         changed |= self.apply_movie_object_transforms();
 
         if let Some(view) = view {
+            changed |= self.camera.current_view().to_pymol_array() != view.to_pymol_array();
             self.camera.set_view(view);
-            changed = true;
         }
 
         changed
@@ -803,6 +803,9 @@ impl Session {
         let mut changed = false;
         for (name, transform) in self.movie.objects_with_transforms() {
             if let Some(obj) = self.registry.get_molecule_mut(&name) {
+                if obj.state().transform.data == transform.data {
+                    continue;
+                }
                 obj.state_mut().set_transform(transform);
                 obj.invalidate(DirtyFlags::COORDS);
                 changed = true;
