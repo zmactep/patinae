@@ -877,6 +877,9 @@ impl SceneStore {
             self.record_orphaned_slot(existing);
             self.slots.remove(&object_id.0);
         }
+        if self.slots.is_empty() && self.orphaned_table_slots != 0 {
+            self.reuse_empty_storage();
+        }
         let slot = ObjectSlot {
             atom_offset: self.next_atom_offset,
             atom_count,
@@ -958,7 +961,7 @@ impl SceneStore {
     pub(crate) fn compact(&mut self) -> SceneStoreCompactionStats {
         let before = self.memory_stats();
         if self.slots.is_empty() {
-            self.clear_compacted_storage();
+            *self = Self::new();
             return SceneStoreCompactionStats {
                 ran: true,
                 capacity_before_bytes: before.capacity_bytes,
@@ -1084,27 +1087,27 @@ impl SceneStore {
         }
     }
 
-    fn clear_compacted_storage(&mut self) {
-        self.atoms.replace_all_and_discard_gpu(Vec::new());
-        self.coords.replace_all_and_discard_gpu(Vec::new());
-        self.color_lut.replace_all_and_discard_gpu(Vec::new());
-        self.mask_lut.replace_all_and_discard_gpu(Vec::new());
-        self.marker_lut.replace_all_and_discard_gpu(Vec::new());
-        self.bonds.replace_all_and_discard_gpu(Vec::new());
-        self.csr_offsets.replace_all_and_discard_gpu(Vec::new());
-        self.csr_indices.replace_all_and_discard_gpu(Vec::new());
+    // No live representation refers to these offsets. Keep the backing buffers
+    // and bind groups; the next slot's first sync rewrites all its live ranges.
+    fn reuse_empty_storage(&mut self) {
+        self.atoms.clear_entries();
+        self.coords.clear_entries();
+        self.color_lut.clear_entries();
+        self.mask_lut.clear_entries();
+        self.marker_lut.clear_entries();
+        self.bonds.clear_entries();
+        self.csr_offsets.clear_entries();
+        self.csr_indices.clear_entries();
         self.obj_table_cpu.clear();
-        self.obj_table_gpu = None;
-        self.obj_table_capacity_bytes = 0;
         self.obj_table_dirty = None;
-        self.slots.clear();
+        self.geometry_aliases.clear();
+        self.draw_offsets.clear();
         self.next_atom_offset = 0;
         self.next_bond_offset = 0;
         self.next_table_index = 0;
         self.orphaned_atom_count = 0;
         self.orphaned_bond_count = 0;
         self.orphaned_table_slots = 0;
-        self.discard_bind_groups();
     }
 
     fn object_entry(&self, slot: ObjectSlot) -> ObjectEntry {
@@ -1433,28 +1436,21 @@ mod tests {
     }
 
     #[test]
-    fn resizing_same_object_id_records_orphaned_slots() {
+    fn whole_scene_replacements_reuse_storage_from_offset_zero() {
         let mut store = SceneStore::new();
-        let object = ObjectId(7);
-
-        let first = store.ensure_slot(object, 3, 2);
-        assert_eq!(first.atom_offset, 0);
-        assert_eq!(first.bond_offset, 0);
-
-        let second = store.ensure_slot(object, 5, 4);
-        assert_eq!(second.atom_offset, 3);
-        assert_eq!(second.bond_offset, 2);
-
-        let stats = store.fragmentation_stats();
-        assert_eq!(stats.live_atoms, 5);
-        assert_eq!(stats.allocated_atoms, 8);
-        assert_eq!(stats.orphaned_atoms, 3);
-        assert_eq!(stats.live_bonds, 4);
-        assert_eq!(stats.allocated_bonds, 6);
-        assert_eq!(stats.orphaned_bonds, 2);
-        assert_eq!(stats.live_table_slots, 1);
-        assert_eq!(stats.allocated_table_slots, 2);
-        assert_eq!(stats.orphaned_table_slots, 1);
+        for id in 0..100 {
+            let id = ObjectId(id);
+            store.retain_objects([id]);
+            for size in [3, 5] {
+                let slot = store.ensure_slot(id, size, 2);
+                assert_eq!(
+                    (slot.atom_offset, slot.bond_offset, slot.table_index),
+                    (0, 0, 0)
+                );
+                assert_eq!(store.fragmentation_stats().allocated_atoms, u64::from(size));
+                assert_eq!(store.fragmentation_stats().orphaned_atoms, 0);
+            }
+        }
     }
 
     #[test]
