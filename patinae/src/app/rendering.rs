@@ -8,7 +8,7 @@ impl App {
         api: &slint::GraphicsAPI,
         app: &AppWindow,
     ) -> Option<()> {
-        self.rendering.renderer_startup = ViewportRenderer::schedule(api);
+        self.rendering.renderer_startup = NativeRenderer::schedule(api);
         self.sync_notifications(app);
         self.rendering.renderer_startup.as_ref().map(|_| ())
     }
@@ -72,9 +72,8 @@ impl App {
 
 /// Owns rendering state.
 pub(super) struct Rendering {
-    pub(super) renderer: Option<ViewportRenderer>,
-    pub(super) renderer_startup: Option<
-        crate::renderer_startup::RendererStartup<crate::components::viewport::PreparedViewport>,
-    >,
+    pub(super) renderer: Option<NativeRenderer>,
+    pub(super) renderer_startup:
+        Option<crate::renderer_startup::RendererStartup<crate::native::renderer::PreparedViewport>>,
     pub(super) display_recovery: Cell<DisplayRecovery>,
 }

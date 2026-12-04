@@ -4,116 +4,14 @@ use super::*;
 
 impl App {
     pub(super) fn poll_plugins(&mut self, viewport_size: (u32, u32)) {
-        // Drain ready acknowledgements without waiting for another host tick.
-        // No wait or speculative polling: stop as soon as transport is empty.
-        for pass in 0..self.kernel.tasks.config().batch_size {
-            self.poll_plugins_once(viewport_size, pass == 0);
-            self.plugin_runtime
-                .plugins
-                .prepare_task_dispatch(&mut self.kernel);
-            if !self.plugin_runtime.plugins.has_ready_task_delivery() {
-                break;
-            }
+        crate::native::plugins::PluginPump {
+            kernel: &mut self.kernel,
+            plugins: &mut self.plugin_runtime.plugins,
+            renderer: self.rendering.renderer.as_mut(),
+            command_names_cache: &mut self.plugin_runtime.command_names_cache,
+            setting_names_cache: &self.plugin_runtime.setting_names_cache,
         }
-    }
-
-    pub(super) fn poll_plugins_once(&mut self, viewport_size: (u32, u32), first_pass: bool) {
-        if self.plugin_runtime.plugins.plugin_count() == 0 {
-            return;
-        }
-
-        self.plugin_runtime
-            .plugins
-            .prepare_task_dispatch(&mut self.kernel);
-        let scene_generation = self.plugin_scene_generation();
-        {
-            let gpu_device = self
-                .rendering
-                .renderer
-                .as_ref()
-                .map(|r| r.gpu_device().as_ref());
-            let gpu_queue = self
-                .rendering
-                .renderer
-                .as_ref()
-                .map(|r| r.gpu_queue().as_ref());
-            let kernel = &mut self.kernel;
-            let shared = SharedContext {
-                registry: &kernel.session.registry,
-                camera: &kernel.session.camera,
-                selections: &kernel.session.selections,
-                recent_atoms: &kernel.session.recent_atoms,
-                named_palette: &kernel.session.named_palette,
-                movie: &kernel.session.movie,
-                settings: &kernel.session.settings,
-                clear_color: kernel.session.clear_color,
-                gpu_device,
-                gpu_queue,
-                scene_generation,
-                viewport_image: kernel.session.viewport_image.as_ref(),
-                command_names: &self.plugin_runtime.command_names_cache,
-                command_registry: kernel.executor.registry(),
-                setting_names: &self.plugin_runtime.setting_names_cache,
-                dynamic_settings: Some(kernel.executor.dynamic_settings()),
-                tasks: Some(&kernel.tasks),
-            };
-            if first_pass {
-                self.plugin_runtime
-                    .plugins
-                    .poll_all(&shared, &mut kernel.bus);
-            } else {
-                self.plugin_runtime
-                    .plugins
-                    .poll_task_deliveries(&shared, &mut kernel.bus);
-            }
-        }
-
-        let rc = self
-            .rendering
-            .renderer
-            .as_mut()
-            .map(|r| r as &mut dyn CaptureRenderer);
-        self.plugin_runtime
-            .plugins
-            .apply_task_controls(&mut self.kernel, rc, viewport_size);
-
-        let mut results = Vec::new();
-        for request in self.plugin_runtime.plugins.take_pending_executions() {
-            let rc: Option<&mut dyn CaptureRenderer> = self
-                .rendering
-                .renderer
-                .as_mut()
-                .map(|r| r as &mut dyn CaptureRenderer);
-            let result = self.kernel.execute_command_captured(
-                &request.command,
-                request.silent,
-                rc,
-                viewport_size,
-            );
-            results.push(patinae_plugin_host::CommandResult::from_execution(
-                request.id, result,
-            ));
-        }
-        self.plugin_runtime.plugins.store_command_results(results);
-
-        for mutation in self.plugin_runtime.plugins.take_pending_mutations() {
-            let rc: Option<&mut dyn CaptureRenderer> = self
-                .rendering
-                .renderer
-                .as_mut()
-                .map(|r| r as &mut dyn CaptureRenderer);
-            self.kernel.mutate_viewer(rc, viewport_size, mutation);
-        }
-
-        if self
-            .plugin_runtime
-            .plugins
-            .apply_dynamic_command_changes(&mut self.kernel.executor)
-        {
-            self.refresh_command_names_cache();
-            self.plugin_runtime.plugins.invalidate_panel_ui();
-        }
-        self.plugin_runtime.plugins.apply_hotkey_changes();
+        .poll(viewport_size);
     }
 
     pub(super) fn dispatch_plugin_layout_message(
@@ -225,13 +123,7 @@ impl App {
     }
 
     pub(super) fn plugin_scene_generation(&self) -> u64 {
-        self.kernel
-            .session
-            .registry
-            .generation()
-            .wrapping_add(self.kernel.session.selections.generation().rotate_left(1))
-            .wrapping_add(self.kernel.session.movie.generation().rotate_left(2))
-            .wrapping_add(self.kernel.session.recent_atoms.generation().rotate_left(3))
+        crate::native::plugins::scene_generation(&self.kernel)
     }
 }
 

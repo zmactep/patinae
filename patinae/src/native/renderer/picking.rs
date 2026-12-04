@@ -1,8 +1,8 @@
-//! Picking for ViewportRenderer.
+//! Picking for NativeRenderer.
 
 use super::*;
 
-impl ViewportRenderer {
+impl NativeRenderer {
     /// Async hover pick: skip while a previous hover readback is in flight.
     /// - `Some(Some(hit))` — fresh hit landed this frame.
     /// - `Some(None)` — fresh miss landed this frame.

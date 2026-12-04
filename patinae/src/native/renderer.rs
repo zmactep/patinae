@@ -1,10 +1,4 @@
-//! 3D viewport renderer for the Patinae (Slint) GUI.
-//!
-//! Pure GPU renderer — owns wgpu resources and shading pipelines.
-//! Input handling and viewport state live in the application bridge layer.
-//!
-//! Drives `patinae_render::RenderState` for both live frames and headless
-//! PNG capture (via `CaptureRenderer`).
+//! Native GPU renderer for desktop presentation and batch capture.
 
 mod capture;
 mod frame;
@@ -111,7 +105,7 @@ impl ViewportRenderOutcome {
 }
 
 /// GPU viewport that renders a [`Session`] to an offscreen wgpu texture.
-pub struct ViewportRenderer {
+pub struct NativeRenderer {
     /// Live-render path — patinae-render.
     state: RenderState,
     /// Current renderer configuration, including temporary recovery profile.
@@ -153,15 +147,15 @@ pub(crate) struct PreparedViewport {
 }
 
 impl PreparedViewport {
-    pub(crate) fn finish(self) -> (ViewportRenderer, Option<AdapterInfo>) {
+    pub(crate) fn finish(self) -> (NativeRenderer, Option<AdapterInfo>) {
         (
-            ViewportRenderer::from_prepared(self.state.finish(), self.config, self.wgpu_errors),
+            NativeRenderer::from_prepared(self.state.finish(), self.config, self.wgpu_errors),
             self.info,
         )
     }
 }
 
-impl ViewportRenderer {
+impl NativeRenderer {
     /// Projects all annotation labels resolved for the latest rendered frame.
     pub(crate) fn annotation_labels(
         &mut self,

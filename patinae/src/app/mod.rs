@@ -75,10 +75,10 @@ use crate::bridges::plugins::PluginBridge;
 use crate::bridges::repl::ReplBridge;
 use crate::bridges::sequence::SequenceBridge;
 use crate::bridges::viewport::ViewportBridge;
-use crate::components::viewport::ViewportRenderer;
 #[cfg(not(target_os = "windows"))]
 use crate::display_recovery::log_selected_gpu;
 use crate::display_recovery::{log_window_event, request_display_recovery_redraw, DisplayRecovery};
+use crate::native::renderer::NativeRenderer;
 use crate::native_file_actions::{enqueue_file_action, quote_command_arg, NativeFileSource};
 use crate::plugin_startup::PluginStartup;
 use crate::recent_files::RecentFilesBridge;

@@ -1,8 +1,8 @@
-//! Preparation for ViewportRenderer.
+//! Preparation for NativeRenderer.
 
 use super::*;
 
-impl ViewportRenderer {
+impl NativeRenderer {
     pub(super) fn from_prepared(
         state: RenderState,
         config: RenderConfig,

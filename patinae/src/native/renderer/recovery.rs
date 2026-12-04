@@ -1,8 +1,8 @@
-//! Recovery for ViewportRenderer.
+//! Recovery for NativeRenderer.
 
 use super::*;
 
-impl ViewportRenderer {
+impl NativeRenderer {
     pub(super) fn refresh_recovery_for_scene_change(&mut self, registry: &mut ObjectRegistry) {
         let generation = registry.generation();
         if generation == self.last_registry_generation {
@@ -205,8 +205,7 @@ mod tests {
             (1, 1),
             config,
         );
-        let mut viewport =
-            ViewportRenderer::from_prepared(state, config, WgpuErrorFlags::default());
+        let mut viewport = NativeRenderer::from_prepared(state, config, WgpuErrorFlags::default());
         let mut session = Session::new();
         viewport.refresh_recovery_for_scene_change(&mut session.registry);
 

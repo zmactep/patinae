@@ -1,8 +1,8 @@
-//! Frame for ViewportRenderer.
+//! Frame for NativeRenderer.
 
 use super::*;
 
-impl ViewportRenderer {
+impl NativeRenderer {
     pub(crate) fn render(
         &mut self,
         session: &mut Session,

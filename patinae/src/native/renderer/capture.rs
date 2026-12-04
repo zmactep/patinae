@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl CaptureRenderer for ViewportRenderer {
+impl CaptureRenderer for NativeRenderer {
     fn gpu_device(&self) -> &Arc<wgpu::Device> {
         &self.state.ctx.device
     }

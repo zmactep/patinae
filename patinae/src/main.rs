@@ -2,7 +2,6 @@ mod allocator_startup;
 mod app;
 use app::bridges;
 mod clipboard;
-mod components;
 #[cfg(target_os = "macos")]
 mod cv_display_link;
 mod display_recovery;
@@ -10,6 +9,7 @@ mod fetch;
 mod gpu_startup;
 #[cfg(target_os = "macos")]
 mod macos;
+mod native;
 mod native_file_actions;
 mod native_file_dialogs;
 use app::native_menu;
