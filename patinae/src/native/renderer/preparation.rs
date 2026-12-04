@@ -18,12 +18,18 @@ impl NativeRenderer {
             wgpu_errors,
             logical_size: crate::native::DEFAULT_VIEWPORT,
             last_viewport_size: None,
+            #[cfg(feature = "gui")]
             render_scene: CachedRenderScene::default(),
+            #[cfg(feature = "gui")]
             projected_labels: ProjectedSceneLabels::default(),
             last_registry_generation: 0,
+            #[cfg(feature = "gui")]
             pending_hover: None,
+            #[cfg(feature = "gui")]
             last_hover_submit: None,
+            #[cfg(feature = "gui")]
             color_textures: Vec::new(),
+            #[cfg(feature = "gui")]
             color_textures_next: 0,
             viewport_gpu_image: None,
         }

@@ -50,11 +50,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--headless")) {
         #[cfg(feature = "headless")]
         {
-            let path = args.next().ok_or("usage: patinae --headless SCRIPT")?;
+            let path = args.next();
             if args.next().is_some() {
-                return Err("usage: patinae --headless SCRIPT".into());
+                return Err("usage: patinae --headless [SCRIPT]".into());
             }
-            return headless::run(std::path::Path::new(&path));
+            return headless::run(path.as_deref().map(std::path::Path::new));
         }
         #[cfg(not(feature = "headless"))]
         return Err("this build does not include headless support".into());
@@ -65,6 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(feature = "gui"))]
     {
-        Err("usage: patinae --headless SCRIPT".into())
+        Err("usage: patinae --headless [SCRIPT]".into())
     }
 }

@@ -166,11 +166,14 @@ impl NativeRenderer {
     }
 
     pub(super) fn drop_transient_resources(&mut self) {
-        self.pending_hover = None;
-        self.last_hover_submit = None;
         self.viewport_gpu_image = None;
-        self.color_textures.clear();
-        self.color_textures_next = 0;
+        #[cfg(feature = "gui")]
+        {
+            self.pending_hover = None;
+            self.last_hover_submit = None;
+            self.color_textures.clear();
+            self.color_textures_next = 0;
+        }
     }
 
     #[cfg(feature = "gui")]

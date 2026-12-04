@@ -5,17 +5,24 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use patinae_cmd::loading::{infer_format, LoadOptions, LoadedData};
-use patinae_cmd::tasks::{TaskData, TaskDiagnostic, TaskEffects, TaskError, TaskId, TaskOutcome};
+use patinae_cmd::tasks::{TaskDiagnostic, TaskError, TaskId, TaskOutcome};
 use patinae_cmd::{AsyncCommandRequest, FetchFormatCode, FetchRequest};
 use patinae_framework::kernel::AppKernel;
 use patinae_framework::tasks::{AsyncTask, TaskResult};
 use patinae_mol::ObjectMolecule;
 
 // Bound network waits; synchronous parsing can finish after the timeout deadline.
+#[cfg(feature = "gui")]
+use patinae_cmd::tasks::TaskData;
+#[cfg(any(feature = "gui", test))]
+use patinae_cmd::tasks::TaskEffects;
+
 const FETCH_TIMEOUT_SECS: u64 = 10;
+#[cfg(feature = "gui")]
 const METADATA_TIMEOUT_SECS: u64 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg(feature = "gui")]
 pub struct PdbMetadataMessage {
     pub pdb_id: String,
     pub title: String,
@@ -110,10 +117,12 @@ struct FetchTask {
     scene_epoch: u64,
 }
 
+#[cfg(feature = "gui")]
 pub struct PdbMetadataTask {
     pdb_id: String,
 }
 
+#[cfg(feature = "gui")]
 impl PdbMetadataTask {
     pub fn new(pdb_id: impl Into<String>) -> Self {
         Self {
@@ -205,6 +214,7 @@ impl TaskResult for FetchResult {
     }
 }
 
+#[cfg(feature = "gui")]
 impl AsyncTask for PdbMetadataTask {
     fn kind(&self) -> &str {
         "pdb_metadata"
@@ -256,8 +266,10 @@ impl AsyncTask for PdbMetadataTask {
     }
 }
 
+#[cfg(feature = "gui")]
 struct MetadataResult(TaskOutcome);
 
+#[cfg(feature = "gui")]
 impl TaskResult for MetadataResult {
     fn preflight(&self, kernel: &AppKernel) -> Result<(), TaskError> {
         kernel.tasks.config().validate_outcome(&self.0)

@@ -1,17 +1,30 @@
-//! Run a native command script to completion without a display surface.
+//! Display-free batch execution and persistent plugin polling.
 use std::path::Path;
 use std::time::Duration;
 
 use patinae_cmd::tasks::TaskOutcomeStatus;
 use patinae_framework::{kernel::AppKernel, message::AppMessage};
 use patinae_plugin_host::{PluginDiscovery, PluginHost, PluginLoadSession};
+use patinae_settings::SettingEnum as _;
 
 use crate::native::{gpu, plugins::PluginPump, renderer::NativeRenderer};
 
 use crate::native::DEFAULT_VIEWPORT as VIEWPORT;
 
-pub(crate) fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let script = path.to_str().ok_or("script path must be UTF-8")?;
+pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let script = path
+        .map(|p| p.to_str().ok_or("script path must be UTF-8"))
+        .transpose()?;
+    if script.is_none() {
+        if !cfg!(unix) {
+            return Err("persistent IPC requires a Unix domain socket on this platform".into());
+        }
+        if std::env::var_os("PATINAE_IPC_SOCKET").is_none_or(|s| s.is_empty()) {
+            return Err(
+                "set PATINAE_IPC_SOCKET for persistent IPC, or provide a batch script".into(),
+            );
+        }
+    }
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
     descriptor.backends = gpu::patinae_wgpu_backends(wgpu::Backends::from_env(), cfg!(windows));
     let instance = wgpu::Instance::new(descriptor);
@@ -50,12 +63,31 @@ pub(crate) fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let setting_names = patinae_settings::setting_names();
     plugins.prepare_task_dispatch(&mut kernel);
-    let command = format!("run {}", serde_json::to_string(script)?);
-    let receipt = kernel.execute_command(&command, false, Some(&mut renderer), VIEWPORT)?;
-    let [root] = receipt.task_ids.as_slice() else {
-        return Err("script did not start a root task".into());
+    let root = if let Some(script) = script {
+        let command = format!("run {}", serde_json::to_string(script)?);
+        let receipt = kernel.execute_command(&command, false, Some(&mut renderer), VIEWPORT)?;
+        let [id] = receipt.task_ids.as_slice() else {
+            return Err("script did not start a root task".into());
+        };
+        Some(*id)
+    } else {
+        if !plugins.has_message_handler("ipc") {
+            return Err(
+                "IPC listener unavailable: check the ipc plugin and PATINAE_IPC_SOCKET path".into(),
+            );
+        }
+        None
     };
+    let mut active_theme = None;
     loop {
+        let theme = kernel.session.settings.ui.theme;
+        if active_theme != Some(theme) {
+            // With no native window, System uses the desktop's dark fallback.
+            kernel.session.palette = patinae_color::ThemedPalette::by_name(theme.name());
+            let bg = kernel.session.palette.viewport_bg;
+            kernel.sync_clear_color(bg.to_array());
+            active_theme = Some(theme);
+        }
         PluginPump {
             kernel: &mut kernel,
             plugins: &mut plugins,
@@ -66,23 +98,29 @@ pub(crate) fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .poll(VIEWPORT);
         for message in kernel.process_messages(Some(&mut renderer), VIEWPORT) {
             if matches!(message, AppMessage::Quit) {
-                return Err("quit interrupted the batch before completion".into());
+                return if root.is_some() {
+                    Err("quit interrupted the batch before completion".into())
+                } else {
+                    Ok(())
+                };
             }
             plugins.broadcast(&message, &mut kernel.bus);
         }
         let progressed = kernel.process_async_tasks(Some(&mut renderer), VIEWPORT);
-        let task = kernel.tasks.get(*root).map_err(|e| e.to_string())?;
-        if let Some(outcome) = task.outcome {
-            return match outcome.status {
-                TaskOutcomeStatus::Success { .. } => Ok(()),
-                TaskOutcomeStatus::Failure { error } => {
-                    Err(format!("{}: {}", error.code, error.message).into())
-                }
-                TaskOutcomeStatus::Cancelled { reason } => Err(reason.into()),
-            };
+        if let Some(id) = root {
+            if let Some(outcome) = kernel.tasks.get(id).map_err(|e| e.to_string())?.outcome {
+                return match outcome.status {
+                    TaskOutcomeStatus::Success { .. } => Ok(()),
+                    TaskOutcomeStatus::Failure { error } => {
+                        Err(format!("{}: {}", error.code, error.message).into())
+                    }
+                    TaskOutcomeStatus::Cancelled { reason } => Err(reason.into()),
+                };
+            }
         }
         if !progressed {
-            std::thread::sleep(Duration::from_millis(1));
+            let idle_ms = if root.is_some() { 1 } else { 10 };
+            std::thread::sleep(Duration::from_millis(idle_ms));
         }
     }
 }

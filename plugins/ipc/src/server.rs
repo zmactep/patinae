@@ -29,6 +29,8 @@ const OUTPUT_FRAMES_PER_TICK: usize = 64;
 pub struct IpcServer {
     /// Path to the socket file
     socket_path: PathBuf,
+    #[cfg(unix)]
+    socket_identity: (u64, u64),
     /// Listener for incoming connections
     #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
@@ -58,15 +60,15 @@ impl IpcServer {
     pub fn bind(socket_path: &Path) -> std::io::Result<Self> {
         use std::os::unix::net::UnixListener;
 
-        prepare_socket_path(socket_path, &ProcessSocketCleanup)?;
-
         let listener = UnixListener::bind(socket_path)?;
+        let socket_identity = socket_identity(socket_path)?;
         listener.set_nonblocking(true)?;
 
         log::info!("IPC server listening on {:?}", socket_path);
 
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
+            socket_identity,
             listener,
             client: None,
             next_callback_id: AtomicU64::new(1),
@@ -387,41 +389,25 @@ fn flush_output(
     Ok(())
 }
 
-#[cfg(any(unix, test))]
-trait SocketCleanup {
-    fn remove_file(&self, path: &Path) -> std::io::Result<()>;
-}
-
 #[cfg(unix)]
-struct ProcessSocketCleanup;
-
-#[cfg(unix)]
-impl SocketCleanup for ProcessSocketCleanup {
-    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::remove_file(path)
-    }
-}
-
-#[cfg(any(unix, test))]
-fn prepare_socket_path(path: &Path, cleanup: &impl SocketCleanup) -> std::io::Result<()> {
-    match cleanup.remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
-        log::info!("IPC server stopped");
+        #[cfg(unix)]
+        if socket_identity(&self.socket_path).ok() == Some(self.socket_identity) {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[cfg(unix)]
     #[test]
@@ -682,55 +668,18 @@ mod tests {
         assert_eq!(frames.len(), 1);
     }
 
-    struct FakeSocketCleanup {
-        result: Cell<Option<std::io::ErrorKind>>,
-    }
-
-    impl FakeSocketCleanup {
-        fn success() -> Self {
-            Self {
-                result: Cell::new(None),
-            }
-        }
-
-        fn error(kind: std::io::ErrorKind) -> Self {
-            Self {
-                result: Cell::new(Some(kind)),
-            }
-        }
-    }
-
-    impl SocketCleanup for FakeSocketCleanup {
-        fn remove_file(&self, _path: &Path) -> std::io::Result<()> {
-            match self.result.get() {
-                Some(kind) => Err(std::io::Error::new(kind, "fake cleanup failure")),
-                None => Ok(()),
-            }
-        }
-    }
-
+    #[cfg(unix)]
     #[test]
-    fn prepare_socket_path_accepts_removed_or_missing_socket() {
-        for (name, cleanup) in [
-            ("removed", FakeSocketCleanup::success()),
-            (
-                "missing",
-                FakeSocketCleanup::error(std::io::ErrorKind::NotFound),
-            ),
-        ] {
-            prepare_socket_path(Path::new("/tmp/patinae.sock"), &cleanup)
-                .unwrap_or_else(|error| panic!("{name} socket: {error}"));
-        }
-    }
-
-    #[test]
-    fn prepare_socket_path_returns_cleanup_failure() {
-        let err = prepare_socket_path(
-            Path::new("/tmp/patinae.sock"),
-            &FakeSocketCleanup::error(std::io::ErrorKind::PermissionDenied),
-        )
-        .expect_err("cleanup failure should stop bind");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    fn bind_preserves_occupied_paths_and_drop_preserves_replacements() {
+        let path = crate::tests::socket_path("ownership");
+        let first = IpcServer::bind(&path).unwrap();
+        assert!(IpcServer::bind(&path).is_err());
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        drop(first);
+        assert!(IpcServer::bind(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(path).unwrap();
     }
 }

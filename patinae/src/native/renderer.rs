@@ -14,22 +14,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use patinae_color::{NamedPalette, ThemedPalette};
-use patinae_render::picking::readback::PendingPick;
 use patinae_render::{
-    copy_rgba_buffer_to_viewport_texture, estimate_texture_2d_bytes, is_wgpu_oom,
-    render_memory_policy_from_settings, DisplayedGeometry, GeometryExportOptions,
-    GpuMemoryCategory, GpuMemorySnapshot, GpuMemoryUsage, GpuViewportImage, RenderArtifactSnapshot,
-    RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryAction,
-    RenderMemoryRecoveryStage, RenderState, RenderSyncTimings, SceneLod, TraceGeometryChunk,
+    copy_rgba_buffer_to_viewport_texture, is_wgpu_oom, render_memory_policy_from_settings,
+    DisplayedGeometry, GeometryExportOptions, GpuViewportImage, RenderArtifactSnapshot,
+    RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryStage,
+    RenderState, SceneLod, TraceGeometryChunk,
 };
-use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, PickHit, Session, ViewerError};
-use patinae_settings::{ResolvedSettings, Settings};
-
+#[cfg(feature = "gui")]
+use patinae_render::{
+    estimate_texture_2d_bytes, picking::readback::PendingPick, GpuMemoryCategory,
+    GpuMemorySnapshot, GpuMemoryUsage, RenderMemoryRecoveryAction, RenderSyncTimings,
+};
 use patinae_scene::bridge::{
-    configure_frame_effects, frame_uniforms_from_camera, frame_uniforms_from_session, resolve_pick,
-    visit_render_scene_deferred, CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
+    configure_frame_effects, frame_uniforms_from_camera, visit_render_scene_deferred,
     ResolvedSceneMarkers, ResolvedSceneStrokes,
 };
+#[cfg(feature = "gui")]
+use patinae_scene::{
+    bridge::{
+        frame_uniforms_from_session, resolve_pick, CachedRenderScene, ProjectedAnnotationLabel,
+        ProjectedSceneLabels,
+    },
+    PickHit, Session,
+};
+use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, ViewerError};
+use patinae_settings::{ResolvedSettings, Settings};
 
 const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 #[cfg(feature = "gui")]
@@ -68,6 +77,7 @@ impl WgpuErrorFlags {
         self.oom.swap(false, Ordering::Relaxed)
     }
 
+    #[cfg(feature = "gui")]
     fn take_device_lost(&self) -> bool {
         self.device_lost.swap(false, Ordering::Relaxed)
     }
@@ -127,20 +137,26 @@ pub struct NativeRenderer {
     /// Last viewport size — used to detect resize before each frame.
     last_viewport_size: Option<(u32, u32)>,
     /// Persistent host-side render cache shared with the web viewer.
+    #[cfg(feature = "gui")]
     render_scene: CachedRenderScene,
     /// Camera-dependent overlay cache, independent of semantic annotation resolution.
+    #[cfg(feature = "gui")]
     projected_labels: ProjectedSceneLabels,
     /// Last structural object-registry generation observed by recovery logic.
     last_registry_generation: u64,
     /// In-flight async hover pick. At most one outstanding handle.
+    #[cfg(feature = "gui")]
     pending_hover: Option<PendingPick>,
     /// Last hover readback submission, used to pace 3J3Q-class sphere scenes.
+    #[cfg(feature = "gui")]
     last_hover_submit: Option<Instant>,
     /// Ring of offscreen color textures handed to Slint. Rotating across
     /// 3 textures lets us write the next frame's image while Slint is
     /// still reading the previous frame — otherwise the GPU serialises
     /// our write on Slint's read fence, capping fps independent of CPU.
+    #[cfg(feature = "gui")]
     color_textures: Vec<wgpu::Texture>,
+    #[cfg(feature = "gui")]
     color_textures_next: usize,
     /// Transient renderer-owned ray output texture for viewport `ray`.
     viewport_gpu_image: Option<GpuViewportImage>,

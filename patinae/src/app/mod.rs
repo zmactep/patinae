@@ -53,6 +53,7 @@ use patinae_framework::message::AppMessage;
 use patinae_framework::plugin_ui::{PanelEvent, PanelEventKind, PanelValue};
 use patinae_framework::topics::{self, SaveFileRequest, SAVE_FILE_REQUEST_TOPIC};
 use patinae_plugin_host::PluginHost;
+#[cfg(any(target_os = "windows", test))]
 use patinae_render::required_device_limits;
 use patinae_render::{
     bytes_to_mib, FrameStatsHistory, RenderMemoryProfile, RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE,
