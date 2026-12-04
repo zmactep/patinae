@@ -163,7 +163,6 @@ impl Command for ZoomCommand {
                     .camera_mut()
                     .zoom_to_sphere(center, radius, buffer);
                 ctx.viewer.set_viewport_image(None);
-                ctx.viewer.request_redraw();
                 if !ctx.quiet {
                     ctx.print(&format!(" Zoomed to \"{}\"", selection));
                 }
@@ -172,7 +171,6 @@ impl Command for ZoomCommand {
         } else if let Some((min, max)) = selection_extent(ctx.viewer, selection)? {
             ctx.viewer.camera_mut().zoom_to(min, max, buffer);
             ctx.viewer.set_viewport_image(None);
-            ctx.viewer.request_redraw();
             if !ctx.quiet {
                 ctx.print(&format!(" Zoomed to \"{}\"", selection));
             }
@@ -247,7 +245,7 @@ impl Command for CenterCommand {
         // Try as selection expression (resi 28, chain A, name CA, etc.)
         if let Some((min, max)) = selection_extent(ctx.viewer, selection)? {
             ctx.viewer.camera_mut().center_to(min, max);
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
             if !ctx.quiet {
                 ctx.print(&format!(" Centered on \"{}\"", selection));
             }
@@ -439,7 +437,6 @@ impl Command for OrientCommand {
         ctx.viewer.camera_mut().zoom_to(min, max, 0.0);
 
         ctx.viewer.set_viewport_image(None);
-        ctx.viewer.request_redraw();
 
         if !ctx.quiet {
             ctx.print(&format!(" Oriented to \"{}\"", selection));
@@ -575,7 +572,7 @@ impl Command for ClipCommand {
             (view.clip_front, view.clip_back)
         };
 
-        ctx.viewer.request_redraw();
+        ctx.viewer.set_viewport_image(None);
 
         if !ctx.quiet {
             ctx.print(&format!(
@@ -751,7 +748,7 @@ impl Command for SetViewCommand {
         view.clip_back = values[16];
         view.fov = values[17];
 
-        ctx.viewer.request_redraw();
+        ctx.viewer.set_viewport_image(None);
 
         if !ctx.quiet {
             ctx.print(" View set");
@@ -828,7 +825,7 @@ impl Command for MoveCommand {
 
         // Apply translation to camera
         ctx.viewer.camera_mut().translate(delta);
-        ctx.viewer.request_redraw();
+        ctx.viewer.set_viewport_image(None);
 
         if !ctx.quiet {
             ctx.print(&format!(" Moved {} by {:.3}", axis, distance));
@@ -906,7 +903,7 @@ impl Command for TurnCommand {
             }
         };
 
-        ctx.viewer.request_redraw();
+        ctx.viewer.set_viewport_image(None);
 
         if !ctx.quiet {
             ctx.print(&format!(" Turned {} by {:.1} degrees", axis, angle_deg));
@@ -964,7 +961,7 @@ impl Command for OriginCommand {
         if let Some(position_arg) = args.get_named("position") {
             let position = parse_position_from_arg(position_arg)?;
             ctx.viewer.camera_mut().view_mut().origin = position;
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
 
             if !ctx.quiet {
                 ctx.print(&format!(
@@ -986,7 +983,7 @@ impl Command for OriginCommand {
                         (min.z + max.z) * 0.5,
                     );
                     ctx.viewer.camera_mut().view_mut().origin = center;
-                    ctx.viewer.request_redraw();
+                    ctx.viewer.set_viewport_image(None);
                     if !ctx.quiet {
                         ctx.print(&format!(
                             " Origin set to [{:.3}, {:.3}, {:.3}]",
@@ -1008,7 +1005,7 @@ impl Command for OriginCommand {
                             (min.z + max.z) * 0.5,
                         );
                         ctx.viewer.camera_mut().view_mut().origin = center;
-                        ctx.viewer.request_redraw();
+                        ctx.viewer.set_viewport_image(None);
                         if !ctx.quiet {
                             ctx.print(&format!(
                                 " Origin set to \"{}\" at [{:.3}, {:.3}, {:.3}]",
@@ -1030,7 +1027,7 @@ impl Command for OriginCommand {
                 (min.z + max.z) * 0.5,
             );
             ctx.viewer.camera_mut().view_mut().origin = center;
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
             if !ctx.quiet {
                 ctx.print(&format!(
                     " Origin set to \"{}\" at [{:.3}, {:.3}, {:.3}]",

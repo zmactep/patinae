@@ -74,6 +74,9 @@ fn apply_side_effects_from_slice<'v, 'r>(
     setting_name: &str,
     value: &SettingValue,
 ) {
+    if !side_effects.is_empty() {
+        ctx.viewer.clear_viewport_image();
+    }
     for category in side_effects {
         match category {
             SideEffectCategory::RepresentationRebuild => {

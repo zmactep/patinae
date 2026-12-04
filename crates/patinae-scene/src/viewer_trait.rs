@@ -96,11 +96,15 @@ pub trait ViewerLike {
 
     /// Inserts an object through the shared session mutation seam.
     fn insert_object(&mut self, object: Box<dyn Object>) {
+        self.clear_viewport_image();
         self.session_mut().insert_object(object);
     }
 
     /// Inserts objects sequentially and reconciles recent paths once.
     fn insert_objects(&mut self, objects: Vec<Box<dyn Object>>) {
+        if !objects.is_empty() {
+            self.clear_viewport_image();
+        }
         self.session_mut().insert_objects(objects);
     }
 
@@ -115,7 +119,11 @@ pub trait ViewerLike {
 
     /// Remove an object through the shared session mutation seam.
     fn remove_object(&mut self, name: &str) -> bool {
-        self.session_mut().remove_object(name)
+        let removed = self.session_mut().remove_object(name);
+        if removed {
+            self.clear_viewport_image();
+        }
+        removed
     }
 
     /// Remove molecule atoms through the shared session mutation seam.
@@ -128,12 +136,18 @@ pub trait ViewerLike {
         source_name: &str,
         indices: &[patinae_mol::AtomIndex],
     ) -> SceneResult<usize> {
-        self.session_mut()
-            .remove_molecule_atoms(source_name, indices)
+        let removed = self
+            .session_mut()
+            .remove_molecule_atoms(source_name, indices)?;
+        if removed > 0 {
+            self.clear_viewport_image();
+        }
+        Ok(removed)
     }
 
     /// Clear all objects through the shared session mutation seam.
     fn clear_objects(&mut self) {
+        self.clear_viewport_image();
         self.session_mut().clear_objects();
     }
 

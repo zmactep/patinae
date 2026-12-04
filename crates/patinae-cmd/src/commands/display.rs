@@ -112,7 +112,7 @@ impl Command for ShowCommand {
         if rep == RepMask::LABELS {
             let affected =
                 set_annotation_label_visibility(ctx.viewer, args.str_arg(1, "selection"), true)?;
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
             if !ctx.quiet {
                 ctx.print(&format!(" Showing labels ({affected} affected)"));
             }
@@ -203,7 +203,7 @@ impl Command for HideCommand {
         if rep == RepMask::LABELS {
             let affected =
                 set_annotation_label_visibility(ctx.viewer, args.str_arg(1, "selection"), false)?;
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
             if !ctx.quiet {
                 ctx.print(&format!(" Hiding labels ({affected} affected)"));
             }
@@ -528,7 +528,7 @@ fn set_visibility(
         ctx.viewer.selections_mut().set_visible(sel_name, enabled);
     }
 
-    ctx.viewer.request_redraw();
+    ctx.viewer.set_viewport_image(None);
 
     if !ctx.quiet {
         let verb = if enabled { "Enabled" } else { "Disabled" };
@@ -607,7 +607,7 @@ impl Command for ToggleCommand {
             return Err(CmdError::object_not_found(name.to_string()));
         }
 
-        ctx.viewer.request_redraw();
+        ctx.viewer.set_viewport_image(None);
 
         Ok(())
     }
@@ -712,7 +712,7 @@ impl Command for ColorCommand {
                     .set_color(resolved_color),
                 _ => unreachable!("annotation type filter admits only measurement and label"),
             }
-            ctx.viewer.request_redraw();
+            ctx.viewer.set_viewport_image(None);
             if !ctx.quiet {
                 ctx.print(&format!(
                     " Color: {} {} colored {}",

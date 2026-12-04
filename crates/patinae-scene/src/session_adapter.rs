@@ -103,6 +103,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
     fn set_clear_color(&mut self, color: [f32; 3]) {
         if self.session.clear_color != color || !self.session.clear_color_set {
+            self.clear_viewport_image();
             self.session.record_mutation();
         }
         self.session.clear_color = color;
@@ -112,6 +113,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     fn reset_background_color(&mut self) {
         let color = self.session.palette.viewport_bg.to_array();
         if self.session.clear_color != color || self.session.clear_color_set {
+            self.clear_viewport_image();
             self.session.record_mutation();
         }
         self.session.clear_color = color;
@@ -131,6 +133,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
             .get_molecule_mut(object)
             .map_or(0, |molecule| molecule.color_selection(selected, color));
         if changed != 0 {
+            self.clear_viewport_image();
             self.session.record_mutation();
         }
         changed
@@ -148,6 +151,12 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
     fn viewport_image_ref(&self) -> Option<&ViewportImage> {
         self.session.viewport_image.as_ref()
+    }
+    fn clear_viewport_image(&mut self) {
+        if self.session.viewport_image.take().is_some() {
+            self.session.record_mutation();
+        }
+        self.clear_viewport_gpu_image();
     }
     fn set_viewport_image_internal(&mut self, image: Option<ViewportImage>) {
         self.session.record_untracked_access();
@@ -170,6 +179,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
 
     fn replace_session(&mut self, session: Session) {
+        self.clear_viewport_gpu_image();
         self.session.replace_contents(session);
         *self.needs_redraw = true;
     }
@@ -367,6 +377,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
                 duration,
             )
             .map_err(|e| e.to_string())?;
+        self.clear_viewport_image();
         self.session.record_untracked_access();
         *self.needs_redraw = true;
         Ok(())
@@ -377,6 +388,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
             .views
             .recall(key, &mut self.session.camera, animate)
             .map_err(|e| e.to_string())?;
+        self.clear_viewport_image();
         self.session.record_untracked_access();
         *self.needs_redraw = true;
         Ok(())

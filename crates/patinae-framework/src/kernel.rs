@@ -463,7 +463,7 @@ impl AppKernel {
     /// Apply a bounded batch of results, publishing completion after their effects.
     pub fn process_async_tasks<'a>(
         &mut self,
-        render_context: Option<&'a mut (dyn CaptureRenderer + 'a)>,
+        mut render_context: Option<&'a mut (dyn CaptureRenderer + 'a)>,
         viewport_size: (u32, u32),
     ) -> bool {
         use patinae_cmd::tasks::{TaskError, TaskOutcome, TaskOutcomeStatus};
@@ -477,10 +477,17 @@ impl AppKernel {
             if !self.tasks.begin_apply(ready.id, self.session.task_epoch()) {
                 continue;
             }
+            let generation = self.session.registry.generation();
             let outcome = match ready.result.preflight(self) {
                 Err(error) => TaskOutcome::failure(error.code, error.message),
                 Ok(()) => ready.result.apply(self, ready.id),
             };
+            // Worker results can insert structures through a CPU-only session adapter.
+            if self.session.registry.generation() != generation {
+                if let Some(renderer) = render_context.as_deref_mut() {
+                    renderer.clear_viewport_gpu_image();
+                }
+            }
             let mut outcome = outcome;
             if let Some(error) = ready.runtime_failure {
                 outcome.status = TaskOutcomeStatus::Failure {
@@ -760,6 +767,9 @@ impl AppKernel {
                             data.len()
                         );
                     } else {
+                        if let Some(renderer) = render_context.as_deref_mut() {
+                            renderer.clear_viewport_gpu_image();
+                        }
                         self.session.viewport_image = Some(ViewportImage {
                             data,
                             width,
@@ -769,6 +779,9 @@ impl AppKernel {
                     }
                 }
                 AppMessage::ClearViewportImage => {
+                    if let Some(renderer) = render_context.as_deref_mut() {
+                        renderer.clear_viewport_gpu_image();
+                    }
                     self.session.viewport_image = None;
                     self.needs_redraw = true;
                 }

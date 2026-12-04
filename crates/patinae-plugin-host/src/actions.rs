@@ -135,7 +135,7 @@ impl PreparedAtomChanges {
             viewer.reconcile_recent_atoms();
         }
         if self.changed {
-            viewer.request_redraw();
+            viewer.set_viewport_image(None);
         }
         self.applied
     }
