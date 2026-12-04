@@ -16,6 +16,7 @@ impl NativeRenderer {
             auto_memory_policy: memory_policy,
             recovery,
             wgpu_errors,
+            logical_size: crate::native::DEFAULT_VIEWPORT,
             last_viewport_size: None,
             render_scene: CachedRenderScene::default(),
             projected_labels: ProjectedSceneLabels::default(),

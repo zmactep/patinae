@@ -53,6 +53,21 @@ impl RenderState {
         input: &RenderInput<'_>,
     ) -> Result<RenderArtifactSnapshot<'_>, crate::BufferSizeError> {
         self.sync(input)?;
+        // A command may be the first consumer of a newly loaded or edited scene.
+        // Finish pending compute work before lending instance counts and buffers.
+        let uniforms = self.uniforms;
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("patinae.artifact.prepare"),
+            });
+        self.prepare_geometry_buffers(
+            &mut encoder,
+            &uniforms,
+            super::math::hash_view_proj(&uniforms.view_proj),
+        );
+        self.ctx.queue.submit([encoder.finish()]);
 
         let mut buffers = Vec::new();
         let mut reps = Vec::new();

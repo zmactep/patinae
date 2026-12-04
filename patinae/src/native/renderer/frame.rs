@@ -9,6 +9,7 @@ impl NativeRenderer {
         width: u32,
         height: u32,
     ) -> ViewportRenderOutcome {
+        self.logical_size = (width.max(1), height.max(1));
         self.refresh_recovery_for_scene_change(&mut session.registry);
         if self.wgpu_errors.take_device_lost() {
             return self.block_after_device_loss();

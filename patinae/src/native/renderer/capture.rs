@@ -23,15 +23,7 @@ impl CaptureRenderer for NativeRenderer {
         themed: &ThemedPalette,
         clear_color: [f32; 3],
     ) -> Result<(), ViewerError> {
-        self.refresh_recovery_for_scene_change(registry);
-        if let Some(message) = self.apply_runtime_memory_policy(settings, registry) {
-            log::info!("{message}");
-        }
-        if self.recovery.is_blocked() {
-            return Err(ViewerError::capture_error(
-                "Rendering is blocked after GPU memory exhaustion",
-            ));
-        }
+        self.prepare_output(settings, registry)?;
         // Build per-atom colours + render objects via the same bridges the
         // live frame uses, so the captured PNG matches the on-screen scene
         // (modulo resolution).
@@ -217,14 +209,18 @@ impl CaptureRenderer for NativeRenderer {
 
     fn visit_render_artifacts(
         &mut self,
-        _camera: &mut Camera,
+        camera: &mut Camera,
         registry: &mut ObjectRegistry,
         settings: &Settings,
         named: &NamedPalette,
         themed: &ThemedPalette,
-        _clear_color: [f32; 3],
+        clear_color: [f32; 3],
         visitor: &mut dyn FnMut(RenderArtifactSnapshot<'_>) -> Result<(), String>,
     ) -> Result<(), ViewerError> {
+        self.prepare_output(settings, registry)?;
+        self.state.uniforms =
+            frame_uniforms_from_camera(camera, settings, self.logical_size, clear_color);
+        self.state.ctx.upload_frame(&self.state.uniforms);
         let markers = ResolvedSceneMarkers::default();
         let mut object_inputs = Vec::new();
         let mut map_inputs = Vec::new();
@@ -268,6 +264,28 @@ impl CaptureRenderer for NativeRenderer {
         registry.clear_all_dirty_objects();
 
         self.last_viewport_size = None;
+        Ok(())
+    }
+}
+
+impl NativeRenderer {
+    fn prepare_output(
+        &mut self,
+        settings: &Settings,
+        registry: &mut ObjectRegistry,
+    ) -> Result<(), ViewerError> {
+        self.refresh_recovery_for_scene_change(registry);
+        if let Some(message) = self.apply_runtime_memory_policy(settings, registry) {
+            log::info!("{message}");
+        }
+        if self.recovery.is_blocked() {
+            return Err(ViewerError::capture_error(
+                "Rendering is blocked after GPU memory exhaustion",
+            ));
+        }
+        if self.wgpu_errors.device_lost.load(Ordering::Relaxed) {
+            return Err(ViewerError::capture_error("GPU device lost"));
+        }
         Ok(())
     }
 }

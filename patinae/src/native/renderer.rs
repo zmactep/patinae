@@ -122,6 +122,8 @@ pub struct NativeRenderer {
     recovery: RenderMemoryRecoveryStage,
     /// Error signals reported outside explicit error scopes.
     wgpu_errors: WgpuErrorFlags,
+    /// Logical projection size even before any frame target has been allocated.
+    logical_size: (u32, u32),
     /// Last viewport size — used to detect resize before each frame.
     last_viewport_size: Option<(u32, u32)>,
     /// Persistent host-side render cache shared with the web viewer.

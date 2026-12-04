@@ -8,7 +8,7 @@ use patinae_plugin_host::{PluginDiscovery, PluginHost, PluginLoadSession};
 
 use crate::native::{gpu, plugins::PluginPump, renderer::NativeRenderer};
 
-const VIEWPORT: (u32, u32) = (1024, 768);
+use crate::native::DEFAULT_VIEWPORT as VIEWPORT;
 
 pub(crate) fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let script = path.to_str().ok_or("script path must be UTF-8")?;

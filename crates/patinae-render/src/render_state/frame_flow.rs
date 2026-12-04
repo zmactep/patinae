@@ -172,14 +172,24 @@ impl RenderState {
         if purpose == FramePurpose::Viewport {
             self.poll_viewport_lod();
         }
-        let compute_rebuilt = self.record_pending_compute_builds(encoder);
-        self.prepare_instance_draws(encoder);
-        self.dispatch_cull(encoder, uniforms, hash, compute_rebuilt);
+        self.prepare_geometry_buffers(encoder, uniforms, hash);
         if purpose == FramePurpose::Viewport {
             self.record_viewport_lod_readbacks(encoder);
         }
         self.record_shadow_pass(encoder, uniforms);
         hash
+    }
+
+    /// Build representation buffers and compact visible instances for all native consumers.
+    pub(super) fn prepare_geometry_buffers(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &crate::FrameUniforms,
+        hash: u64,
+    ) {
+        let compute_rebuilt = self.record_pending_compute_builds(encoder);
+        self.prepare_instance_draws(encoder);
+        self.dispatch_cull(encoder, uniforms, hash, compute_rebuilt);
     }
 
     #[cfg(feature = "stats")]
