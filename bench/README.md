@@ -134,16 +134,19 @@ task changes command execution, data ownership, and UI completion flow, so it is
 separate architecture work. Existing async fetch paths are task-based with a
 timeout, and the Python worker already has cancellation-style plumbing.
 
-### Native batch wall time
+## Native Batch Wall Time
 
 For an end-to-end comparison, build the default release binary and install
-its matching raytracer. Use the same GPU and binary for both runs. The
+its matching raytracer. Use the same GPU, binary, plugin and memory profile for both runs.
+Use a desktop configuration without startup commands in `patinaerc`. The
 following public PDB example includes loading, raster capture, two ray
 captures, readback and PNG encoding. Run it in a scratch directory.
 
 ```sh
 curl -fLO https://files.rcsb.org/download/1FSD.cif
 cat > batch.pml <<'PML'
+set theme, dark
+bg_color black
 load 1FSD.cif, sample
 hide everything
 show cartoon, sample

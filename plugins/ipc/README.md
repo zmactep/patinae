@@ -15,7 +15,9 @@ From the repository root, using the same revision as the Patinae application:
 cargo build --locked --release -p ipc-plugin
 mkdir -p ~/.patinae/plugins
 cp target/release/libipc_plugin.dylib ~/.patinae/plugins/
-PATINAE_IPC_SOCKET=/tmp/patinae-control.sock ./target/release/patinae
+socket_dir=$(mktemp -d)
+export PATINAE_IPC_SOCKET="$socket_dir/control.sock"
+./target/release/patinae --headless
 ```
 
 On Linux copy `libipc_plugin.so`. Build the application first with
@@ -25,9 +27,9 @@ and alternative installation directories.
 Set `PATINAE_IPC_SOCKET` before starting Patinae. Without it, the plugin loads
 but leaves the server disabled. Use a short socket path with an existing parent
 directory and a separate path for each application instance. A bind failure is
-reported in the startup log. Use `patinae --headless` with the same socket environment
-to serve a persistent display-free session. This mode requires a successful bind.
-Startup preserves occupied paths, including sockets left by a killed process.
+reported in the startup log. Omit `--headless` to open the desktop application.
+A persistent headless session requires a successful bind.
+Startup preserves occupied paths. After a forced shutdown, use a fresh socket directory.
 
 ## Protocol quick start
 
@@ -91,7 +93,7 @@ ordinary host tasks; reconnect and query their IDs.
 ## Other operations
 
 `GetState` returns scene information, `GetView` returns the 18-value view,
-`ShowWindow` and `HideWindow` control visibility, and `Quit` closes the application.
+`ShowWindow` and `HideWindow` control desktop window visibility and have no effect in headless sessions, and `Quit` closes the application.
 
 `RegisterCommand` and `UnregisterCommand` manage client-provided commands.
 An invocation produces a `CallbackRequest` carrying `id`, `task_id`, `name`, and
