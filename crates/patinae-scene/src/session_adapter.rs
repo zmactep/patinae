@@ -240,8 +240,19 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
             return Ok(None);
         };
         target
-            .save_viewport_gpu_image(path)
-            .map_err(|e| e.to_string())
+            .check_gpu_health(&mut self.session.registry, &self.session.settings, false)
+            .map_err(|e| e.to_string())?;
+        let saved = target.save_viewport_gpu_image(path);
+        if !matches!(saved, Ok(None)) {
+            target
+                .check_gpu_health(
+                    &mut self.session.registry,
+                    &self.session.settings,
+                    saved.is_ok(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        saved.map_err(|e| e.to_string())
     }
 
     fn clear_viewport_gpu_image(&mut self) {
@@ -317,6 +328,25 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
                 visitor,
             )
             .map_err(|e| e.to_string())
+    }
+
+    fn pending_gpu_error(&self) -> Option<String> {
+        self.render_context
+            .as_deref()
+            .and_then(CaptureRenderer::pending_gpu_error)
+    }
+
+    fn check_gpu_health(&mut self, completed: bool) -> Result<(), String> {
+        if let Some(target) = self.render_context.as_deref_mut() {
+            target
+                .check_gpu_health(
+                    &mut self.session.registry,
+                    &self.session.settings,
+                    completed,
+                )
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
     }
 
     fn gpu_device(&self) -> Option<&wgpu::Device> {

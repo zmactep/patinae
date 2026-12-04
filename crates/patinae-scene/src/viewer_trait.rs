@@ -694,6 +694,16 @@ pub trait ViewerLike {
     // GPU Access — Optional Overrides
     // =========================================================================
 
+    /// Peek at a device error before committing a GPU batch's output file.
+    fn pending_gpu_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Check a GPU command boundary. A completed operation may end a recovery retry.
+    fn check_gpu_health(&mut self, _completed: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Get the wgpu device (if available)
     fn gpu_device(&self) -> Option<&wgpu::Device> {
         None

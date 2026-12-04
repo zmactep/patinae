@@ -61,11 +61,13 @@ pub(super) fn patinae_wgpu_configuration(
 
     let instance = patinae_wgpu_instance(&settings);
 
-    let adapter = crate::native::gpu::choose_adapter(&instance, settings.power_preference)?;
+    let adapter = crate::native::gpu::choose_adapter(
+        &instance,
+        settings.power_preference,
+        settings.backends,
+        false,
+    )?;
     let adapter_info = adapter.get_info();
-    if adapter_info.device_type == wgpu::DeviceType::Cpu {
-        return Err(no_hardware_wgpu_adapter_error(settings.backends, Some(&adapter_info)).into());
-    }
     log_selected_gpu(&adapter_info);
     let (device, queue) = crate::native::gpu::request_device(
         &adapter,

@@ -25,6 +25,18 @@ pub fn capture_png(
     frame_uniforms: &FrameUniforms,
     input: &RenderInput,
 ) -> Result<(), CaptureError> {
+    let rgba = capture_straight_rgba(state, width, height, frame_uniforms, input)?;
+    save_rgba_png(path, width.max(1), height.max(1), &rgba)
+}
+
+/// Read straight-alpha pixels from the PNG capture pass.
+pub fn capture_straight_rgba(
+    state: &mut RenderState,
+    width: u32,
+    height: u32,
+    frame_uniforms: &FrameUniforms,
+    input: &RenderInput,
+) -> Result<Vec<u8>, CaptureError> {
     let width = width.max(1);
     let height = height.max(1);
     state
@@ -32,14 +44,25 @@ pub fn capture_png(
         .map_err(|err| CaptureError::Gpu(err.to_string()))?;
     let readback = state.submit_capture((width, height), *frame_uniforms, state.clear_color())?;
     readback.map_blocking(&state.ctx.device)?;
-    let tightly_packed = readback.take_mapped_straight_rgba()?;
-    let buffer = image::RgbaImage::from_raw(width, height, tightly_packed).ok_or(
-        CaptureError::Image("RgbaImage::from_raw size mismatch".into()),
-    )?;
-    buffer
-        .save_with_format(path, image::ImageFormat::Png)
-        .map_err(|e| CaptureError::Image(format!("PNG encode failed: {e}")))?;
-    Ok(())
+    readback.take_mapped_straight_rgba()
+}
+
+/// Write straight-alpha RGBA8 pixels as a PNG.
+pub fn save_rgba_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), CaptureError> {
+    image::save_buffer_with_format(
+        path,
+        rgba,
+        width,
+        height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| CaptureError::Image(format!("PNG encode failed: {e}")))
 }
 
 /// Render `input` headlessly and return tightly packed premultiplied RGBA8 bytes.

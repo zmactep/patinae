@@ -10,20 +10,20 @@ mod recovery;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::{
     copy_rgba_buffer_to_viewport_texture, is_wgpu_oom, render_memory_policy_from_settings,
     DisplayedGeometry, GeometryExportOptions, GpuViewportImage, RenderArtifactSnapshot,
-    RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryStage,
-    RenderState, SceneLod, TraceGeometryChunk,
+    RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryAction,
+    RenderMemoryRecoveryStage, RenderState, SceneLod, TraceGeometryChunk,
 };
 #[cfg(feature = "gui")]
 use patinae_render::{
     estimate_texture_2d_bytes, picking::readback::PendingPick, GpuMemoryCategory,
-    GpuMemorySnapshot, GpuMemoryUsage, RenderMemoryRecoveryAction, RenderSyncTimings,
+    GpuMemorySnapshot, GpuMemoryUsage, RenderSyncTimings,
 };
 use patinae_scene::bridge::{
     configure_frame_effects, frame_uniforms_from_camera, visit_render_scene_deferred,
@@ -49,22 +49,28 @@ pub struct AdapterInfo {
     pub backend: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct WgpuErrorFlags {
     oom: Arc<AtomicBool>,
     device_lost: Arc<AtomicBool>,
-}
-
-impl Default for WgpuErrorFlags {
-    fn default() -> Self {
-        Self {
-            oom: Arc::new(AtomicBool::new(false)),
-            device_lost: Arc::new(AtomicBool::new(false)),
-        }
-    }
+    diagnostic: Arc<Mutex<Option<String>>>,
 }
 
 impl WgpuErrorFlags {
+    fn take_diagnostic(&self) -> Option<String> {
+        self.diagnostic.lock().unwrap().take()
+    }
+
+    fn pending_error(&self) -> Option<String> {
+        if self.device_lost() {
+            return Some("GPU device lost".into());
+        }
+        if self.oom.load(Ordering::Relaxed) {
+            return Some("GPU out of memory".into());
+        }
+        self.diagnostic.lock().unwrap().clone()
+    }
+
     fn mark_oom(&self) {
         self.oom.store(true, Ordering::Relaxed);
     }
@@ -77,9 +83,8 @@ impl WgpuErrorFlags {
         self.oom.swap(false, Ordering::Relaxed)
     }
 
-    #[cfg(feature = "gui")]
-    fn take_device_lost(&self) -> bool {
-        self.device_lost.swap(false, Ordering::Relaxed)
+    fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
     }
 }
 

@@ -11,10 +11,10 @@ mod window_events;
 mod gpu_config;
 use gpu_config::*;
 mod bootstrap;
+#[cfg(test)]
+use crate::native::gpu::no_hardware_wgpu_adapter_error;
 #[cfg(any(target_os = "windows", test))]
 use bootstrap::cpu_wgpu_adapter_error;
-#[cfg(any(not(target_os = "windows"), test))]
-use bootstrap::no_hardware_wgpu_adapter_error;
 pub(crate) use bootstrap::run;
 #[cfg(test)]
 use bootstrap::startup_renderer_error_message;

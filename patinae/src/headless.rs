@@ -27,11 +27,26 @@ pub(crate) fn run(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     }
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
     descriptor.backends = gpu::patinae_wgpu_backends(wgpu::Backends::from_env(), cfg!(windows));
+    let backends = descriptor.backends;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = gpu::choose_adapter(&instance, wgpu::PowerPreference::HighPerformance)?;
+    let adapter = gpu::choose_adapter(
+        &instance,
+        wgpu::PowerPreference::HighPerformance,
+        backends,
+        std::env::var("PATINAE_ALLOW_SOFTWARE_GPU").as_deref() == Ok("1"),
+    )?;
 
     let (device, queue) = gpu::request_device(&adapter, Default::default())?;
-    let (mut renderer, info) = NativeRenderer::prepare(device, queue).finish();
+    let (mut renderer, info) = NativeRenderer::prepare(
+        device,
+        queue,
+        patinae_render::RenderConfig {
+            picking: patinae_render::PickingMode::Disabled,
+            selection_overlay: false,
+            ..Default::default()
+        },
+    )
+    .finish();
 
     if let Some(info) = info {
         log::info!("Headless adapter: {} ({})", info.device_name, info.backend);

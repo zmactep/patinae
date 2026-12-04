@@ -15,8 +15,10 @@ pub(crate) fn patinae_wgpu_backends(
 pub(crate) fn choose_adapter(
     instance: &wgpu::Instance,
     power_preference: wgpu::PowerPreference,
-) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
-    pollster::block_on(async {
+    backends: wgpu::Backends,
+    allow_software: bool,
+) -> Result<wgpu::Adapter, Box<dyn std::error::Error>> {
+    let adapter = pollster::block_on(async {
         match wgpu::util::initialize_adapter_from_env(instance, None).await {
             Ok(adapter) => Ok(adapter),
             Err(_) => {
@@ -30,7 +32,25 @@ pub(crate) fn choose_adapter(
                     .await
             }
         }
-    })
+    })?;
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu && !allow_software {
+        return Err(no_hardware_wgpu_adapter_error(backends, Some(&info)).into());
+    }
+    Ok(adapter)
+}
+
+pub(crate) fn no_hardware_wgpu_adapter_error(
+    backends: wgpu::Backends,
+    selected_cpu_adapter: Option<&wgpu::AdapterInfo>,
+) -> std::io::Error {
+    let selected = selected_cpu_adapter
+        .map(|info| format!("; selected adapter was {} ({:?})", info.name, info.backend))
+        .unwrap_or_default();
+    std::io::Error::other(format!(
+        "No hardware-accelerated WGPU adapter is available for {backends:?}{selected}. \
+         CPU/WARP/llvmpipe software rendering is disabled."
+    ))
 }
 
 pub(crate) fn request_device(

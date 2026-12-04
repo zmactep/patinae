@@ -45,11 +45,15 @@ impl NativeRenderer {
         };
         let (device, queue) = (device.clone(), queue.clone());
         Some(crate::renderer_startup::RendererStartup::new(move || {
-            Self::prepare(device, queue)
+            Self::prepare(device, queue, RenderConfig::default())
         }))
     }
 
-    pub(crate) fn prepare(device: wgpu::Device, queue: wgpu::Queue) -> PreparedViewport {
+    pub(crate) fn prepare(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        mut config: RenderConfig,
+    ) -> PreparedViewport {
         // Explicit diagnostic fault injection, bounded to avoid accidental long stalls.
         if let Some(delay) = std::env::var("PATINAE_DEBUG_RENDER_PREPARE_DELAY_MS")
             .ok()
@@ -81,10 +85,7 @@ impl NativeRenderer {
         log_wgpu_device_diagnostics(&device);
         let wgpu_errors = install_wgpu_error_handlers(&device);
 
-        let config = RenderConfig {
-            memory: memory_policy,
-            ..Default::default()
-        };
+        config.memory = memory_policy;
         let state = RenderState::prepare_with_config(
             Arc::new(device),
             Arc::new(queue),
@@ -132,6 +133,12 @@ pub(super) fn install_wgpu_error_handlers(device: &wgpu::Device) -> WgpuErrorFla
             log::warn!("Uncaptured WGPU OOM: {error}");
         } else {
             log::error!("Uncaptured WGPU error: {error}");
+            // Later validation errors can be consequences of the first one.
+            uncaptured
+                .diagnostic
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| error.to_string());
         }
     }));
     let lost = flags.clone();

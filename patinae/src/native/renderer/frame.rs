@@ -10,12 +10,15 @@ impl NativeRenderer {
         height: u32,
     ) -> ViewportRenderOutcome {
         self.logical_size = (width.max(1), height.max(1));
-        self.refresh_recovery_for_scene_change(&mut session.registry);
-        if self.wgpu_errors.take_device_lost() {
-            return self.block_after_device_loss();
+        if self.wgpu_errors.device_lost() {
+            return ViewportRenderOutcome::recovery(self.block_after_device_loss(), false);
         }
+        self.refresh_recovery_for_scene_change(&mut session.registry);
         if self.wgpu_errors.take_oom() {
-            return self.recover_after_oom(session);
+            return ViewportRenderOutcome::recovery(
+                self.recover_after_oom(&mut session.registry),
+                !self.recovery.is_blocked(),
+            );
         }
 
         if let Some(warning) =
@@ -37,7 +40,10 @@ impl NativeRenderer {
             };
         }
 
-        match self.render_frame_scoped(session, width, height) {
+        let frame = self.render_frame_scoped(session, width, height);
+        let diagnostic = self.wgpu_errors.take_diagnostic();
+        match frame {
+            Ok(_) if diagnostic.is_some() => ViewportRenderOutcome::recovery(diagnostic, false),
             Ok(texture) => match slint::Image::try_from(texture) {
                 Ok(image) => {
                     self.recovery.record_success();
@@ -48,8 +54,13 @@ impl NativeRenderer {
                     ViewportRenderOutcome::frame(None)
                 }
             },
-            Err(ViewportRenderFailure::OutOfMemory) => self.recover_after_oom(session),
-            Err(ViewportRenderFailure::DeviceLost) => self.block_after_device_loss(),
+            Err(ViewportRenderFailure::OutOfMemory) => ViewportRenderOutcome::recovery(
+                self.recover_after_oom(&mut session.registry),
+                !self.recovery.is_blocked(),
+            ),
+            Err(ViewportRenderFailure::DeviceLost) => {
+                ViewportRenderOutcome::recovery(self.block_after_device_loss(), false)
+            }
             // The renderer queues a deduplicated warning. Unlike OOM, a hard
             // resource limit cannot be fixed by lowering the quality profile.
             Err(ViewportRenderFailure::ResourceLimit) => {
