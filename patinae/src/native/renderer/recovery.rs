@@ -31,6 +31,7 @@ impl NativeRenderer {
         );
     }
 
+    #[cfg(feature = "gui")]
     pub(super) fn render_frame_scoped(
         &mut self,
         session: &mut Session,
@@ -57,6 +58,7 @@ impl NativeRenderer {
         texture.map_err(|_| ViewportRenderFailure::ResourceLimit)
     }
 
+    #[cfg(feature = "gui")]
     pub(super) fn recover_after_oom(&mut self, session: &mut Session) -> ViewportRenderOutcome {
         match self.recovery.advance_after_oom() {
             RenderMemoryRecoveryAction::RetryAfterDefrag { profile } => {
@@ -92,6 +94,7 @@ impl NativeRenderer {
         }
     }
 
+    #[cfg(feature = "gui")]
     pub(super) fn block_after_device_loss(&mut self) -> ViewportRenderOutcome {
         let base_profile = self.recovery.base_profile();
         let last_profile = self.recovery.effective_profile();
@@ -108,6 +111,7 @@ impl NativeRenderer {
 
     // Renderer-owned invalidation must be acknowledged immediately: it is not
     // a user scene change and must not reset the next recovery step.
+    #[cfg(feature = "gui")]
     pub(super) fn prepare_oom_retry(&mut self, session: &mut Session) {
         self.drop_transient_resources();
         let compaction = self.state.force_scene_store_compaction();
@@ -169,10 +173,12 @@ impl NativeRenderer {
         self.color_textures_next = 0;
     }
 
+    #[cfg(feature = "gui")]
     pub(crate) fn clear_viewport_gpu_image(&mut self) -> bool {
         self.viewport_gpu_image.take().is_some()
     }
 
+    #[cfg(feature = "gui")]
     pub(crate) fn invalidate_live_textures(&mut self) {
         self.last_viewport_size = None;
         self.color_textures.clear();
@@ -180,7 +186,7 @@ impl NativeRenderer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui"))]
 mod tests {
     use super::*;
 

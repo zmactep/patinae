@@ -29,6 +29,7 @@ impl NativeRenderer {
     }
 
     /// Capture owned GPU handles; defer all preparation until after the first frame.
+    #[cfg(feature = "gui")]
     pub(crate) fn schedule(
         api: &slint::GraphicsAPI,
     ) -> Option<crate::renderer_startup::RendererStartup<PreparedViewport>> {
@@ -41,7 +42,7 @@ impl NativeRenderer {
         }))
     }
 
-    pub(super) fn prepare(device: wgpu::Device, queue: wgpu::Queue) -> PreparedViewport {
+    pub(crate) fn prepare(device: wgpu::Device, queue: wgpu::Queue) -> PreparedViewport {
         // Explicit diagnostic fault injection, bounded to avoid accidental long stalls.
         if let Some(delay) = std::env::var("PATINAE_DEBUG_RENDER_PREPARE_DELAY_MS")
             .ok()

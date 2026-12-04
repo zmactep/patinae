@@ -1,7 +1,9 @@
 //! Native GPU renderer for desktop presentation and batch capture.
 
 mod capture;
+#[cfg(feature = "gui")]
 mod frame;
+#[cfg(feature = "gui")]
 mod picking;
 mod preparation;
 mod recovery;
@@ -30,6 +32,7 @@ use patinae_scene::bridge::{
 };
 
 const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+#[cfg(feature = "gui")]
 const LARGE_LOD_HOVER_PICK_INTERVAL: Duration = Duration::from_millis(33);
 
 pub struct AdapterInfo {
@@ -71,12 +74,14 @@ impl WgpuErrorFlags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "gui")]
 enum ViewportRenderFailure {
     OutOfMemory,
     DeviceLost,
     ResourceLimit,
 }
 
+#[cfg(feature = "gui")]
 pub(crate) struct ViewportRenderOutcome {
     pub(crate) image: Option<slint::Image>,
     pub(crate) warning: Option<String>,
@@ -84,6 +89,7 @@ pub(crate) struct ViewportRenderOutcome {
     pub(crate) present_frame: bool,
 }
 
+#[cfg(feature = "gui")]
 impl ViewportRenderOutcome {
     fn frame(image: Option<slint::Image>) -> Self {
         Self {
@@ -155,6 +161,7 @@ impl PreparedViewport {
     }
 }
 
+#[cfg(feature = "gui")]
 impl NativeRenderer {
     /// Projects all annotation labels resolved for the latest rendered frame.
     pub(crate) fn annotation_labels(
@@ -223,5 +230,5 @@ impl NativeRenderer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui"))]
 mod tests;

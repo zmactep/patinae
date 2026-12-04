@@ -11,14 +11,20 @@ description = "Slint-based GUI for Patinae"
 name = "patinae"
 path = "src/main.rs"
 
+[features]
+default = ["full"]
+full = ["gui", "headless"]
+gui = ["dep:slint", "dep:slint-build", "dep:webbrowser", "dep:copypasta", "dep:rfd", "dep:ab_glyph", "dep:pulldown-cmark", "dep:objc2", "dep:objc2-app-kit", "dep:raw-window-handle"]
+headless = []
+
 [dependencies]
-slint = { workspace = true }
+slint = { optional = true, workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-webbrowser = { workspace = true }
+webbrowser = { optional = true, workspace = true }
 patinae-cmd = { workspace = true, features = ["native-io", "traj"] }
 patinae-color = { workspace = true }
 patinae-framework = { workspace = true }
@@ -32,19 +38,19 @@ patinae-settings = { workspace = true }
 lin_alg = { workspace = true }
 pollster = "0.4"
 image = { workspace = true }
-ab_glyph = { workspace = true }
+ab_glyph = { optional = true, workspace = true }
 tokio = { workspace = true }
-copypasta = "0.10"
-pulldown-cmark = { version = "0.13", default-features = false }
-rfd = "0.17.2"
+copypasta = { optional = true, version = "0.10" }
+pulldown-cmark = { optional = true, version = "0.13", default-features = false }
+rfd = { optional = true, version = "0.17.2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.5"
-objc2-app-kit = { version = "0.2", features = ["NSWindow", "NSColor", "NSResponder", "NSView", "NSApplication", "NSAppearance", "NSRunningApplication"] }
-raw-window-handle = "0.6"
+objc2 = { optional = true, version = "0.5" }
+objc2-app-kit = { optional = true, version = "0.2", features = ["NSWindow", "NSColor", "NSResponder", "NSView", "NSApplication", "NSAppearance", "NSRunningApplication"] }
+raw-window-handle = { optional = true, version = "0.6" }
 
 [build-dependencies]
-slint-build = "~1.18.1"
+slint-build = { optional = true, version = "~1.18.1" }
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.18.1"

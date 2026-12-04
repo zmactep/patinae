@@ -2,17 +2,7 @@
 
 use super::*;
 
-pub(super) fn patinae_wgpu_backends(
-    env_backends: Option<slint::wgpu_30::wgpu::Backends>,
-    is_windows: bool,
-) -> slint::wgpu_30::wgpu::Backends {
-    let backends = if is_windows {
-        env_backends.unwrap_or(slint::wgpu_30::wgpu::Backends::DX12)
-    } else {
-        env_backends.unwrap_or_default()
-    };
-    backends & !slint::wgpu_30::wgpu::Backends::GL
-}
+pub(super) use crate::native::gpu::patinae_wgpu_backends;
 
 pub(super) fn patinae_wgpu_settings() -> slint::wgpu_30::WGPUSettings {
     let mut settings = slint::wgpu_30::WGPUSettings::default();
@@ -67,88 +57,25 @@ pub(super) fn patinae_wgpu_configuration(
 #[cfg(not(target_os = "windows"))]
 pub(super) fn patinae_wgpu_configuration(
 ) -> Result<slint::wgpu_30::WGPUConfiguration, Box<dyn std::error::Error>> {
-    let mut settings = patinae_wgpu_settings();
+    let settings = patinae_wgpu_settings();
 
     let instance = patinae_wgpu_instance(&settings);
 
-    let adapter = pollster::block_on(async {
-        match slint::wgpu_30::wgpu::util::initialize_adapter_from_env(&instance, None).await {
-            Ok(adapter) => Ok(adapter),
-            Err(_) => {
-                instance
-                    .request_adapter(&slint::wgpu_30::wgpu::RequestAdapterOptions {
-                        power_preference: settings.power_preference,
-                        force_fallback_adapter: false,
-                        compatible_surface: None,
-                        ..Default::default()
-                    })
-                    .await
-            }
-        }
-    })?;
-
-    let adapter_limits = adapter.limits();
-    let adapter_features = adapter.features();
+    let adapter = crate::native::gpu::choose_adapter(&instance, settings.power_preference)?;
     let adapter_info = adapter.get_info();
-    if adapter_info.device_type == slint::wgpu_30::wgpu::DeviceType::Cpu {
+    if adapter_info.device_type == wgpu::DeviceType::Cpu {
         return Err(no_hardware_wgpu_adapter_error(settings.backends, Some(&adapter_info)).into());
     }
     log_selected_gpu(&adapter_info);
-    let memory_policy = crate::gpu_startup::memory_policy(
-        &adapter_info,
-        &adapter_limits,
-        patinae_render::adapter_memory_budget(&adapter),
-        "provisional-adapter",
-    );
-    crate::allocator_startup::apply(memory_policy.profile)?;
-    if let Some(notice) = crate::allocator_startup::restart_notice(memory_policy.profile) {
-        log::info!("{notice}");
-    }
-    settings.device_memory_hints = memory_policy.wgpu_memory_hints();
-    let binding_array_features = slint::wgpu_30::wgpu::Features::BUFFER_BINDING_ARRAY
-        | slint::wgpu_30::wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY;
-    let requested_binding_array_features = adapter_features & binding_array_features;
-    let requested_timestamp_query_feature =
-        adapter_features & slint::wgpu_30::wgpu::Features::TIMESTAMP_QUERY;
-    settings.device_required_features |=
-        requested_binding_array_features | requested_timestamp_query_feature;
-    let required_limits = required_device_limits(&adapter_limits)?;
-    log::info!(
-        "wgpu limits: adapter max_storage_buffer_binding_size={} max_buffer_size={}; \
-         requested max_storage_buffer_binding_size={} max_buffer_size={} \
-         max_storage_buffers_per_shader_stage={}",
-        adapter_limits.max_storage_buffer_binding_size,
-        adapter_limits.max_buffer_size,
-        required_limits.max_storage_buffer_binding_size,
-        required_limits.max_buffer_size,
-        required_limits.max_storage_buffers_per_shader_stage,
-    );
-    log::info!(
-        "wgpu optional features: buffer_binding_array={} storage_resource_binding_array={} timestamp_query={}",
-        requested_binding_array_features
-            .contains(slint::wgpu_30::wgpu::Features::BUFFER_BINDING_ARRAY),
-        requested_binding_array_features
-            .contains(slint::wgpu_30::wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY),
-        requested_timestamp_query_feature.contains(slint::wgpu_30::wgpu::Features::TIMESTAMP_QUERY),
-    );
-    log::info!(
-        "render memory profile: profile={} allocation_budget={:?} memory_hints={:?}",
-        memory_policy.profile,
-        memory_policy.budget_bytes,
-        settings.device_memory_hints
-    );
-
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &slint::wgpu_30::wgpu::DeviceDescriptor {
+    let (device, queue) = crate::native::gpu::request_device(
+        &adapter,
+        wgpu::DeviceDescriptor {
             label: settings.device_label.as_deref(),
             required_features: settings.device_required_features,
-            required_limits,
             experimental_features: settings.device_experimental_features,
-            memory_hints: settings.device_memory_hints,
-            trace: slint::wgpu_30::wgpu::Trace::default(),
+            ..Default::default()
         },
-    ))?;
-
+    )?;
     Ok(slint::wgpu_30::WGPUConfiguration::Manual {
         instance,
         adapter,
