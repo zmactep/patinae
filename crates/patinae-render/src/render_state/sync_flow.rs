@@ -141,7 +141,9 @@ impl RenderState {
             if let Some(existing) = self.scene.scene_store.slot(obj.object_id) {
                 let new_atom_count = obj.molecule.atom_count() as u32;
 
-                if existing.atom_count != new_atom_count {
+                if existing.atom_count != new_atom_count
+                    || existing.bond_count != obj.molecule.bond_count() as u32
+                {
                     evict_object_ids.push(obj.object_id.0);
                 }
             }
@@ -190,6 +192,18 @@ impl RenderState {
 
         let mut object_offsets_changed = false;
 
+        if self
+            .scene
+            .scene_store
+            .retain_objects(input.objects.iter().map(|obj| obj.object_id))
+        {
+            scene_changed = true;
+            picking_cache_dirty = true;
+            draw_order_dirty = true;
+            bounds_dirty = true;
+            object_offsets_changed = true;
+        }
+
         // Push every input object into the scene store first — every rep
 
         // reads its data from there.
@@ -237,17 +251,6 @@ impl RenderState {
             }
 
             self.scene.scene_store.sync_object(obj, effective_dirty);
-        }
-        if self
-            .scene
-            .scene_store
-            .retain_objects(input.objects.iter().map(|obj| obj.object_id))
-        {
-            scene_changed = true;
-            picking_cache_dirty = true;
-            draw_order_dirty = true;
-            bounds_dirty = true;
-            object_offsets_changed = true;
         }
         let mut scene_store_compaction = if retry
             || self

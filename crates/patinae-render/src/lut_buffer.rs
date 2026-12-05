@@ -66,6 +66,12 @@ impl<T: Pod> GrowableStorageBuffer<T> {
         self.cpu.resize(len, default);
     }
 
+    /// Start a new scene in the existing staging and GPU allocations.
+    pub(crate) fn clear_entries(&mut self) {
+        self.cpu.clear();
+        self.dirty = DirtySpans::Clean;
+    }
+
     /// Read-only access to the CPU staging vec.
     pub fn cpu(&self) -> &[T] {
         &self.cpu
