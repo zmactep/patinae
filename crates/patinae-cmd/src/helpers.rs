@@ -95,6 +95,9 @@ pub fn for_each_selected_molecule_mut(
         }
     }
 
+    if total > 0 {
+        viewer.clear_viewport_image();
+    }
     Ok(total)
 }
 

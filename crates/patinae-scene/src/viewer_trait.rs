@@ -96,11 +96,15 @@ pub trait ViewerLike {
 
     /// Inserts an object through the shared session mutation seam.
     fn insert_object(&mut self, object: Box<dyn Object>) {
+        self.clear_viewport_image();
         self.session_mut().insert_object(object);
     }
 
     /// Inserts objects sequentially and reconciles recent paths once.
     fn insert_objects(&mut self, objects: Vec<Box<dyn Object>>) {
+        if !objects.is_empty() {
+            self.clear_viewport_image();
+        }
         self.session_mut().insert_objects(objects);
     }
 
@@ -115,7 +119,11 @@ pub trait ViewerLike {
 
     /// Remove an object through the shared session mutation seam.
     fn remove_object(&mut self, name: &str) -> bool {
-        self.session_mut().remove_object(name)
+        let removed = self.session_mut().remove_object(name);
+        if removed {
+            self.clear_viewport_image();
+        }
+        removed
     }
 
     /// Remove molecule atoms through the shared session mutation seam.
@@ -128,12 +136,18 @@ pub trait ViewerLike {
         source_name: &str,
         indices: &[patinae_mol::AtomIndex],
     ) -> SceneResult<usize> {
-        self.session_mut()
-            .remove_molecule_atoms(source_name, indices)
+        let removed = self
+            .session_mut()
+            .remove_molecule_atoms(source_name, indices)?;
+        if removed > 0 {
+            self.clear_viewport_image();
+        }
+        Ok(removed)
     }
 
     /// Clear all objects through the shared session mutation seam.
     fn clear_objects(&mut self) {
+        self.clear_viewport_image();
         self.session_mut().clear_objects();
     }
 
@@ -680,6 +694,16 @@ pub trait ViewerLike {
     // GPU Access — Optional Overrides
     // =========================================================================
 
+    /// Peek at a device error before committing a GPU batch's output file.
+    fn pending_gpu_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Check a GPU command boundary. A completed operation may end a recovery retry.
+    fn check_gpu_health(&mut self, _completed: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Get the wgpu device (if available)
     fn gpu_device(&self) -> Option<&wgpu::Device> {
         None
@@ -815,7 +839,9 @@ pub trait ViewerLike {
 
     /// Sync the movie's current frame to all objects' display states and camera.
     fn sync_movie_to_objects(&mut self) {
-        self.session_mut().sync_movie_frame();
+        if self.session_mut().sync_movie_frame() {
+            self.clear_viewport_image();
+        }
     }
 
     /// Set frames per second

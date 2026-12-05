@@ -1434,15 +1434,31 @@ impl Command for AbiCommandProxy {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let input =
-            command_runtime_input_from_context(ctx, args, self.command.runtime_requirements)
-                .map_err(|error| CmdError::execution(format!("plugin command input: {error}")))?;
-        let execute = self
-            .command
-            .vtable
-            .execute
-            .ok_or_else(|| CmdError::execution("plugin command execute callback was null"))?;
-        let mut output: WireCommandOutput = {
+        let requirements = self.command.runtime_requirements;
+        let uses_gpu = [
+            CommandRuntimeRequirements::GPU_COMMANDS,
+            CommandRuntimeRequirements::RENDER_ARTIFACTS,
+            CommandRuntimeRequirements::TRACE_GEOMETRY_STREAM,
+            CommandRuntimeRequirements::DISPLAYED_GEOMETRY,
+        ]
+        .iter()
+        .any(|&requirement| requirements.contains(requirement));
+        if uses_gpu {
+            ctx.viewer
+                .check_gpu_health(false)
+                .map_err(CmdError::execution)?;
+        }
+        let output: Result<WireCommandOutput, CmdError> = (|| {
+            let input =
+                command_runtime_input_from_context(ctx, args, self.command.runtime_requirements)
+                    .map_err(|error| {
+                        CmdError::execution(format!("plugin command input: {error}"))
+                    })?;
+            let execute =
+                self.command.vtable.execute.ok_or_else(|| {
+                    CmdError::execution("plugin command execute callback was null")
+                })?;
+
             let mut runtime_state = HostCommandRuntimeState::with_cache(
                 ctx.viewer,
                 self.command.runtime_requirements,
@@ -1462,8 +1478,16 @@ impl Command for AbiCommandProxy {
                     )
                 }
             })
+            .map_err(CmdError::execution)
+        })();
+        // Artifact handles have been released. Surface allocation errors even when
+        // the plugin returned an error, without repeating command side effects.
+        if uses_gpu {
+            ctx.viewer
+                .check_gpu_health(output.as_ref().is_ok_and(|reply| reply.result.is_ok()))
+                .map_err(CmdError::execution)?;
         }
-        .map_err(CmdError::execution)?;
+        let mut output = output?;
         for request in &mut output.task_requests {
             if let patinae_cmd::AsyncCommandRequest::Plugin(request) = request {
                 request.executor = self.task_owner.clone();

@@ -11,10 +11,10 @@ mod window_events;
 mod gpu_config;
 use gpu_config::*;
 mod bootstrap;
+#[cfg(test)]
+use crate::native::gpu::no_hardware_wgpu_adapter_error;
 #[cfg(any(target_os = "windows", test))]
 use bootstrap::cpu_wgpu_adapter_error;
-#[cfg(any(not(target_os = "windows"), test))]
-use bootstrap::no_hardware_wgpu_adapter_error;
 pub(crate) use bootstrap::run;
 #[cfg(test)]
 use bootstrap::startup_renderer_error_message;
@@ -53,6 +53,7 @@ use patinae_framework::message::AppMessage;
 use patinae_framework::plugin_ui::{PanelEvent, PanelEventKind, PanelValue};
 use patinae_framework::topics::{self, SaveFileRequest, SAVE_FILE_REQUEST_TOPIC};
 use patinae_plugin_host::PluginHost;
+#[cfg(any(target_os = "windows", test))]
 use patinae_render::required_device_limits;
 use patinae_render::{
     bytes_to_mib, FrameStatsHistory, RenderMemoryProfile, RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE,
@@ -75,10 +76,10 @@ use crate::bridges::plugins::PluginBridge;
 use crate::bridges::repl::ReplBridge;
 use crate::bridges::sequence::SequenceBridge;
 use crate::bridges::viewport::ViewportBridge;
-use crate::components::viewport::ViewportRenderer;
 #[cfg(not(target_os = "windows"))]
 use crate::display_recovery::log_selected_gpu;
 use crate::display_recovery::{log_window_event, request_display_recovery_redraw, DisplayRecovery};
+use crate::native::renderer::NativeRenderer;
 use crate::native_file_actions::{enqueue_file_action, quote_command_arg, NativeFileSource};
 use crate::plugin_startup::PluginStartup;
 use crate::recent_files::RecentFilesBridge;

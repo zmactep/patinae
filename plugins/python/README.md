@@ -1,8 +1,8 @@
 # Python plugin
 
-Run Python inside the Patinae desktop application. The plugin embeds CPython
+Run Python in desktop or headless Patinae sessions. The plugin embeds CPython
 and adds inline execution, `.py` script loading, per-atom expressions, and a
-Python editor panel. Scripts control the current desktop scene through `cmd`.
+Python editor panel. Scripts control the current scene through `cmd`.
 
 This is the native interpreter plugin. The separate [Python package](../../python/README.md)
 provides `patinae`, `cmd`, and notebook support; it must be importable by the
@@ -31,6 +31,12 @@ Use the wheel built from this checkout if the output directory also contains
 older wheels. `make plugins` stages the native libraries beside the executable.
 The local `.venv` supplies the matching interpreter and installed package at
 startup; no environment activation is needed.
+
+To run a headless script in this environment:
+
+```sh
+uv run --no-project --python .venv/bin/python ./target/release/patinae --headless analysis.py
+```
 
 To build only this plugin, select the interpreter explicitly:
 
@@ -118,6 +124,8 @@ to a file from the script when needed.
 
 ## Troubleshooting
 
+- On Linux, if importing a CPython extension reports an undefined Python
+  symbol, preload the shared `libpython` linked by the plugin at launch.
 - **No matching Python found:** the runtime major/minor version must match the
   CPython used at build time. Startup logs report that version. Discovery checks
   the bundled interpreter, `VIRTUAL_ENV`, the current directory's `.venv`, then

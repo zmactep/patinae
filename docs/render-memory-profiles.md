@@ -2,7 +2,7 @@
 
 Memory profiles control how much GPU memory Patinae keeps available for rendering,
 which visual effects it permits, and how it handles scenes that exceed its
-allocation budget. They affect the interactive viewport on desktop and web.
+allocation budget. They apply to native desktop and headless rendering and the web viewer.
 
 The default is automatic selection. You can override it at startup or change it
 while working. A profile change rebuilds rendering resources; it does not edit
@@ -88,7 +88,7 @@ that the whole process will stay below 1 GiB. MiB and GiB are binary units:
 
 ## When automatic selection chooses each profile
 
-### Desktop: use the available native memory budget first
+### Native memory budget
 
 An explicit startup override takes priority. Otherwise, when the GPU backend
 provides a usable native budget, Patinae computes:
@@ -116,7 +116,7 @@ from Metal on Apple platforms, DX12 on Windows, and Vulkan on Linux/Windows
 when its memory-budget extension is available. Unified-memory systems can
 include shared system memory in that budget.
 
-The desktop makes a provisional choice before device creation and a final
+The native renderer makes a provisional choice before device creation and a final
 choice from the created device, including allocations already made by the UI.
 The final choice becomes the viewport's automatic baseline. These are startup
 snapshots, not continuous monitoring of free memory.
@@ -144,11 +144,12 @@ GPU device.
 
 ## Setting a profile
 
-### Desktop startup
+### Native startup
 
 In a macOS/Linux shell:
 
 ```bash
+PATINAE_RENDER_MEMORY_PROFILE=balanced patinae --headless batch.pml
 PATINAE_RENDER_MEMORY_PROFILE=balanced patinae protein.pdb
 PATINAE_RENDER_MEMORY_PROFILE=lite patinae protein.pdb
 PATINAE_RENDER_MEMORY_PROFILE=performance patinae protein.pdb
@@ -206,9 +207,9 @@ viewer command interface.
 The `render_loop` benchmarks accept startup overrides through
 `BENCH_MEMORY_PROFILE`, using the same values as the desktop environment variable.
 
-## Desktop recovery when GPU memory runs out
+## Native GPU memory recovery
 
-In the desktop app, a confirmed GPU out-of-memory error starts recovery:
+A confirmed GPU out-of-memory error starts recovery:
 
 1. Release temporary resources, compact scene buffers, and retry the current
    profile once.
@@ -217,6 +218,10 @@ In the desktop app, a confirmed GPU out-of-memory error starts recovery:
 3. If `lite` still fails, stop retrying for the current scene state and report
    that rendering cannot continue. `manual` has no automatic lower profile;
    after its initial retry fails, it also stops.
+
+The desktop may retry an interactive frame. Headless capture and GPU plugin
+commands report the failure to the caller. Recovery prepares for the next
+request without repeating command side effects. A lost device requires a restart.
 
 Recovery can temporarily lower an explicitly requested profile. It does not
 rewrite the requested setting. A scene change detected by the renderer resets

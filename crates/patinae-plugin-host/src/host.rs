@@ -38,6 +38,13 @@ impl PluginHost {
         self.plugins.len()
     }
 
+    /// Whether a named plugin successfully registered its polling handler.
+    pub fn has_message_handler(&self, name: &str) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.metadata.name == name && !p.faulted && p.message_handler.is_some())
+    }
+
     /// Detach a library and all its registrations between host callbacks.
     ///
     /// Outstanding tasks lose their executor; other plugins retain their routing.

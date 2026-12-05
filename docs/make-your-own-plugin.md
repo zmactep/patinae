@@ -948,8 +948,6 @@ fn runtime_requirements(&self) -> CommandRuntimeRequirements {
         .union(CommandRuntimeRequirements::RENDER_ARTIFACTS)
 }
 
-ctx.viewer.prepare_render();
-
 let snapshot = ctx
     .viewer
     .open_render_artifact_snapshot()

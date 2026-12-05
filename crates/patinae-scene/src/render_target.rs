@@ -1,9 +1,7 @@
 //! `CaptureRenderer` — abstract render-target trait used by `SessionAdapter`
 //! and the command kernel.
 //!
-//! Hosts plug in their own implementation: the interactive viewport uses
-//! `patinae_render::RenderState`, while headless callers can provide any
-//! renderer that can produce a PNG from the current scene state.
+//! The native desktop and headless hosts share a GPU renderer.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +21,21 @@ use patinae_render::{
 /// Headless-renderable target. The host owns the GPU resources and
 /// implements `capture_png` however it wishes.
 pub trait CaptureRenderer {
+    /// Observe a reported error before publishing output, without releasing GPU resources.
+    fn pending_gpu_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Observe device errors outside plugin artifact lifetimes and advance recovery.
+    fn check_gpu_health(
+        &mut self,
+        _registry: &mut ObjectRegistry,
+        _settings: &Settings,
+        _completed: bool,
+    ) -> Result<(), ViewerError> {
+        Ok(())
+    }
+
     /// Shared device, exposed for commands that need raw GPU handles.
     fn gpu_device(&self) -> &Arc<wgpu::Device>;
     /// Shared queue, exposed for commands that need raw GPU handles.

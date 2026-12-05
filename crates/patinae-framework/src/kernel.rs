@@ -53,6 +53,7 @@ pub struct AppKernel {
     script_lineage: Vec<String>,
     needs_redraw: bool,
     command_generation: u64,
+    headless_theme: Option<patinae_settings::ThemeMode>,
 }
 
 impl AppKernel {
@@ -75,6 +76,7 @@ impl AppKernel {
             script_lineage: Vec::new(),
             needs_redraw: true,
             command_generation: 0,
+            headless_theme: None,
         }
     }
 
@@ -103,7 +105,7 @@ impl AppKernel {
     /// Execute a command string.
     ///
     /// The command and its output are recorded in the [`OutputModel`].
-    /// `render_context` is supplied by the frontend (pass `None` for headless).
+    /// `render_context` is supplied by the frontend when GPU rendering is available.
     pub fn execute_command<'a>(
         &'a mut self,
         cmd: &str,
@@ -181,6 +183,7 @@ impl AppKernel {
         self.command_generation = self.command_generation.wrapping_add(1);
 
         let scene_epoch = self.session.task_epoch();
+        self.sync_headless_theme();
         let mut adapter = SessionAdapter {
             session: &mut self.session,
             render_context,
@@ -442,6 +445,7 @@ impl AppKernel {
         viewport_size: (u32, u32),
         f: impl FnOnce(&mut dyn ViewerLike) -> T,
     ) -> T {
+        self.sync_headless_theme();
         let mut adapter = SessionAdapter {
             session: &mut self.session,
             render_context,
@@ -463,7 +467,7 @@ impl AppKernel {
     /// Apply a bounded batch of results, publishing completion after their effects.
     pub fn process_async_tasks<'a>(
         &mut self,
-        render_context: Option<&'a mut (dyn CaptureRenderer + 'a)>,
+        mut render_context: Option<&'a mut (dyn CaptureRenderer + 'a)>,
         viewport_size: (u32, u32),
     ) -> bool {
         use patinae_cmd::tasks::{TaskError, TaskOutcome, TaskOutcomeStatus};
@@ -477,10 +481,17 @@ impl AppKernel {
             if !self.tasks.begin_apply(ready.id, self.session.task_epoch()) {
                 continue;
             }
+            let generation = self.session.registry.generation();
             let outcome = match ready.result.preflight(self) {
                 Err(error) => TaskOutcome::failure(error.code, error.message),
                 Ok(()) => ready.result.apply(self, ready.id),
             };
+            // Worker results can insert structures through a CPU-only session adapter.
+            if self.session.registry.generation() != generation {
+                if let Some(renderer) = render_context.as_deref_mut() {
+                    renderer.clear_viewport_gpu_image();
+                }
+            }
             let mut outcome = outcome;
             if let Some(error) = ready.runtime_failure {
                 outcome.status = TaskOutcomeStatus::Failure {
@@ -760,6 +771,9 @@ impl AppKernel {
                             data.len()
                         );
                     } else {
+                        if let Some(renderer) = render_context.as_deref_mut() {
+                            renderer.clear_viewport_gpu_image();
+                        }
                         self.session.viewport_image = Some(ViewportImage {
                             data,
                             width,
@@ -769,6 +783,9 @@ impl AppKernel {
                     }
                 }
                 AppMessage::ClearViewportImage => {
+                    if let Some(renderer) = render_context.as_deref_mut() {
+                        renderer.clear_viewport_gpu_image();
+                    }
                     self.session.viewport_image = None;
                     self.needs_redraw = true;
                 }
@@ -788,6 +805,24 @@ impl AppKernel {
         let w = width.max(1);
         let h = height.max(1);
         self.session.camera.set_aspect(w as f32 / h as f32);
+    }
+
+    fn sync_headless_theme(&mut self) {
+        if self
+            .headless_theme
+            .is_some_and(|theme| theme != self.session.settings.ui.theme)
+        {
+            self.apply_headless_theme();
+        }
+    }
+
+    /// Use the windowless system-theme fallback and synchronize it before subsequent commands.
+    pub fn apply_headless_theme(&mut self) {
+        use patinae_settings::SettingEnum as _;
+        let theme = self.session.settings.ui.theme;
+        self.session.palette = patinae_color::ThemedPalette::by_name(theme.name());
+        self.sync_clear_color(self.session.palette.viewport_bg.to_array());
+        self.headless_theme = Some(theme);
     }
 
     /// Sync viewport background color from the theme.

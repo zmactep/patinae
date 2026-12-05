@@ -358,8 +358,8 @@ impl CommandExecutor {
 
     /// Execute a command with an optional host async request sink.
     ///
-    /// GUI hosts pass a sink to accept non-blocking command work such as
-    /// `fetch`; headless callers usually pass `None` and use sync fallbacks.
+    /// Native hosts pass a sink for asynchronous commands such as `fetch`.
+    /// Callers without a sink use synchronous fallbacks.
     pub fn do_with_async_sink<'a>(
         &'a mut self,
         viewer: &mut dyn ViewerLike,

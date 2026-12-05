@@ -1,8 +1,8 @@
-//! Preparation for ViewportRenderer.
+//! Preparation for NativeRenderer.
 
 use super::*;
 
-impl ViewportRenderer {
+impl NativeRenderer {
     pub(super) fn from_prepared(
         state: RenderState,
         config: RenderConfig,
@@ -16,19 +16,27 @@ impl ViewportRenderer {
             auto_memory_policy: memory_policy,
             recovery,
             wgpu_errors,
+            logical_size: crate::native::DEFAULT_VIEWPORT,
             last_viewport_size: None,
+            #[cfg(feature = "gui")]
             render_scene: CachedRenderScene::default(),
+            #[cfg(feature = "gui")]
             projected_labels: ProjectedSceneLabels::default(),
             last_registry_generation: 0,
+            #[cfg(feature = "gui")]
             pending_hover: None,
+            #[cfg(feature = "gui")]
             last_hover_submit: None,
+            #[cfg(feature = "gui")]
             color_textures: Vec::new(),
+            #[cfg(feature = "gui")]
             color_textures_next: 0,
             viewport_gpu_image: None,
         }
     }
 
     /// Capture owned GPU handles; defer all preparation until after the first frame.
+    #[cfg(feature = "gui")]
     pub(crate) fn schedule(
         api: &slint::GraphicsAPI,
     ) -> Option<crate::renderer_startup::RendererStartup<PreparedViewport>> {
@@ -37,11 +45,15 @@ impl ViewportRenderer {
         };
         let (device, queue) = (device.clone(), queue.clone());
         Some(crate::renderer_startup::RendererStartup::new(move || {
-            Self::prepare(device, queue)
+            Self::prepare(device, queue, RenderConfig::default())
         }))
     }
 
-    pub(super) fn prepare(device: wgpu::Device, queue: wgpu::Queue) -> PreparedViewport {
+    pub(crate) fn prepare(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        mut config: RenderConfig,
+    ) -> PreparedViewport {
         // Explicit diagnostic fault injection, bounded to avoid accidental long stalls.
         if let Some(delay) = std::env::var("PATINAE_DEBUG_RENDER_PREPARE_DELAY_MS")
             .ok()
@@ -54,10 +66,10 @@ impl ViewportRenderer {
         }
         let started = Instant::now();
         let adapter_info = device.adapter_info();
-        let info = Some(AdapterInfo {
+        let info = AdapterInfo {
             device_name: adapter_info.name.clone(),
             backend: format!("{:?}", adapter_info.backend),
-        });
+        };
         let memory_policy = crate::gpu_startup::memory_policy(
             &adapter_info,
             &device.limits(),
@@ -73,10 +85,7 @@ impl ViewportRenderer {
         log_wgpu_device_diagnostics(&device);
         let wgpu_errors = install_wgpu_error_handlers(&device);
 
-        let config = RenderConfig {
-            memory: memory_policy,
-            ..Default::default()
-        };
+        config.memory = memory_policy;
         let state = RenderState::prepare_with_config(
             Arc::new(device),
             Arc::new(queue),
@@ -124,6 +133,12 @@ pub(super) fn install_wgpu_error_handlers(device: &wgpu::Device) -> WgpuErrorFla
             log::warn!("Uncaptured WGPU OOM: {error}");
         } else {
             log::error!("Uncaptured WGPU error: {error}");
+            // Later validation errors can be consequences of the first one.
+            uncaptured
+                .diagnostic
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| error.to_string());
         }
     }));
     let lost = flags.clone();
