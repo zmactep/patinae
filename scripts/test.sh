@@ -69,8 +69,13 @@ case "${1:-}" in
             MINGW*|MSYS*|CYGWIN*) suffix=dll; prefix= ;;
             *) suffix=so; prefix=lib ;;
         esac
-        "$cargo_bin" build --locked -p ai-plugin
-        build_dir=${CARGO_TARGET_DIR:-"$root/target"}
+        "$cargo_bin" build --locked -p ai-plugin -p hello-plugin
+        build_dir=$(cd "${CARGO_TARGET_DIR:-$root/target}" && pwd)
+        mkdir "$plugins/hello"
+        cp "$build_dir/debug/${prefix}hello_plugin.$suffix" "$plugins/hello/"
+        PATINAE_PLUGIN_DIR="$plugins/hello" PATINAE_TEST_COMMAND='hello Alice' \
+            PATINAE_TEST_OUTPUT='Greetings from plug-in system, Alice!' \
+            "$cargo_bin" test --locked -p patinae-plugin-host configured_library_registers_a_cpu_command_without_a_window -- --ignored
         cp "$build_dir/debug/${prefix}ai_plugin.$suffix" "$plugins/"
         export PATINAE_AI_TEST_LIBRARY="$plugins/${prefix}ai_plugin.$suffix"
         "$cargo_bin" test --locked -p ai-plugin dynamic_plugin_round_trips_commands_images_and_cancellation -- --ignored --test-threads=1

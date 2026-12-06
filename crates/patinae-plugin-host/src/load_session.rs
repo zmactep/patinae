@@ -209,3 +209,39 @@ impl PluginApplication {
         changed
     }
 }
+
+#[test]
+#[ignore = "requires a dynamic plugin and command supplied by make test-abi"]
+fn configured_library_registers_a_cpu_command_without_a_window() {
+    use patinae_framework::kernel::AppKernel;
+    use patinae_settings::paths::{PathResolver, PathResolverInput};
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let plugin_dir = std::env::var_os("PATINAE_PLUGIN_DIR").expect("run make test-abi");
+    let discovery = PluginDiscovery::new(PathResolver::new(PathResolverInput {
+        config_dir: Some(root.path().to_owned()),
+        plugin_dir: Some(plugin_dir.into()),
+        ..Default::default()
+    }));
+    let mut kernel = AppKernel::new();
+    let mut host = PluginHost::new();
+    let mut loading = PluginLoadSession::discover(discovery).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !loading.finished() {
+        let update = loading.tick(&mut host, &mut kernel.executor);
+        assert!(update.error.is_none(), "{:?}", update.error);
+        assert!(Instant::now() < deadline, "plugin discovery did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.plugin_count(), 1);
+    let command = std::env::var("PATINAE_TEST_COMMAND").unwrap();
+    let expected = std::env::var("PATINAE_TEST_OUTPUT").unwrap();
+    let output = kernel
+        .execute_command(&command, false, None, (1, 1))
+        .unwrap();
+    assert!(output
+        .messages
+        .iter()
+        .any(|message| message.text == expected));
+}
