@@ -106,6 +106,31 @@ impl PluginHost {
                 })
     }
 
+    /// Poll plugins for one host tick, draining ready task replies up to the batch limit.
+    pub fn poll_session(
+        &mut self,
+        kernel: &mut AppKernel,
+        mut renderer: Option<&mut dyn CaptureRenderer>,
+        viewport_size: (u32, u32),
+        command_names: &mut Vec<String>,
+        setting_names: &[&str],
+    ) {
+        for pass in 0..kernel.tasks.config().batch_size {
+            self.poll_session_pass(
+                kernel,
+                reborrow_renderer(&mut renderer),
+                viewport_size,
+                command_names,
+                setting_names,
+                pass == 0,
+            );
+            self.prepare_task_dispatch(kernel);
+            if !self.has_ready_task_delivery() {
+                break;
+            }
+        }
+    }
+
     /// Poll session plugins once and apply the work they queued.
     ///
     /// Only the first pass of a host tick advances idle stream expiry.
@@ -762,6 +787,82 @@ fn poll_handler(plugin: &mut LoadedPlugin, ctx: &mut PollContext<'_>) {
             }
         }
     }
+}
+
+#[test]
+fn pml_waits_for_a_polled_plugin_task_before_executing_its_last_line() {
+    use crate::host::tests::host_with_message_handlers;
+    use patinae_cmd::tasks::{TaskEffects, TaskEvent, TaskId, TaskOutcome, TaskState};
+    use patinae_plugin::registrar::MessageHandler;
+
+    #[derive(Default)]
+    struct DeferredCommand {
+        registered: bool,
+        pending: Option<TaskId>,
+    }
+
+    impl MessageHandler for DeferredCommand {
+        fn on_message(&mut self, _: &AppMessage, _: &mut MessageBus) {}
+
+        fn needs_poll(&self) -> bool {
+            true
+        }
+
+        fn poll(&mut self, ctx: &mut PollContext<'_>) {
+            if !self.registered {
+                ctx.register_dynamic_command(
+                    "deferred".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                self.registered = true;
+            }
+            if let Some(task) = self.pending.take() {
+                ctx.report_task_event(
+                    1,
+                    task,
+                    TaskEvent::Finished(TaskOutcome::success(None, TaskEffects::None)),
+                );
+            }
+            if let [invocation] = ctx.task_invocations {
+                self.pending = Some(invocation.task_id);
+            }
+        }
+    }
+
+    let mut host = host_with_message_handlers(vec![Box::new(DeferredCommand::default())]);
+    let mut kernel = AppKernel::new();
+    kernel
+        .executor
+        .register_task_executor(&host.plugins[0].metadata.name);
+    let mut names = Vec::new();
+    let mut poll =
+        |kernel: &mut AppKernel| host.poll_session(kernel, None, (1, 1), &mut names, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.pml");
+    std::fs::write(&path, "deferred\ngroup finished\n").unwrap();
+    poll(&mut kernel);
+    let receipt = kernel
+        .execute_command(
+            &format!("run {}", serde_json::to_string(&path).unwrap()),
+            false,
+            None,
+            (1, 1),
+        )
+        .unwrap();
+    let root = receipt.task_ids[0];
+    kernel.process_async_tasks(None, (1, 1));
+    poll(&mut kernel);
+    kernel.process_async_tasks(None, (1, 1));
+    assert!(!kernel.tasks.get(root).unwrap().state.is_terminal());
+    assert!(!kernel.session.registry.contains("finished"));
+    for _ in 0..4 {
+        poll(&mut kernel);
+        kernel.process_async_tasks(None, (1, 1));
+    }
+    assert_eq!(kernel.tasks.get(root).unwrap().state, TaskState::Succeeded);
+    assert!(kernel.session.registry.contains("finished"));
 }
 
 #[cfg(test)]

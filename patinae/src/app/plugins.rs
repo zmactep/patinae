@@ -4,29 +4,18 @@ use super::*;
 
 impl App {
     pub(super) fn poll_plugins(&mut self, viewport_size: (u32, u32)) {
-        // Drain ready acknowledgements without waiting for another host tick.
-        // No wait or speculative polling: stop as soon as transport is empty.
-        for pass in 0..self.kernel.tasks.config().batch_size {
-            let renderer = self
-                .rendering
-                .renderer
-                .as_mut()
-                .map(|r| r as &mut dyn CaptureRenderer);
-            self.plugin_runtime.plugins.poll_session_pass(
-                &mut self.kernel,
-                renderer,
-                viewport_size,
-                &mut self.plugin_runtime.command_names_cache,
-                &self.plugin_runtime.setting_names_cache,
-                pass == 0,
-            );
-            self.plugin_runtime
-                .plugins
-                .prepare_task_dispatch(&mut self.kernel);
-            if !self.plugin_runtime.plugins.has_ready_task_delivery() {
-                break;
-            }
-        }
+        let renderer = self
+            .rendering
+            .renderer
+            .as_mut()
+            .map(|r| r as &mut dyn CaptureRenderer);
+        self.plugin_runtime.plugins.poll_session(
+            &mut self.kernel,
+            renderer,
+            viewport_size,
+            &mut self.plugin_runtime.command_names_cache,
+            &self.plugin_runtime.setting_names_cache,
+        );
     }
 
     pub(super) fn dispatch_plugin_layout_message(
