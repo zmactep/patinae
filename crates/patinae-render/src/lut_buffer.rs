@@ -151,15 +151,24 @@ impl<T: Pod> GrowableStorageBuffer<T> {
         }
     }
 
-    pub(crate) fn planned_capacity(
+    pub(crate) fn fresh_capacity_bytes(
         &self,
+        limits: &wgpu::Limits,
+        growth: SceneStoreGrowthPolicy,
+    ) -> Result<u64, BufferSizeError> {
+        Ok(self.capacity_from(0, limits, growth)? as u64 * std::mem::size_of::<T>() as u64)
+    }
+
+    fn capacity_from(
+        &self,
+        current: usize,
         limits: &wgpu::Limits,
         growth: SceneStoreGrowthPolicy,
     ) -> Result<usize, BufferSizeError> {
         checked_buffer_capacity(
             self.label,
             self.cpu.len(),
-            self.capacity,
+            current,
             std::mem::size_of::<T>(),
             growth,
             limits
@@ -179,7 +188,7 @@ impl<T: Pod> GrowableStorageBuffer<T> {
         device: &wgpu::Device,
         growth: SceneStoreGrowthPolicy,
     ) -> Result<bool, BufferSizeError> {
-        let new_cap = self.planned_capacity(&device.limits(), growth)?;
+        let new_cap = self.capacity_from(self.capacity, &device.limits(), growth)?;
         let needed = self.cpu.len().max(1);
         if needed <= self.capacity && self.gpu.is_some() {
             return Ok(false);

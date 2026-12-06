@@ -581,6 +581,8 @@ pub struct SceneStore {
     obj_table_capacity_bytes: u64,
     obj_table_dirty: Option<(usize, usize)>,
 
+    /// Savings from reallocating inherited buffers, measured on each flush after a scene swap.
+    reused_capacity_savings: Option<u64>,
     slots: HashMap<u32, ObjectSlot>,
     geometry_aliases: HashMap<u32, ObjectSlot>,
     instance_tables: HashMap<u32, patinae_mol::instancing::InstanceTable>,
@@ -621,6 +623,7 @@ impl SceneStore {
             obj_table_gpu: None,
             obj_table_capacity_bytes: 0,
             obj_table_dirty: None,
+            reused_capacity_savings: None,
             slots: HashMap::new(),
             geometry_aliases: HashMap::new(),
             instance_tables: HashMap::new(),
@@ -960,6 +963,7 @@ impl SceneStore {
 
     pub(crate) fn compact(&mut self) -> SceneStoreCompactionStats {
         let before = self.memory_stats();
+        self.reused_capacity_savings = None;
         if self.slots.is_empty() {
             *self = Self::new();
             return SceneStoreCompactionStats {
@@ -1090,6 +1094,7 @@ impl SceneStore {
     // No live representation refers to these offsets. Keep the backing buffers
     // and bind groups; the next slot's first sync rewrites all its live ranges.
     fn reuse_empty_storage(&mut self) {
+        self.reused_capacity_savings = Some(0);
         self.atoms.clear_entries();
         self.coords.clear_entries();
         self.color_lut.clear_entries();
@@ -1149,7 +1154,7 @@ impl SceneStore {
         growth: SceneStoreGrowthPolicy,
     ) -> Result<SceneStoreFlushStats, BufferSizeError> {
         self.rebuild_instance_entries();
-        self.validate_gpu_capacities(&device.limits(), growth)?;
+        let fresh_capacity = self.fresh_gpu_capacity_bytes(&device.limits(), growth)?;
         let atoms_grew = self.atoms.ensure_capacity(device, growth)?;
         let coords_grew = self.coords.ensure_capacity(device, growth)?;
         let bonds_grew = self.bonds.ensure_capacity(device, growth)?;
@@ -1211,34 +1216,43 @@ impl SceneStore {
             self.object_coords_bind_capacities = object_coords_caps;
         }
 
+        let fragmentation = self.fragmentation_stats();
+        if let Some(savings) = &mut self.reused_capacity_savings {
+            *savings = fragmentation.capacity_bytes.saturating_sub(fresh_capacity);
+        }
         Ok(SceneStoreFlushStats::from_marker_flush(
             marker_flush,
             marker_grew,
-            self.fragmentation_stats(),
+            fragmentation,
         ))
     }
 
-    fn validate_gpu_capacities(
+    pub(crate) fn reclaimable_reused_bytes(&self) -> u64 {
+        self.reused_capacity_savings.unwrap_or(0)
+    }
+
+    // Starting from zero applies the same size limits and growth policy as a fresh store.
+    fn fresh_gpu_capacity_bytes(
         &self,
         limits: &wgpu::Limits,
         growth: SceneStoreGrowthPolicy,
-    ) -> Result<(), BufferSizeError> {
-        self.atoms.planned_capacity(limits, growth)?;
-        self.coords.planned_capacity(limits, growth)?;
-        self.bonds.planned_capacity(limits, growth)?;
-        self.color_lut.planned_capacity(limits, growth)?;
-        self.mask_lut.planned_capacity(limits, growth)?;
-        self.marker_lut.planned_capacity(limits, growth)?;
-        self.csr_offsets.planned_capacity(limits, growth)?;
-        self.csr_indices.planned_capacity(limits, growth)?;
-        self.obj_table_planned_capacity(limits, growth)?;
-        Ok(())
+    ) -> Result<u64, BufferSizeError> {
+        Ok(self.atoms.fresh_capacity_bytes(limits, growth)?
+            + self.coords.fresh_capacity_bytes(limits, growth)?
+            + self.bonds.fresh_capacity_bytes(limits, growth)?
+            + self.color_lut.fresh_capacity_bytes(limits, growth)?
+            + self.mask_lut.fresh_capacity_bytes(limits, growth)?
+            + self.marker_lut.fresh_capacity_bytes(limits, growth)?
+            + self.csr_offsets.fresh_capacity_bytes(limits, growth)?
+            + self.csr_indices.fresh_capacity_bytes(limits, growth)?
+            + self.obj_table_planned_capacity(limits, growth, 0)? as u64 * ObjectEntry::STRIDE)
     }
 
     fn obj_table_planned_capacity(
         &self,
         limits: &wgpu::Limits,
         growth: SceneStoreGrowthPolicy,
+        current_bytes: u64,
     ) -> Result<usize, BufferSizeError> {
         // Each binding covers one ObjectEntry, not the entire uniform buffer.
         // Dynamic offsets are u32, even on devices supporting larger buffers.
@@ -1247,7 +1261,7 @@ impl SceneStore {
             self.obj_table_cpu
                 .len()
                 .div_ceil(ObjectEntry::STRIDE as usize),
-            (self.obj_table_capacity_bytes / ObjectEntry::STRIDE) as usize,
+            (current_bytes / ObjectEntry::STRIDE) as usize,
             ObjectEntry::STRIDE as usize,
             growth,
             limits.max_buffer_size.min(u64::from(u32::MAX)),
@@ -1259,7 +1273,11 @@ impl SceneStore {
         device: &wgpu::Device,
         growth: SceneStoreGrowthPolicy,
     ) -> Result<bool, BufferSizeError> {
-        let new_cap_entries = self.obj_table_planned_capacity(&device.limits(), growth)?;
+        let new_cap_entries = self.obj_table_planned_capacity(
+            &device.limits(),
+            growth,
+            self.obj_table_capacity_bytes,
+        )?;
         let needed = self.obj_table_cpu.len().max(ObjectEntry::STRIDE as usize) as u64;
         if needed <= self.obj_table_capacity_bytes && self.obj_table_gpu.is_some() {
             return Ok(false);
@@ -1409,17 +1427,17 @@ mod tests {
         };
         let growth = SceneStoreGrowthPolicy::PowerOfTwo;
         store.csr_indices.resize(257, 0);
-        let error = store.validate_gpu_capacities(&limits, growth).unwrap_err();
+        let error = store.fresh_gpu_capacity_bytes(&limits, growth).unwrap_err();
         assert_eq!(error.label, "patinae.scene_store.csr_indices");
         assert!(store.atoms.buffer().is_none());
         assert!(store.csr_indices.buffer().is_none());
         assert_eq!(store.atoms.capacity_entries(), 0);
         store.csr_indices.resize(256, 0);
-        assert!(store.validate_gpu_capacities(&limits, growth).is_ok());
+        assert!(store.fresh_gpu_capacity_bytes(&limits, growth).is_ok());
         store.obj_table_cpu.resize(1280, 0);
         assert_eq!(
             store
-                .validate_gpu_capacities(&limits, growth)
+                .fresh_gpu_capacity_bytes(&limits, growth)
                 .unwrap_err()
                 .label,
             "patinae.scene_store.obj_table"

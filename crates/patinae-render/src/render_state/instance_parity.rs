@@ -755,3 +755,79 @@ fn pixel_bounds(pixels: &[u8]) -> [u32; 4] {
     }
     bounds
 }
+
+#[test]
+#[ignore = "requires a real GPU; exercises scene buffer reuse under a memory budget"]
+fn gpu_replaced_scene_releases_excess_capacity_for_visible_representations() {
+    const BUDGET: u64 = 8 << 20;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: crate::required_device_limits(&adapter.limits()).unwrap(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut renderer = RenderState::with_config(
+        Arc::new(device),
+        Arc::new(queue),
+        wgpu::TextureFormat::Rgba8Unorm,
+        (16, 16),
+        RenderConfig {
+            memory: RenderMemoryPolicy::manual(BUDGET),
+            ..Default::default()
+        },
+    );
+    let mut atom = Atom::new("C", Element::Carbon);
+    atom.repr.visible_reps = RepMask::SPHERES;
+    let pos = Vec3::new(0.0, 0.0, 0.0);
+    let mut builder = MoleculeBuilder::new("large");
+    for _ in 0..100_000 {
+        builder = builder.add_atom(atom.clone(), pos);
+    }
+    let large = builder.build();
+    let small = MoleculeBuilder::new("small").add_atom(atom, pos).build();
+    let colors = vec![[1.0; 4]; large.atom_count()];
+    let settings = ResolvedSettings::resolve(&Settings::default(), None);
+    let sync = |renderer: &mut RenderState, mol: &ObjectMolecule, id, reps| {
+        let objects = [object(mol, &colors[..mol.atom_count()], reps, id, None)];
+        renderer
+            .sync(&RenderInput {
+                objects: &objects,
+                maps: &[],
+                strokes: &[],
+                settings: &settings,
+                lod: SceneLod::Auto,
+            })
+            .unwrap();
+    };
+    sync(&mut renderer, &small, 1, RepMask::SPHERES);
+    let cold_capacity = renderer.scene.scene_store.memory_stats().capacity_bytes;
+    sync(&mut renderer, &large, 1, RepMask::NONE);
+    let large_capacity = renderer.scene.scene_store.memory_stats().capacity_bytes;
+    assert!(large_capacity > BUDGET);
+    // Without a representation request the old capacity is still reusable.
+    sync(&mut renderer, &small, 2, RepMask::NONE);
+    assert_eq!(
+        renderer.scene.scene_store.memory_stats().capacity_bytes,
+        large_capacity
+    );
+    sync(&mut renderer, &small, 2, RepMask::SPHERES);
+    assert_eq!(
+        renderer.last_rep_budget_diagnostics()[0].decision,
+        crate::RepBuildDecision::Build
+    );
+    assert_eq!(renderer.scene.draw_order.len(), 1);
+    let small_capacity = renderer.scene.scene_store.memory_stats().capacity_bytes;
+    assert_eq!(small_capacity, cold_capacity);
+    assert!(renderer.last_sync_timings().scene_store_compaction.ran);
+    // Subsequent same-size replacements keep the shared storage buffer.
+    let coords = renderer.scene.scene_store.coords.buffer().unwrap().clone();
+    sync(&mut renderer, &small, 3, RepMask::SPHERES);
+    assert_eq!(renderer.scene.scene_store.coords.buffer(), Some(&coords));
+    assert_eq!(
+        renderer.scene.scene_store.memory_stats().capacity_bytes,
+        small_capacity
+    );
+    assert!(pollster::block_on(validation.pop()).is_none());
+}

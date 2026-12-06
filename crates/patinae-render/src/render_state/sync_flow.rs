@@ -252,7 +252,7 @@ impl RenderState {
 
             self.scene.scene_store.sync_object(obj, effective_dirty);
         }
-        let mut scene_store_compaction = if retry
+        let scene_store_compaction = if retry
             || self
                 .scene
                 .scene_store
@@ -272,40 +272,23 @@ impl RenderState {
         }
         timings.scene_store_object_sync_ms = sync_elapsed(&mut now_ms, t0);
 
-        let t0 = sync_now(&mut now_ms);
-        let mut flush_stats = self.scene.scene_store.flush(
-            &self.ctx.device,
-            &self.ctx.queue,
-            &self.scene.scene_layout,
-            self.memory.policy.scene_store.growth,
-        )?;
-        scene_store_compaction.finish_after_flush(flush_stats.fragmentation.capacity_bytes);
-        flush_stats.compaction = scene_store_compaction;
-        timings.scene_store_flush_ms = sync_elapsed(&mut now_ms, t0);
-        timings.marker_lut_upload_bytes = flush_stats.marker_lut_upload_bytes;
-        timings.marker_lut_upload_ranges = flush_stats.marker_lut_upload_ranges;
-        timings.marker_lut_reallocated = flush_stats.marker_lut_reallocated;
-        timings.scene_store_fragmentation = flush_stats.fragmentation;
-        timings.scene_store_compaction = flush_stats.compaction;
-        if flush_stats.compaction.ran {
-            log_scene_store_compaction(flush_stats.compaction, self.memory.policy.profile);
-        }
-
         if object_offsets_changed {
             self.screen.marking_offsets_dirty = true;
         }
-        if flush_stats.marker_lut_reallocated {
-            self.screen.marking_bindings_dirty = true;
-        }
+        self.flush_scene_store(scene_store_compaction, &mut timings, &mut now_ms)?;
 
         let t0 = sync_now(&mut now_ms);
         self.sync_atom_markers(input, &effective_dirty_by_object);
         self.refresh_marking_resources();
         timings.marking_resources_ms = sync_elapsed(&mut now_ms, t0);
 
+        let rep_budget_diagnostics = self.plan_rep_budget_for_input(
+            input,
+            &effective_dirty_by_object,
+            &mut timings,
+            &mut now_ms,
+        )?;
         let t0 = sync_now(&mut now_ms);
-        let rep_budget_diagnostics =
-            self.plan_rep_budget_for_input(input, &effective_dirty_by_object);
         let budget_plans = rep_budget_plan_map(&rep_budget_diagnostics);
         self.update_rep_budget_diagnostics(rep_budget_diagnostics);
 
@@ -399,7 +382,7 @@ impl RenderState {
                 .collect();
             keep.extend(hidden_cached_keys);
         }
-        timings.rep_sync_ms = sync_elapsed(&mut now_ms, t0);
+        timings.rep_sync_ms += sync_elapsed(&mut now_ms, t0);
 
         // Drop reps for objects/representations no longer in the input.
 
@@ -716,11 +699,41 @@ impl RenderState {
         }
     }
 
+    fn flush_scene_store(
+        &mut self,
+        mut compaction: SceneStoreCompactionStats,
+        timings: &mut RenderSyncTimings,
+        now_ms: &mut Option<&mut dyn FnMut() -> f64>,
+    ) -> Result<(), BufferSizeError> {
+        let start = sync_now(now_ms);
+        let flush = self.scene.scene_store.flush(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.scene.scene_layout,
+            self.memory.policy.scene_store.growth,
+        )?;
+        timings.scene_store_flush_ms += sync_elapsed(now_ms, start);
+        timings.marker_lut_upload_bytes += flush.marker_lut_upload_bytes;
+        timings.marker_lut_upload_ranges += flush.marker_lut_upload_ranges;
+        timings.marker_lut_reallocated |= flush.marker_lut_reallocated;
+        timings.scene_store_fragmentation = flush.fragmentation;
+        if compaction.ran {
+            compaction.finish_after_flush(flush.fragmentation.capacity_bytes);
+            timings.scene_store_compaction = compaction;
+            log_scene_store_compaction(compaction, self.memory.policy.profile);
+        }
+        self.screen.marking_bindings_dirty |= flush.marker_lut_reallocated;
+        Ok(())
+    }
+
     fn plan_rep_budget_for_input(
         &mut self,
         input: &RenderInput,
         effective_dirty_by_object: &HashMap<u32, DirtyFlags>,
-    ) -> Vec<RepBudgetDiagnostic> {
+        timings: &mut RenderSyncTimings,
+        now_ms: &mut Option<&mut dyn FnMut() -> f64>,
+    ) -> Result<Vec<RepBudgetDiagnostic>, BufferSizeError> {
+        let mut plan_start = sync_now(now_ms);
         let active_rep_count = input
             .objects
             .iter()
@@ -753,18 +766,50 @@ impl RenderState {
         self.memory
             .rep_budget_request_cache
             .retain(|key, _| active_budget_keys.contains(key));
-        let snapshot = self.memory_snapshot();
-        let fixed_reserved_bytes = snapshot
-            .total_capacity_bytes()
-            .saturating_sub(replaceable_rep_capacity_bytes(&self.scene))
-            .saturating_sub(self.capture.resident_bytes());
-        let diagnostics = plan_rep_budget(RepBudgetInput {
-            policy: self.memory.policy,
-            fixed_reserved_bytes,
-            device_limits: &self.ctx.device.limits(),
-            requests: &requests,
-            active_rep_count,
-        });
+        let limits = self.ctx.device.limits();
+        let (diagnostics, fixed_reserved_bytes) = loop {
+            let fixed_reserved_bytes = self
+                .memory_snapshot()
+                .total_capacity_bytes()
+                .saturating_sub(replaceable_rep_capacity_bytes(&self.scene))
+                .saturating_sub(self.capture.resident_bytes());
+            let plan = RepBudgetInput {
+                policy: self.memory.policy,
+                fixed_reserved_bytes,
+                device_limits: &limits,
+                requests: &requests,
+                active_rep_count,
+            };
+            let diagnostics = plan_rep_budget(plan);
+            let savings = self.scene.scene_store.reclaimable_reused_bytes();
+            if savings == 0
+                || plan.policy.budget_bytes.is_none()
+                || diagnostics
+                    .iter()
+                    .all(|rep| rep.decision == RepBuildDecision::Build)
+            {
+                break (diagnostics, fixed_reserved_bytes);
+            }
+            // Reclaim the previous scene's buffers only if doing so changes a build decision.
+            if diagnostics
+                == plan_rep_budget(RepBudgetInput {
+                    fixed_reserved_bytes: fixed_reserved_bytes.saturating_sub(savings),
+                    ..plan
+                })
+            {
+                break (diagnostics, fixed_reserved_bytes);
+            }
+            // Compaction clears the reuse flag. Replan once using the actual new allocations.
+            timings.rep_sync_ms += sync_elapsed(now_ms, plan_start);
+            let start = sync_now(now_ms);
+            let compaction = self.force_scene_store_compaction();
+            timings.scene_store_object_sync_ms += sync_elapsed(now_ms, start);
+            self.flush_scene_store(compaction, timings, now_ms)?;
+            let start = sync_now(now_ms);
+            self.refresh_marking_resources();
+            timings.marking_resources_ms += sync_elapsed(now_ms, start);
+            plan_start = sync_now(now_ms);
+        };
         if self.capture.resident_bytes() != 0 {
             let reserved = diagnostics
                 .iter()
@@ -774,7 +819,8 @@ impl RenderState {
                 });
             self.reserve_viewport_bytes(reserved);
         }
-        diagnostics
+        timings.rep_sync_ms += sync_elapsed(now_ms, plan_start);
+        Ok(diagnostics)
     }
 
     fn update_rep_budget_diagnostics(&mut self, diagnostics: Vec<RepBudgetDiagnostic>) {
