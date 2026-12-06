@@ -886,9 +886,18 @@ mod tasks {
         use patinae_framework::atom_stream::{
             AtomStreamMode, AtomStreamPlan, AtomStreamRequest, AtomStreamScope,
         };
+        use patinae_framework::component::SharedContext;
         let mut host = host(true);
-        let fixture = SharedFixture::new();
-        let shared = fixture.shared();
+        let mut kernel = patinae_framework::kernel::AppKernel::new();
+        let mut names = Vec::new();
+        let shared = SharedContext::from_session(
+            &kernel.session,
+            &kernel.executor,
+            &kernel.tasks,
+            None,
+            &names,
+            &[],
+        );
         let request = AtomStreamRequest {
             scope: AtomStreamScope::All,
             mode: AtomStreamMode::Read,
@@ -904,14 +913,15 @@ mod tasks {
                 idle_polls: 0,
             },
         );
-        let mut bus = MessageBus::new();
-        host.poll_all(&shared, &mut bus);
+        let mut poll = |first_pass| {
+            host.poll_session_pass(&mut kernel, None, (1, 1), &mut names, &[], first_pass);
+            host.plugins[0].atom_streams.streams[&1].idle_polls
+        };
+        assert_eq!(poll(true), 1);
         for _ in 0..patinae_cmd::tasks::ASYNC_TASK_BATCH_SIZE {
-            host.poll_task_deliveries(&shared, &mut bus);
+            assert_eq!(poll(false), 1);
         }
-        assert_eq!(host.plugins[0].atom_streams.streams[&1].idle_polls, 1);
-        host.poll_all(&shared, &mut bus);
-        assert_eq!(host.plugins[0].atom_streams.streams[&1].idle_polls, 2);
+        assert_eq!(poll(true), 2);
     }
 
     #[test]

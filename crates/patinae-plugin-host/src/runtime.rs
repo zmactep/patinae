@@ -29,6 +29,15 @@ const ATOM_STREAM_IDLE_POLL_LIMIT: u32 = 600;
 mod task_controls;
 pub(crate) use task_controls::PendingTaskWait;
 
+fn reborrow_renderer<'a>(
+    renderer: &'a mut Option<&mut dyn CaptureRenderer>,
+) -> Option<&'a mut (dyn CaptureRenderer + 'a)> {
+    match renderer {
+        Some(r) => Some(&mut **r),
+        None => None,
+    }
+}
+
 impl PluginHost {
     pub fn broadcast(&mut self, msg: &AppMessage, bus: &mut MessageBus) {
         for plugin in &mut self.plugins {
@@ -95,6 +104,52 @@ impl PluginHost {
                             | WireHostQueryValue::TaskCancel(_))
                     )
                 })
+    }
+
+    /// Poll session plugins once and apply the work they queued.
+    ///
+    /// Only the first pass of a host tick advances idle stream expiry.
+    pub fn poll_session_pass(
+        &mut self,
+        kernel: &mut AppKernel,
+        mut renderer: Option<&mut dyn CaptureRenderer>,
+        viewport_size: (u32, u32),
+        command_names: &mut Vec<String>,
+        setting_names: &[&str],
+        first_pass: bool,
+    ) {
+        if self.plugin_count() == 0 {
+            return;
+        }
+        self.prepare_task_dispatch(kernel);
+        let shared = SharedContext::from_session(
+            &kernel.session,
+            &kernel.executor,
+            &kernel.tasks,
+            renderer.as_deref(),
+            command_names,
+            setting_names,
+        );
+        if first_pass {
+            self.poll_all(&shared, &mut kernel.bus);
+        } else {
+            self.poll_task_deliveries(&shared, &mut kernel.bus);
+        }
+        self.apply_task_controls(kernel, reborrow_renderer(&mut renderer), viewport_size);
+        self.execute_pending_commands(kernel, reborrow_renderer(&mut renderer), viewport_size);
+        for mutation in self.take_pending_mutations() {
+            kernel.mutate_viewer(reborrow_renderer(&mut renderer), viewport_size, mutation);
+        }
+        if self.apply_dynamic_command_changes(&mut kernel.executor) {
+            *command_names = kernel
+                .executor
+                .registry()
+                .names()
+                .map(str::to_owned)
+                .collect();
+            self.invalidate_panel_ui();
+        }
+        self.apply_hotkey_changes();
     }
 
     pub fn poll_all(&mut self, shared: &SharedContext<'_>, bus: &mut MessageBus) {
@@ -338,10 +393,7 @@ impl PluginHost {
             let result = kernel.execute_command_captured(
                 &request.command,
                 request.silent,
-                match &mut renderer {
-                    Some(renderer) => Some(&mut **renderer),
-                    None => None,
-                },
+                reborrow_renderer(&mut renderer),
                 viewport_size,
             );
             results.push(CommandResult::from_execution(request.id, result));
@@ -1075,6 +1127,52 @@ mod command_results {
             .messages
             .iter()
             .any(|msg| msg.text.contains("Third-party report fixture")));
+    }
+
+    #[test]
+    fn session_pass_returns_builtin_and_registered_command_results_to_requester() {
+        let mut h = Harness::new(true);
+        h.request(
+            "second",
+            &[
+                (81, "capabilities", true),
+                (24, "third_party_report markdown", true),
+            ],
+        );
+        let mut command_names = h
+            .kernel
+            .executor
+            .registry()
+            .names()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let setting_names = patinae_settings::setting_names();
+        let mut poll = |h: &mut Harness| {
+            h.host.poll_session_pass(
+                &mut h.kernel,
+                None,
+                (64, 64),
+                &mut command_names,
+                &setting_names,
+                true,
+            );
+        };
+        poll(&mut h);
+        assert!(h.responses().is_empty());
+        poll(&mut h);
+        let responses = h.responses();
+        let [(first_topic, builtin), (second_topic, registered)] = responses.as_slice() else {
+            panic!("expected two command responses, got {}", responses.len());
+        };
+        assert_eq!((first_topic.as_str(), builtin.id), ("second:response", 81));
+        assert_eq!(
+            (second_topic.as_str(), registered.id),
+            ("second:response", 24)
+        );
+        assert!(builtin.result.is_ok());
+        assert!(builtin.messages[0].text.starts_with("Capabilities:"));
+        assert!(registered.result.is_ok());
+        assert_eq!(registered.messages[0].text, "# Result\n\n**formatted**");
     }
 
     #[test]

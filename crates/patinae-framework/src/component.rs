@@ -3,9 +3,12 @@
 //! Defines the [`Component`] trait for self-contained UI panels and
 //! [`SharedContext`] for read-only access to application state.
 
-use patinae_cmd::{CommandRegistry, DynamicSettingRegistry, ResolvedSetting};
+use patinae_cmd::{CommandExecutor, CommandRegistry, DynamicSettingRegistry, ResolvedSetting};
 use patinae_color::NamedPalette;
-use patinae_scene::{Camera, Movie, ObjectRegistry, RecentAtoms, SelectionManager, ViewportImage};
+use patinae_scene::{
+    Camera, CaptureRenderer, Movie, ObjectRegistry, RecentAtoms, SelectionManager, Session,
+    ViewportImage,
+};
 use patinae_settings::{SettingValue, Settings};
 
 use crate::atom_stream::{AtomStreamPlan, AtomStreamRequest, AtomStreamRows};
@@ -53,6 +56,46 @@ pub struct SharedContext<'a> {
 }
 
 impl<'a> SharedContext<'a> {
+    /// Borrow the live session for plugin handlers and panel snapshots.
+    pub fn from_session(
+        session: &'a Session,
+        executor: &'a CommandExecutor,
+        tasks: &'a crate::tasks::TaskRunner,
+        renderer: Option<&'a dyn CaptureRenderer>,
+        command_names: &'a [String],
+        setting_names: &'a [&'a str],
+    ) -> Self {
+        Self {
+            tasks: Some(tasks),
+            registry: &session.registry,
+            camera: &session.camera,
+            selections: &session.selections,
+            recent_atoms: &session.recent_atoms,
+            named_palette: &session.named_palette,
+            movie: &session.movie,
+            settings: &session.settings,
+            clear_color: session.clear_color,
+            gpu_device: renderer.map(|r| r.gpu_device().as_ref()),
+            gpu_queue: renderer.map(|r| r.gpu_queue().as_ref()),
+            scene_generation: Self::session_scene_generation(session),
+            viewport_image: session.viewport_image.as_ref(),
+            command_names,
+            command_registry: executor.registry(),
+            setting_names,
+            dynamic_settings: Some(executor.dynamic_settings()),
+        }
+    }
+
+    /// Return the scene generation used to invalidate plugin snapshots.
+    pub fn session_scene_generation(session: &Session) -> u64 {
+        session
+            .registry
+            .generation()
+            .wrapping_add(session.selections.generation().rotate_left(1))
+            .wrapping_add(session.movie.generation().rotate_left(2))
+            .wrapping_add(session.recent_atoms.generation().rotate_left(3))
+    }
+
     /// Resolve a built-in or dynamic setting by name.
     ///
     /// Built-in settings take precedence over dynamic plugin settings.
