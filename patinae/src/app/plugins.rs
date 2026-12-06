@@ -77,24 +77,14 @@ impl App {
             .plugins
             .apply_task_controls(&mut self.kernel, rc, viewport_size);
 
-        let mut results = Vec::new();
-        for request in self.plugin_runtime.plugins.take_pending_executions() {
-            let rc: Option<&mut dyn CaptureRenderer> = self
-                .rendering
-                .renderer
-                .as_mut()
-                .map(|r| r as &mut dyn CaptureRenderer);
-            let result = self.kernel.execute_command_captured(
-                &request.command,
-                request.silent,
-                rc,
-                viewport_size,
-            );
-            results.push(patinae_plugin_host::CommandResult::from_execution(
-                request.id, result,
-            ));
-        }
-        self.plugin_runtime.plugins.store_command_results(results);
+        let rc = self
+            .rendering
+            .renderer
+            .as_mut()
+            .map(|r| r as &mut dyn CaptureRenderer);
+        self.plugin_runtime
+            .plugins
+            .execute_pending_commands(&mut self.kernel, rc, viewport_size);
 
         for mutation in self.plugin_runtime.plugins.take_pending_mutations() {
             let rc: Option<&mut dyn CaptureRenderer> = self

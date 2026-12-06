@@ -7,13 +7,16 @@ use patinae_framework::atom_stream::{
     ATOM_STREAM_CHUNK_TARGET_BYTES, DEFAULT_ATOM_STREAM_CHUNK_ROWS, MAX_ATOM_STREAM_CHUNK_ROWS,
 };
 use patinae_framework::component::SharedContext;
+use patinae_framework::kernel::AppKernel;
 use patinae_framework::message::{AppMessage, MessageBus};
 use patinae_plugin::registrar::{CommandExecRequest, PluginKeyAction, PollContext, ViewerMutation};
 use patinae_plugin::wire::{
     self, WireAtomStreamOpened, WireHostQuery, WireHostQueryResult, WireHostQueryValue,
     WirePollSharedInput, WireViewportImageSummary, RUNTIME_WIRE_VERSION,
 };
-use patinae_scene::{label_object_view, parse_key_string, KeyBinding, ViewportImage};
+use patinae_scene::{
+    label_object_view, parse_key_string, CaptureRenderer, KeyBinding, ViewportImage,
+};
 
 use crate::host::PluginHost;
 use crate::panic::panic_payload_to_string;
@@ -311,6 +314,39 @@ impl PluginHost {
                 }
             }
         }
+    }
+
+    /// Execute pending commands and queue each result for its requesting plugin.
+    pub fn execute_pending_commands(
+        &mut self,
+        kernel: &mut AppKernel,
+        renderer: Option<&mut dyn CaptureRenderer>,
+        viewport_size: (u32, u32),
+    ) {
+        let results = self.capture_pending_commands(kernel, renderer, viewport_size);
+        self.store_command_results(results);
+    }
+
+    fn capture_pending_commands(
+        &mut self,
+        kernel: &mut AppKernel,
+        mut renderer: Option<&mut dyn CaptureRenderer>,
+        viewport_size: (u32, u32),
+    ) -> Vec<CommandResult> {
+        let mut results = Vec::new();
+        for request in self.take_pending_executions() {
+            let result = kernel.execute_command_captured(
+                &request.command,
+                request.silent,
+                match &mut renderer {
+                    Some(renderer) => Some(&mut **renderer),
+                    None => None,
+                },
+                viewport_size,
+            );
+            results.push(CommandResult::from_execution(request.id, result));
+        }
+        results
     }
 
     /// Drain requests whose IDs are opaque host routing tokens.
@@ -880,18 +916,7 @@ mod command_results {
 
         fn execute(&mut self) -> Vec<CommandResult> {
             self.host
-                .take_pending_executions()
-                .into_iter()
-                .map(|request| {
-                    let execution = self.kernel.execute_command_captured(
-                        &request.command,
-                        request.silent,
-                        None,
-                        (64, 64),
-                    );
-                    CommandResult::from_execution(request.id, execution)
-                })
-                .collect()
+                .capture_pending_commands(&mut self.kernel, None, (64, 64))
         }
 
         fn responses(&mut self) -> Vec<(String, WireCommandResult)> {
@@ -916,8 +941,8 @@ mod command_results {
         fn round_trip(&mut self, command: &str, silent: bool) -> WireCommandResult {
             self.request("first", &[(42, command, silent)]);
             self.poll();
-            let results = self.execute();
-            self.host.store_command_results(results);
+            self.host
+                .execute_pending_commands(&mut self.kernel, None, (64, 64));
             self.poll();
             let mut responses = self.responses();
             assert_eq!(responses.len(), 1);
