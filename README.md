@@ -57,6 +57,21 @@ Standalone executable:
 patinae protein.pdb
 ```
 
+Run a PML script without opening a window or initializing a GPU:
+
+```bash
+patinae --headless analysis.pml
+```
+
+Headless mode loads the configured plugins and runs the supplied script, including
+its nested scripts and awaited tasks. It skips the desktop startup script
+(`patinaerc`). Interactive dialogs and GPU rendering are unavailable.
+
+Command output goes to stdout and diagnostics go to stderr. The process exits
+with 0 on success, 1 on execution or startup failure, and 2 for invalid headless
+arguments. An explicit `quit` or `exit` ends the script immediately with 0.
+Patinae currently ignores the optional numeric argument to these commands.
+
 Python package:
 
 ```bash

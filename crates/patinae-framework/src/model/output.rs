@@ -4,6 +4,7 @@
 //! No egui dependency — testable, serializable, headless-compatible.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use patinae_cmd::{MessageKind, OutputFormat};
 
@@ -117,6 +118,7 @@ pub struct OutputModel {
     pub auto_scroll: bool,
     /// Monotonic generation bumped on output mutations.
     generation: u64,
+    stream: Option<Sender<OutputMessage>>,
 }
 
 impl Default for OutputModel {
@@ -132,6 +134,7 @@ impl OutputModel {
             buffer: VecDeque::with_capacity(MAX_OUTPUT_LINES),
             auto_scroll: true,
             generation: 0,
+            stream: None,
         }
     }
 
@@ -141,8 +144,23 @@ impl OutputModel {
         self.generation
     }
 
+    /// Connect a receiver for future messages in emission order.
+    ///
+    /// Replaces the previous receiver. Clearing or trimming display history leaves
+    /// messages already sent to the receiver available for reading.
+    pub fn stream_messages(&mut self) -> Receiver<OutputMessage> {
+        let (sender, receiver) = mpsc::channel();
+        self.stream = Some(sender);
+        receiver
+    }
+
     /// Add an output message to the buffer
     pub fn add(&mut self, message: OutputMessage) {
+        if let Some(stream) = &self.stream {
+            if stream.send(message.clone()).is_err() {
+                self.stream = None;
+            }
+        }
         self.buffer.push_back(message);
         self.generation = self.generation.wrapping_add(1);
         // Trim if over capacity
@@ -186,6 +204,20 @@ impl OutputModel {
         self.buffer.clear();
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+#[test]
+fn streamed_output_survives_history_trimming_and_clear() {
+    let mut output = OutputModel::new();
+    let messages = output.stream_messages();
+    for i in 0..=MAX_OUTPUT_LINES {
+        output.print(i.to_string());
+    }
+    output.clear();
+    assert!(messages
+        .try_iter()
+        .map(|message| message.text)
+        .eq((0..=MAX_OUTPUT_LINES).map(|i| i.to_string())));
 }
 
 #[cfg(test)]

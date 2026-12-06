@@ -19,13 +19,9 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut app_state = App::new();
-    let discovery = patinae_plugin_host::PluginDiscovery::from_process_env();
+    let discovery = crate::native_plugin_discovery(&mut app_state.kernel);
     let config = discovery.load_config();
-    let selected_theme = config
-        .as_ref()
-        .map(|config| config.theme)
-        .unwrap_or_default();
-    app_state.kernel.session.settings.ui.theme = selected_theme;
+    let selected_theme = app_state.kernel.session.settings.ui.theme;
     app_state
         .theme
         .configure(discovery.config_path(), selected_theme);
@@ -36,8 +32,7 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
         log::error!("{error}");
         app_state.kernel.output.print_error(error.clone());
     }
-    app_state.plugin_runtime.plugin_startup =
-        PluginStartup::new(started).with_discovery(discovery.with_config(config));
+    app_state.plugin_runtime.plugin_startup = PluginStartup::new(started).with_discovery(discovery);
     app_state.startup_actions = startup_actions(
         patinae_settings::paths::patinaerc_path(),
         std::env::args_os().skip(1).map(PathBuf::from).collect(),

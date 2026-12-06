@@ -130,8 +130,7 @@ impl App {
             .ok()
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
-        let mut kernel = AppKernel::new();
-        kernel.set_async_command_handler(Some(Box::new(crate::fetch::task_from_request)));
+        let kernel = crate::native_kernel();
         let plugins = PluginHost::new();
         let command_names_cache = kernel
             .executor
