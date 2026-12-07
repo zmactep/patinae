@@ -13,7 +13,7 @@ patinae-io = { workspace = true }
 patinae-mol = { workspace = true }
 patinae-select = { workspace = true }
 patinae-color = { workspace = true }
-patinae-scene = { workspace = true, default-features = false }
+patinae-scene = { workspace = true, default-features = false, features = ["render-bridge"] }
 patinae-settings = { workspace = true }
 patinae-render = { workspace = true, features = ["stats"] }
 raytracer-plugin = { path = "../plugins/raytracer" }

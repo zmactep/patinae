@@ -23,7 +23,7 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use lin_alg::f32::Vec3;
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_mol::{
-    Atom, AtomIndex, AtomResidue, BondOrder, CoordSet, DirtyFlags, Element, ObjectMolecule, RepMask,
+    Atom, AtomResidue, BondOrder, CoordSet, DirtyFlags, Element, ObjectMolecule, RepMask,
 };
 use patinae_render::scene_store::marker::{MARKER_HOVER, MARKER_SELECTED};
 use patinae_render::{
@@ -31,7 +31,8 @@ use patinae_render::{
     RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile, RenderMemorySelectionInput,
     RenderObjectInput, RenderState, RenderSyncTimings, SceneLod, IDENTITY_TRANSFORM,
 };
-use patinae_scene::ColorResolver;
+use patinae_scene::bridge::frame_uniforms_from_camera;
+use patinae_scene::{Camera, ColorResolver, Projection};
 use patinae_settings::{ResolvedSettings, Settings};
 
 fn project_root() -> PathBuf {
@@ -133,10 +134,6 @@ fn synthetic_water_molecule(atom_count: usize) -> ObjectMolecule {
     mol
 }
 
-fn default_settings() -> ResolvedSettings {
-    ResolvedSettings::resolve(&Settings::default(), None)
-}
-
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .ok()
@@ -153,48 +150,58 @@ fn force_visible_reps(mol: &mut ObjectMolecule, visible: RepMask) {
     }
 }
 
-fn checksum_bytes<'a>(rows: impl Iterator<Item = &'a [u8]>) -> u64 {
+fn checksum_bytes(bytes: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
     let mut hash = FNV_OFFSET;
-    for row in rows {
-        for &byte in row {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
 }
 
-fn rendered_frame_checksum(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+fn render_and_wait(state: &mut RenderState, view: &wgpu::TextureView) {
+    let mut encoder = state
+        .ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    state.render(view, &mut encoder);
+    state.ctx.queue.submit([encoder.finish()]);
+    state
+        .ctx
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .expect("device poll");
+}
+
+fn rendered_pixels(
     state: &mut RenderState,
-    target_texture: &wgpu::Texture,
-    target_view: &wgpu::TextureView,
-    width: u32,
-    height: u32,
-) -> u64 {
-    let bytes_per_pixel = 4u32;
-    let row_bytes = width.saturating_mul(bytes_per_pixel);
-    let padded_row_bytes =
-        row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer_size = u64::from(padded_row_bytes) * u64::from(height.max(1));
+    target: &wgpu::Texture,
+    view: &wgpu::TextureView,
+) -> Vec<u8> {
+    let (width, height) = (target.width(), target.height());
+    let (stride, buffer_size) = patinae_render::capture::TextureReadback::layout(width, height)
+        .expect("invalid benchmark readback dimensions");
+    let device = &state.ctx.device;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("bench.frame_checksum.readback"),
+        label: Some("bench.readback.readback"),
         size: buffer_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("bench.frame_checksum.encoder"),
+        label: Some("bench.readback.encoder"),
     });
-    state.render(target_view, &mut encoder);
+    state.render(view, &mut encoder);
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: target_texture,
+            texture: target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -203,7 +210,7 @@ fn rendered_frame_checksum(
             buffer: &staging,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(padded_row_bytes),
+                bytes_per_row: Some(stride),
                 rows_per_image: Some(height),
             },
         },
@@ -213,34 +220,48 @@ fn rendered_frame_checksum(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit(std::iter::once(encoder.finish()));
+    state.ctx.queue.submit(std::iter::once(encoder.finish()));
 
     let slice = staging.slice(..);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device
+    state
+        .ctx
+        .device
         .poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         })
         .expect("device poll");
     rx.recv()
-        .expect("frame checksum map callback")
-        .expect("frame checksum map");
+        .expect("frame readback map callback")
+        .expect("frame readback map");
 
     let data = slice
         .get_mapped_range()
         .expect("readback range is mapped and has no overlapping views");
-    let hash = checksum_bytes((0..height as usize).map(|row| {
-        let start = row * padded_row_bytes as usize;
-        let end = start + row_bytes as usize;
-        &data[start..end]
-    }));
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in data.chunks_exact(stride as usize) {
+        pixels.extend_from_slice(&row[..width as usize * 4]);
+    }
     drop(data);
     staging.unmap();
-    hash
+    pixels
+}
+
+fn single_object_scene<'a>(
+    object: &'a RenderObjectInput<'a>,
+    settings: &'a ResolvedSettings,
+) -> RenderInput<'a> {
+    RenderInput {
+        objects: std::slice::from_ref(object),
+        maps: &[],
+        strokes: &[],
+        settings,
+        lod: object.lod,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -440,55 +461,6 @@ fn request_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>, RenderMemoryPolicy)
         lim.max_compute_workgroups_per_dimension,
     );
     (Arc::new(device), Arc::new(queue), memory_policy)
-}
-
-fn build_orthographic(half: f32) -> [[f32; 4]; 4] {
-    let r = half;
-    [
-        [1.0 / r, 0.0, 0.0, 0.0],
-        [0.0, 1.0 / r, 0.0, 0.0],
-        [0.0, 0.0, -1.0 / 1000.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut out = [[0.0_f32; 4]; 4];
-    for col in 0..4 {
-        for row in 0..4 {
-            out[col][row] = a[0][row] * b[col][0]
-                + a[1][row] * b[col][1]
-                + a[2][row] * b[col][2]
-                + a[3][row] * b[col][3];
-        }
-    }
-    out
-}
-
-fn rotation_view(angle: f32, center: [f32; 3], distance: f32) -> [[f32; 4]; 4] {
-    let c = angle.cos();
-    let s = angle.sin();
-    [
-        [c, 0.0, s, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [-s, 0.0, c, 0.0],
-        [-center[0], -center[1], -center[2] - distance, 1.0],
-    ]
-}
-
-fn rigid_view_inverse(view: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let t = [view[3][0], view[3][1], view[3][2]];
-    let inv_t = [
-        -(view[0][0] * t[0] + view[0][1] * t[1] + view[0][2] * t[2]),
-        -(view[1][0] * t[0] + view[1][1] * t[1] + view[1][2] * t[2]),
-        -(view[2][0] * t[0] + view[2][1] * t[1] + view[2][2] * t[2]),
-    ];
-    [
-        [view[0][0], view[1][0], view[2][0], 0.0],
-        [view[0][1], view[1][1], view[2][1], 0.0],
-        [view[0][2], view[1][2], view[2][2], 0.0],
-        [inv_t[0], inv_t[1], inv_t[2], 1.0],
-    ]
 }
 
 fn print_histogram(name: &str, samples: &mut [f32]) {
@@ -891,45 +863,24 @@ fn bench_render_loop(c: &mut Criterion) {
     }
     print_memory_warnings(&mut state);
 
-    // Fit the molecule's bounding sphere into the orthographic frame.
-    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for atom_idx in 0..n_atoms {
-        let p = coord
-            .get_atom_coord(AtomIndex(atom_idx as u32))
-            .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
-        for k in 0..3 {
-            let c = [p.x, p.y, p.z][k];
-            if c < lo[k] {
-                lo[k] = c;
-            }
-            if c > hi[k] {
-                hi[k] = c;
-            }
-        }
-    }
-    let center = [
-        (lo[0] + hi[0]) * 0.5,
-        (lo[1] + hi[1]) * 0.5,
-        (lo[2] + hi[2]) * 0.5,
-    ];
-    let half_extent = [
-        (hi[0] - lo[0]) * 0.5,
-        (hi[1] - lo[1]) * 0.5,
-        (hi[2] - lo[2]) * 0.5,
-    ];
-    let scene_half = half_extent[0]
-        .max(half_extent[1])
-        .max(half_extent[2])
-        .max(1.0);
-
-    state.uniforms.view = rotation_view(0.0, center, scene_half * 3.0);
-    state.uniforms.view_inv = rigid_view_inverse(&state.uniforms.view);
-    state.uniforms.proj = build_orthographic(scene_half * 1.2);
-    state.uniforms.view_proj = mat4_mul(&state.uniforms.proj, &state.uniforms.view);
-    state.uniforms.set_scene_max_depth(scene_half * 10.0);
-    state.ctx.upload_frame(&state.uniforms);
-
-    let settings = default_settings();
+    let mut scene_settings = Settings::default();
+    scene_settings.ui.orthoscopic = true;
+    let settings = ResolvedSettings::resolve(&scene_settings, None);
+    let (min, max) = coord
+        .bounding_box()
+        .expect("benchmark molecule needs coordinates");
+    let mut camera = Camera::new();
+    camera.set_aspect(width as f32 / height as f32);
+    camera.set_projection(Projection::Orthographic);
+    camera.zoom_to(min, max, 0.0);
+    let set_camera_angle = |state: &mut RenderState, angle| {
+        let mut pose = camera.clone();
+        pose.rotate_y(angle);
+        state.uniforms =
+            frame_uniforms_from_camera(&pose, &scene_settings, (width, height), [0.0; 3]);
+        state.ctx.upload_frame(&state.uniforms);
+    };
+    set_camera_angle(&mut state, 0.0);
 
     let target_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench.target"),
@@ -952,7 +903,7 @@ fn bench_render_loop(c: &mut Criterion) {
     let mut rotation: f32 = 0.0;
     let visible = force_visible;
     let lod = SceneLod::from_atom_count(n_atoms);
-    let input = RenderObjectInput {
+    let mut object = RenderObjectInput {
         instances: None,
         object_id: ObjectId(1),
         molecule: &mol,
@@ -972,14 +923,8 @@ fn bench_render_loop(c: &mut Criterion) {
         lod,
         dirty: DirtyFlags::ALL,
     };
-    let initial_render_input = RenderInput {
-        objects: std::slice::from_ref(&input),
-        maps: &[],
-        strokes: &[],
-        settings: &settings,
-        lod,
-    };
-    let (initial_wall, initial_timings) = sync_with_timing(&mut state, &initial_render_input);
+    let (initial_wall, initial_timings) =
+        sync_with_timing(&mut state, &single_object_scene(&object, &settings));
     print_sync_timing("cartoon_toggle.first_sync", initial_wall, initial_timings);
     print_memory_warnings(&mut state);
     print_sphere_lod("sphere_lod_initial", &state);
@@ -987,15 +932,7 @@ fn bench_render_loop(c: &mut Criterion) {
 
     // Warm-up + initial poll so all compute builds finish.
     for _ in 0..3 {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        state.render(&target_view, &mut encoder);
-        queue.submit(std::iter::once(encoder.finish()));
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        render_and_wait(&mut state, &target_view);
     }
     print_sphere_lod("sphere_lod_after_warmup", &state);
     print_stick_lod("stick_lod_after_warmup", &state);
@@ -1015,64 +952,15 @@ fn bench_render_loop(c: &mut Criterion) {
     if scenario.name == "cartoon_toggle_large" {
         let mut hidden_draw = visible;
         hidden_draw.set_hidden(RepMask::CARTOON);
-        let hide_input = RenderObjectInput {
-            instances: None,
-            object_id: ObjectId(1),
-            molecule: &mol,
-            coord_set: &coord,
-            transform: IDENTITY_TRANSFORM,
-            visible_reps: visible,
-            draw_reps: hidden_draw,
-            object_settings: None,
-            colors: patinae_render::RenderAtomColors::Separate {
-                base: &atom_colors,
-                reps: &[],
-            },
-            atom_markers: &atom_markers,
-            recent_atom_markers: None,
-            marker_updates: &[],
-            has_markers,
-            lod,
-            dirty: DirtyFlags::DRAW_MASK,
-        };
-        let hide_render_input = RenderInput {
-            objects: std::slice::from_ref(&hide_input),
-            maps: &[],
-            strokes: &[],
-            settings: &settings,
-            lod,
-        };
-        let (hide_wall, hide_timings) = sync_with_timing(&mut state, &hide_render_input);
+        object.dirty = DirtyFlags::DRAW_MASK;
+        object.draw_reps = hidden_draw;
+        let (hide_wall, hide_timings) =
+            sync_with_timing(&mut state, &single_object_scene(&object, &settings));
         print_sync_timing("cartoon_toggle.hide_draw_mask", hide_wall, hide_timings);
 
-        let show_input = RenderObjectInput {
-            instances: None,
-            object_id: ObjectId(1),
-            molecule: &mol,
-            coord_set: &coord,
-            transform: IDENTITY_TRANSFORM,
-            visible_reps: visible,
-            draw_reps: visible,
-            object_settings: None,
-            colors: patinae_render::RenderAtomColors::Separate {
-                base: &atom_colors,
-                reps: &[],
-            },
-            atom_markers: &atom_markers,
-            recent_atom_markers: None,
-            marker_updates: &[],
-            has_markers,
-            lod,
-            dirty: DirtyFlags::DRAW_MASK,
-        };
-        let show_render_input = RenderInput {
-            objects: std::slice::from_ref(&show_input),
-            maps: &[],
-            strokes: &[],
-            settings: &settings,
-            lod,
-        };
-        let (show_wall, show_timings) = sync_with_timing(&mut state, &show_render_input);
+        object.draw_reps = visible;
+        let (show_wall, show_timings) =
+            sync_with_timing(&mut state, &single_object_scene(&object, &settings));
         print_sync_timing(
             "cartoon_toggle.second_show_draw_mask",
             show_wall,
@@ -1080,47 +968,52 @@ fn bench_render_loop(c: &mut Criterion) {
         );
     }
 
+    let angles: &[f32] = if static_camera {
+        &[0.0]
+    } else {
+        &[0.0, 0.01, 0.5, 1.5, 3.0]
+    };
+    for &angle in angles {
+        set_camera_angle(&mut state, angle);
+        let mut capture = |draw_reps| {
+            object.draw_reps = draw_reps;
+            object.dirty = DirtyFlags::DRAW_MASK;
+            state
+                .sync(&single_object_scene(&object, &settings))
+                .expect("benchmark scene must fit GPU resource limits");
+            rendered_pixels(&mut state, &target_texture, &target_view)
+        };
+        let background = capture(RepMask(0));
+        let pixels = capture(visible);
+        let (shown, _) = pixels.as_chunks::<4>();
+        let (hidden, _) = background.as_chunks::<4>();
+        let visible_pixels = shown
+            .iter()
+            .zip(hidden)
+            .filter(|(visible, hidden)| visible != hidden)
+            .count();
+        assert!(
+            visible_pixels > 0,
+            "empty benchmark frame: molecule={} scenario={} reps={reps_env} viewport={width}x{height} angle={angle} rad",
+            mol.name,
+            scenario.name
+        );
+        eprintln!("visibility: angle={angle} rad visible_pixels={visible_pixels}");
+    }
+    set_camera_angle(&mut state, 0.0);
+    object.dirty = DirtyFlags::empty();
+    let frame_input = single_object_scene(&object, &settings);
+    state
+        .sync(&frame_input)
+        .expect("benchmark scene must fit GPU resource limits");
     if frame_checksum {
         let mut checksums = Vec::with_capacity(8);
         for _ in 0..8 {
-            let frame_input = RenderObjectInput {
-                instances: None,
-                object_id: ObjectId(1),
-                molecule: &mol,
-                coord_set: &coord,
-                transform: IDENTITY_TRANSFORM,
-                visible_reps: visible,
-                draw_reps: visible,
-                object_settings: None,
-                colors: patinae_render::RenderAtomColors::Separate {
-                    base: &atom_colors,
-                    reps: &[],
-                },
-                atom_markers: &atom_markers,
-                recent_atom_markers: None,
-                marker_updates: &[],
-                has_markers,
-                lod,
-                dirty: DirtyFlags::empty(),
-            };
-            state
-                .sync(&RenderInput {
-                    objects: std::slice::from_ref(&frame_input),
-                    maps: &[],
-                    strokes: &[],
-                    settings: &settings,
-                    lod,
-                })
-                .expect("benchmark scene must fit GPU resource limits");
-            checksums.push(rendered_frame_checksum(
-                &device,
-                &queue,
+            checksums.push(checksum_bytes(&rendered_pixels(
                 &mut state,
                 &target_texture,
                 &target_view,
-                width,
-                height,
-            ));
+            )));
         }
         checksums.sort_unstable();
         checksums.dedup();
@@ -1129,8 +1022,10 @@ fn bench_render_loop(c: &mut Criterion) {
             checksums.len(),
             checksums
         );
-        while state.take_frame_stats().is_some() {}
     }
+    // Render the restored pose to resolve the last readback frame's GPU stats.
+    render_and_wait(&mut state, &target_view);
+    while state.take_frame_stats().is_some() {}
 
     let mut group = c.benchmark_group("render_loop");
     group.warm_up_time(Duration::from_secs(2));
@@ -1156,53 +1051,15 @@ fn bench_render_loop(c: &mut Criterion) {
                 state.set_skripkin_ao(true, skripkin_dirs, skripkin_map, bias, skripkin_intensity);
             }
             if !static_camera {
-                state.uniforms.view = rotation_view(rotation, center, scene_half * 3.0);
-                state.uniforms.view_inv = rigid_view_inverse(&state.uniforms.view);
-                state.uniforms.view_proj = mat4_mul(&state.uniforms.proj, &state.uniforms.view);
-                state.ctx.upload_frame(&state.uniforms);
+                set_camera_angle(&mut state, rotation);
             }
 
             // Camera-only update unless BENCH_STATIC_CAMERA=1; sync still runs
             // but most reps see empty dirty.
-            let frame_input = RenderObjectInput {
-                instances: None,
-                object_id: ObjectId(1),
-                molecule: &mol,
-                coord_set: &coord,
-                transform: IDENTITY_TRANSFORM,
-                visible_reps: visible,
-                draw_reps: visible,
-                object_settings: None,
-                colors: patinae_render::RenderAtomColors::Separate {
-                    base: &atom_colors,
-                    reps: &[],
-                },
-                atom_markers: &atom_markers,
-                recent_atom_markers: None,
-                marker_updates: &[],
-                has_markers,
-                lod,
-                dirty: DirtyFlags::empty(),
-            };
             state
-                .sync(&RenderInput {
-                    objects: std::slice::from_ref(&frame_input),
-                    maps: &[],
-                    strokes: &[],
-                    settings: &settings,
-                    lod,
-                })
+                .sync(&frame_input)
                 .expect("benchmark scene must fit GPU resource limits");
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            state.render(&target_view, &mut encoder);
-            queue.submit(std::iter::once(encoder.finish()));
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .unwrap();
+            render_and_wait(&mut state, &target_view);
             // Drain whatever stats are ready. Append to histogram.
             while let Some(s) = state.take_frame_stats() {
                 if s.gpu_opaque_ms >= 0.0 {
@@ -1257,15 +1114,7 @@ fn bench_render_loop(c: &mut Criterion) {
     // GPU completion, then drain the FrameStatsCollector.
     let mut last_stats = None;
     for _ in 0..6 {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        state.render(&target_view, &mut encoder);
-        queue.submit(std::iter::once(encoder.finish()));
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        render_and_wait(&mut state, &target_view);
         if let Some(s) = state.take_frame_stats() {
             last_stats = Some(s);
         }
