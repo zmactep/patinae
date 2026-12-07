@@ -29,6 +29,7 @@ fn compute_reflect_scale(light_count: i32, light_dirs: &[[f32; 3]]) -> f32 {
     }
 }
 
+use crate::artifact_gpu::{RayOutputLayout, RaytraceDispatchTarget};
 use crate::gpu::RaytraceParams;
 use crate::settings::{RaytraceSettings, ResolvedRaySettings};
 
@@ -40,12 +41,6 @@ use crate::settings::{RaytraceSettings, ResolvedRaySettings};
 pub(crate) enum RaytraceSceneError {
     #[error("Render artifact ray path failed: {0}")]
     RenderArtifacts(String),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RaytraceSceneTarget {
-    Export,
-    Viewport,
 }
 
 pub(crate) enum RaytraceSceneOutput {
@@ -200,14 +195,11 @@ fn extract_camera_matrices(
 pub(crate) fn raytrace_scene(
     viewer: &mut dyn ViewerLike,
     ray: &ResolvedRaySettings,
-    width: Option<u32>,
-    height: Option<u32>,
+    final_width: u32,
+    final_height: u32,
     antialias: u32,
-    target: RaytraceSceneTarget,
+    target: RaytraceDispatchTarget,
 ) -> Result<RaytraceSceneOutput, RaytraceSceneError> {
-    let final_width = width.unwrap_or(1024);
-    let final_height = height.unwrap_or(768);
-
     let rt_settings = resolve_raytrace_settings(
         viewer.settings(),
         viewer.named_palette(),
@@ -233,22 +225,15 @@ pub(crate) fn raytrace_scene(
         )
         .with_settings(rt_settings);
 
+    let output =
+        RayOutputLayout::new(&params, target).map_err(RaytraceSceneError::RenderArtifacts)?;
+    viewer.prepare_render();
     let snapshot = viewer
         .open_render_artifact_snapshot()
         .map_err(RaytraceSceneError::RenderArtifacts)?;
     let snapshot_id = snapshot.snapshot_id;
-    let render_result = crate::artifact_gpu::raytrace_artifacts(
-        viewer,
-        &snapshot,
-        &params,
-        match target {
-            RaytraceSceneTarget::Export => crate::artifact_gpu::RaytraceArtifactTarget::CpuReadback,
-            RaytraceSceneTarget::Viewport => {
-                crate::artifact_gpu::RaytraceArtifactTarget::ViewportGpu
-            }
-        },
-    )
-    .map_err(RaytraceSceneError::RenderArtifacts);
+    let render_result = crate::artifact_gpu::raytrace_artifacts(viewer, &snapshot, &params, output)
+        .map_err(RaytraceSceneError::RenderArtifacts);
     let close_result = viewer.close_render_artifact_snapshot(snapshot_id);
     if let Err(err) = close_result {
         return Err(RaytraceSceneError::RenderArtifacts(format!(

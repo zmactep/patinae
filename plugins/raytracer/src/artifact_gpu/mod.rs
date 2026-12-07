@@ -50,11 +50,7 @@ use resources::{
 };
 use triangles::prepare_triangle_gpu_metadata;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RaytraceArtifactTarget {
-    CpuReadback,
-    ViewportGpu,
-}
+pub(crate) use dispatch::{RayOutputLayout, RaytraceDispatchTarget};
 
 pub(crate) enum RaytraceArtifactOutput {
     CpuImage {
@@ -101,7 +97,7 @@ pub(crate) fn raytrace_artifacts(
     viewer: &mut dyn ViewerLike,
     snapshot: &RenderArtifactSnapshotDescriptor,
     params: &RaytraceParams,
-    target: RaytraceArtifactTarget,
+    output_layout: RayOutputLayout,
 ) -> Result<RaytraceArtifactOutput, String> {
     if params.settings.ray_trace_mode != 0 {
         return Err(
@@ -109,6 +105,7 @@ pub(crate) fn raytrace_artifacts(
         );
     }
 
+    output_layout.validate_device(&snapshot.device_limits)?;
     let total_start = std::time::Instant::now();
     let mut profile = ArtifactProfile::default();
     let stage_start = std::time::Instant::now();
@@ -139,7 +136,7 @@ pub(crate) fn raytrace_artifacts(
             &plan,
             &snapshot.device_limits,
             params,
-            target,
+            output_layout,
         );
     }
 
@@ -342,10 +339,7 @@ pub(crate) fn raytrace_artifacts(
             max_dispatch_dimension,
         },
         &mut batch_commands,
-        match target {
-            RaytraceArtifactTarget::CpuReadback => dispatch::RaytraceDispatchTarget::CpuReadback,
-            RaytraceArtifactTarget::ViewportGpu => dispatch::RaytraceDispatchTarget::ViewportGpu,
-        },
+        output_layout,
     )?;
     profile.dispatch_call_ms = stage_start.elapsed().as_millis();
     profile.total_ms = total_start.elapsed().as_millis();

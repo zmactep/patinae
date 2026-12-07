@@ -1,7 +1,7 @@
 use patinae_plugin::prelude::ViewerLike;
 use patinae_scene::{
     GpuBatchCommand, GpuBindGroupDescriptor, GpuBindGroupLayoutDescriptor, GpuBufferBindingType,
-    GpuComputePipelineDescriptor, GpuHandle, GpuPipelineLayoutDescriptor,
+    GpuComputePipelineDescriptor, GpuDeviceLimits, GpuHandle, GpuPipelineLayoutDescriptor,
     GpuShaderModuleDescriptor, GpuSubmitBatch,
 };
 
@@ -9,7 +9,10 @@ use super::layout::{
     ArtifactPrimitiveMetadata, DownsampleInput, DownsampleParams, RaytraceDispatchInput,
     MAX_OUTPUT_READBACK_BYTES, WORKGROUP_SIZE,
 };
-use super::resources::{buffer_entry, create_buffer, storage_layout, storage_usage, uniform_usage};
+use super::resources::{
+    buffer_entry, checked_storage_buffer_size, create_buffer, storage_layout, storage_usage,
+    uniform_usage,
+};
 use super::rt_profile_counts_enabled;
 use crate::gpu::uniforms::RaytraceUniforms;
 use crate::shaders;
@@ -21,9 +24,91 @@ pub(super) struct DispatchGrid {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RaytraceDispatchTarget {
+pub(crate) enum RaytraceDispatchTarget {
     CpuReadback,
     ViewportGpu,
+}
+
+pub(crate) struct RayOutputLayout {
+    render_width: u32,
+    workgroups: [u32; 3],
+    render_bytes: u64,
+    final_bytes: u64,
+    target: RaytraceDispatchTarget,
+}
+
+impl RayOutputLayout {
+    pub(crate) fn new(
+        params: &crate::gpu::RaytraceParams,
+        target: RaytraceDispatchTarget,
+    ) -> Result<Self, String> {
+        let supersample = params.antialias.max(1);
+        let render_width = params
+            .width
+            .checked_mul(supersample)
+            .ok_or_else(|| "ray output width overflow".to_string())?;
+        let render_height = params
+            .height
+            .checked_mul(supersample)
+            .ok_or_else(|| "ray output height overflow".to_string())?;
+        let render_bytes = rgba_bytes(render_width, render_height, "ray render output")?;
+        let final_bytes = rgba_bytes(params.width, params.height, "ray final output")?;
+        if target == RaytraceDispatchTarget::CpuReadback && final_bytes > MAX_OUTPUT_READBACK_BYTES
+        {
+            return Err(format!(
+                "ray output readback {final_bytes} bytes exceeds the 64 MiB command ABI limit"
+            ));
+        }
+        let workgroups = [render_width.div_ceil(8), render_height.div_ceil(8), 1];
+        Ok(Self {
+            render_width,
+            workgroups,
+            render_bytes,
+            final_bytes,
+            target,
+        })
+    }
+
+    pub(super) fn validate_device(&self, limits: &GpuDeviceLimits) -> Result<(), String> {
+        checked_storage_buffer_size(self.render_bytes, limits, "ray render output")?;
+        validate_workgroups(
+            self.workgroups,
+            limits.max_compute_workgroups_per_dimension,
+            "ray dispatch",
+        )
+    }
+}
+
+#[test]
+fn output_layout_rejects_oversized_ray_images() {
+    use crate::gpu::RaytraceParams;
+    use RaytraceDispatchTarget::{CpuReadback, ViewportGpu};
+
+    let limits = GpuDeviceLimits {
+        max_buffer_size: 256 << 20,
+        max_storage_buffer_binding_size: 128 << 20,
+        max_compute_workgroups_per_dimension: 65_535,
+        max_compute_invocations_per_workgroup: 256,
+        max_compute_workgroup_size_x: 256,
+        max_compute_workgroup_size_y: 256,
+        max_compute_workgroup_size_z: 64,
+        buffer_binding_array: false,
+        storage_resource_binding_array: false,
+    };
+    for (width, height, aa, target, reason) in [
+        (u32::MAX, 1, 2, ViewportGpu, "width overflow"),
+        (1, u32::MAX, 2, ViewportGpu, "height overflow"),
+        (u32::MAX, u32::MAX, 1, ViewportGpu, "buffer size overflow"),
+        (6144, 4096, 1, CpuReadback, "64 MiB"),
+        (4096, 4096, 2, ViewportGpu, "storage buffer limit"),
+        (524_281, 1, 1, ViewportGpu, "workgroups.x"),
+    ] {
+        let params = RaytraceParams::new(width, height).with_antialias(aa);
+        let error = RayOutputLayout::new(&params, target)
+            .and_then(|output| output.validate_device(&limits))
+            .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 pub(super) enum RaytraceDispatchOutput {
@@ -45,26 +130,17 @@ pub(super) fn dispatch_raytrace(
     viewer: &mut dyn ViewerLike,
     input: RaytraceDispatchInput<'_>,
     batch_commands: &mut Vec<GpuBatchCommand>,
-    target: RaytraceDispatchTarget,
+    output: RayOutputLayout,
 ) -> Result<RaytraceDispatchOutput, String> {
     let params = input.params;
     let supersample = params.antialias.max(1);
-    let render_width = params
-        .width
-        .checked_mul(supersample)
-        .ok_or_else(|| "ray output width overflow".to_string())?;
-    let render_height = params
-        .height
-        .checked_mul(supersample)
-        .ok_or_else(|| "ray output height overflow".to_string())?;
-    let render_bytes = rgba_bytes(render_width, render_height, "ray render output")?;
-    let final_bytes = rgba_bytes(params.width, params.height, "ray final output")?;
-    if target == RaytraceDispatchTarget::CpuReadback && final_bytes > MAX_OUTPUT_READBACK_BYTES {
-        return Err(format!(
-            "ray output readback {} bytes exceeds the 64 MiB command ABI limit",
-            final_bytes
-        ));
-    }
+    let RayOutputLayout {
+        render_width,
+        workgroups: ray_workgroups,
+        render_bytes,
+        final_bytes,
+        target,
+    } = output;
 
     let output_buffer = create_buffer(
         viewer,
@@ -148,8 +224,6 @@ pub(super) fn dispatch_raytrace(
         ],
     })?;
 
-    let ray_workgroups = [render_width.div_ceil(8), render_height.div_ceil(8), 1];
-    validate_workgroups(ray_workgroups, input.max_dispatch_dimension, "ray dispatch")?;
     super::set_profile_scope(batch_commands, super::PROFILE_SCOPE_RAYTRACE);
     batch_commands.push(GpuBatchCommand::DispatchCompute {
         pipeline,

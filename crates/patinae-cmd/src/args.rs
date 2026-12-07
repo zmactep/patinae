@@ -384,8 +384,11 @@ impl ParsedCommand {
         self.str_arg(pos, name).unwrap_or(default)
     }
 
-    /// Positive integer pixel count, or None when the optional axis is omitted.
-    pub(crate) fn pixel_dimension(
+    /// Read a positive pixel count, returning `None` when the axis is omitted.
+    ///
+    /// # Errors
+    /// Returns an argument error if the value is not a positive `u32` integer.
+    pub fn pixel_dimension(
         &self,
         position: usize,
         name: &str,

@@ -2,7 +2,7 @@ use patinae_plugin::prelude::ViewerLike;
 use patinae_scene::GpuDeviceLimits;
 
 use super::batch::TriangleBuildWindow;
-use super::dispatch::{self, RaytraceDispatchTarget};
+use super::dispatch::{self, RayOutputLayout};
 use super::layout::{
     ArtifactTriangle, BvhBuffers, BvhBuildInput, FinalizeStreamingMetadataParams, PrimitiveBuffers,
     PrimitiveCounts, RaytraceDispatchInput, MAX_ENCODED_PRIMITIVE_INDEX,
@@ -12,7 +12,7 @@ use super::resources::{
     checked_storage_buffer_size, checked_storage_bytes, create_buffer, storage_bytes_for_device,
     storage_usage,
 };
-use super::{batch, bvh, metadata, visibility, RaytraceArtifactOutput, RaytraceArtifactTarget};
+use super::{batch, bvh, metadata, visibility, RaytraceArtifactOutput};
 use crate::bvh::BvhNode;
 use crate::gpu::RaytraceParams;
 use crate::primitive::{GpuCapsule, GpuCylinder, GpuSphere};
@@ -144,7 +144,7 @@ pub(super) fn raytrace_streamed_artifacts(
     plan: &ArtifactPlan<'_>,
     device_limits: &GpuDeviceLimits,
     params: &RaytraceParams,
-    target: RaytraceArtifactTarget,
+    output_layout: RayOutputLayout,
 ) -> Result<RaytraceArtifactOutput, String> {
     let max_dispatch_dimension = device_limits.max_compute_workgroups_per_dimension;
     let chunk_shape = choose_streaming_chunk_shape(plan, device_limits, max_dispatch_dimension)?;
@@ -447,10 +447,7 @@ pub(super) fn raytrace_streamed_artifacts(
             max_dispatch_dimension,
         },
         &mut batch_commands,
-        match target {
-            RaytraceArtifactTarget::CpuReadback => RaytraceDispatchTarget::CpuReadback,
-            RaytraceArtifactTarget::ViewportGpu => RaytraceDispatchTarget::ViewportGpu,
-        },
+        output_layout,
     )? {
         dispatch::RaytraceDispatchOutput::CpuImage {
             data,

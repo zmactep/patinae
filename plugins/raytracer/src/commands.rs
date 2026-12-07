@@ -4,7 +4,8 @@
 
 use patinae_plugin::prelude::*;
 
-use crate::scene::{raytrace_scene, RaytraceSceneOutput, RaytraceSceneTarget};
+use crate::artifact_gpu::RaytraceDispatchTarget;
+use crate::scene::{raytrace_scene, RaytraceSceneOutput};
 use crate::settings::read_ray_settings;
 
 // ---------------------------------------------------------------------------
@@ -31,8 +32,8 @@ impl Command for RayCommand {
         ]
         REQUIRED []
         OPTIONAL [
-            { "width", "integer", "width in pixels", "current window width" },
-            { "height", "integer", "height in pixels", "current window height" },
+            { "width", "integer", "width in pixels", "current viewport width" },
+            { "height", "integer", "height in pixels", "current viewport height" },
             { "antialias", "integer", "antialiasing level 1-4", "antialias setting" } => [
                 "1 = no antialiasing",
                 "2 = 2x2 supersampling",
@@ -60,15 +61,7 @@ impl Command for RayCommand {
     ) -> CmdResult {
         use std::time::Instant;
 
-        let width = args
-            .get_int(0)
-            .or_else(|| args.get_named_int("width"))
-            .map(|v| v as u32);
-
-        let height = args
-            .get_int(1)
-            .or_else(|| args.get_named_int("height"))
-            .map(|v| v as u32);
+        let (width, height) = ray_dimensions(ctx.viewer.viewport_size(), args)?;
 
         let antialias =
             args.get_int(2)
@@ -83,9 +76,6 @@ impl Command for RayCommand {
             .or_else(|| args.get_named_bool("quiet"))
             .unwrap_or(false);
 
-        // Ensure representations are built (mutable borrow, released immediately)
-        ctx.viewer.prepare_render();
-
         let ray_settings = read_ray_settings(
             |name, default| ctx.setting_bool(name, default),
             |name, default| ctx.setting_int(name, default),
@@ -95,24 +85,19 @@ impl Command for RayCommand {
                 .unwrap_or_default(),
         );
 
-        // Determine output dimensions
-        let viewport = ctx.viewer.viewport_size();
-        let final_width = width.unwrap_or(viewport.0.max(1024));
-        let final_height = height.unwrap_or(viewport.1.max(768));
-
         let start = Instant::now();
 
         // Perform raytracing (handles borrow-checker dance internally)
         let output = raytrace_scene(
             ctx.viewer,
             &ray_settings,
-            Some(final_width),
-            Some(final_height),
+            width,
+            height,
             antialias,
             if export_mode {
-                RaytraceSceneTarget::Export
+                RaytraceDispatchTarget::CpuReadback
             } else {
-                RaytraceSceneTarget::Viewport
+                RaytraceDispatchTarget::ViewportGpu
             },
         )
         .map_err(|e| CmdError::execution(format!("Ray tracing failed: {e}")))?;
@@ -196,6 +181,54 @@ impl Command for RayCommand {
         }
 
         Ok(())
+    }
+}
+
+fn ray_dimensions(viewport: (u32, u32), args: &ParsedCommand) -> CmdResult<(u32, u32)> {
+    let width = args.pixel_dimension(0, "width")?;
+    let height = args.pixel_dimension(1, "height")?;
+    patinae_scene::resolve_pixel_dimensions(viewport, width, height)
+        .map_err(|error| CmdError::invalid_argument("dimensions", error))
+}
+
+#[test]
+fn ray_dimensions_follow_the_viewport_and_validate_requested_axes() {
+    let viewport = (320, 180);
+    let ray = ParsedCommand::new("ray");
+    for (args, expected) in [
+        (ray.clone(), viewport),
+        (ray.clone().with_arg(160), (160, 90)),
+        (ray.clone().with_named_arg("height", 72), (128, 72)),
+        (ray.clone().with_arg(71).with_arg(57), (71, 57)),
+    ] {
+        assert_eq!(ray_dimensions(viewport, &args).unwrap(), expected);
+    }
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: viewport,
+        needs_redraw: &mut false,
+    };
+    let mut ctx = CommandContext::new(&mut viewer as &mut dyn ViewerLike);
+    for (args, reason) in [
+        (ray.clone().with_arg(-1), "positive integer"),
+        (ray.clone().with_named_arg("height", 0), "positive integer"),
+        (ray.clone().with_arg(2.5), "positive integer"),
+        (
+            ray.clone().with_arg(i64::from(u32::MAX) + 1),
+            "positive integer",
+        ),
+        (
+            ray.clone().with_named_arg("height", i64::from(u32::MAX)),
+            "pixel range",
+        ),
+        (
+            ray.with_arg(i64::from(u32::MAX)).with_arg(1).with_arg(4),
+            "width overflow",
+        ),
+    ] {
+        let error = RayCommand.execute(&mut ctx, &args).unwrap_err().to_string();
+        assert!(error.contains(reason), "{args:?}: {error}");
     }
 }
 
