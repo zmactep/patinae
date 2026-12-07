@@ -22,20 +22,19 @@ use patinae_render::picking::readback::PendingPick;
 use patinae_render::{
     estimate_texture_2d_bytes, is_wgpu_oom, render_memory_policy_from_settings, DisplayedGeometry,
     GeometryExportOptions, GpuMemoryCategory, GpuMemorySnapshot, GpuMemoryUsage,
-    RenderArtifactSnapshot, RenderConfig, RenderInput, RenderMemoryPolicy, RenderMemoryProfile,
+    RenderArtifactSnapshot, RenderConfig, RenderMemoryPolicy, RenderMemoryProfile,
     RenderMemoryRecoveryAction, RenderMemoryRecoveryStage, RenderState, RenderSyncTimings,
-    SceneLod, TraceGeometryChunk,
+    TraceGeometryChunk,
 };
 use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, PickHit, Session, ViewerError};
-use patinae_settings::{ResolvedSettings, Settings};
+use patinae_settings::Settings;
 
 use patinae_scene::bridge::{
-    configure_frame_effects, frame_uniforms_from_session, resolve_pick,
-    visit_render_scene_deferred, CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
-    ResolvedSceneMarkers,
+    configure_frame_effects, frame_uniforms_from_session, resolve_pick, with_export_input,
+    CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
 };
 
-use crate::raster::{WgpuErrorFlags, VIEWPORT_FORMAT};
+use patinae_native::raster::{WgpuErrorFlags, VIEWPORT_FORMAT};
 const LARGE_LOD_HOVER_PICK_INTERVAL: Duration = Duration::from_millis(33);
 
 pub struct AdapterInfo {
@@ -108,12 +107,12 @@ pub struct ViewportRenderer {
     color_textures: Vec<wgpu::Texture>,
     color_textures_next: usize,
     /// Last completed external image displayed by the viewport.
-    viewport_gpu_image: crate::raster::StoredViewportImage,
+    viewport_gpu_image: patinae_native::raster::StoredViewportImage,
 }
 
 /// GPU-only preparation result; live scene caches are created on attachment.
 pub(crate) struct PreparedViewport {
-    raster: crate::raster::PreparedRaster,
+    raster: patinae_native::raster::PreparedRaster,
     info: Option<AdapterInfo>,
 }
 

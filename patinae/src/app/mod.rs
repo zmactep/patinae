@@ -127,7 +127,7 @@ impl App {
             .ok()
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
-        let kernel = crate::native_kernel();
+        let kernel = patinae_native::native_kernel();
         let plugins = PluginHost::new();
         let command_names_cache = kernel
             .executor

@@ -47,6 +47,16 @@ impl ScriptExecution {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    /// Queue a single command from a stream with its original source location.
+    pub fn from_command(source: &str, line: usize, command: &str) -> Self {
+        Self {
+            path: source.into(),
+            lineage: Vec::new(),
+            steps: Some(VecDeque::from([(line, command.to_owned())])),
+        }
+    }
+
     pub fn lineage(&self) -> &[String] {
         &self.lineage
     }

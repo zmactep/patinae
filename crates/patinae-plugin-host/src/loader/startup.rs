@@ -233,12 +233,26 @@ impl BackgroundPluginLoader {
             let _ = sender.send(());
         }
     }
+
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.acknowledged.take();
+    }
+
+    pub(crate) fn cancel_and_wait(mut self) {
+        self.cancel();
+        if let Some(events) = self.events.take() {
+            // Drop queued registrations here and wait for the worker to release its sender.
+            for event in events {
+                drop(event);
+            }
+        }
+    }
 }
 
 impl Drop for BackgroundPluginLoader {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.acknowledged.take();
+        self.cancel();
         // A prepared object's destructor may join its own worker. Keep that
         // cleanup off the UI thread as well, without extending the event loop.
         if let Some(receiver) = self.events.take() {
@@ -249,6 +263,26 @@ impl Drop for BackgroundPluginLoader {
     }
 }
 
+#[test]
+fn cancel_and_wait_releases_an_inflight_registration_before_returning() {
+    let fixture = tests::Fixture::new(true, false, false);
+    let loader = BackgroundPluginLoader::start(fixture.discovery()).unwrap();
+    fixture.wait_for("entered");
+    let cancelled = loader.cancelled.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancelled.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "loader did not cancel");
+                std::thread::yield_now();
+            }
+            fixture.release();
+        });
+        loader.cancel_and_wait();
+        assert!(fixture.root.join("destroyed").exists());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,13 +291,13 @@ mod tests {
 
     // Compile a real, dependency-free native library against the portable ABI.
     // File gates let tests prove responsiveness without a timing-based sleep.
-    struct Fixture {
-        root: PathBuf,
+    pub(super) struct Fixture {
+        pub(super) root: PathBuf,
         library: PathBuf,
     }
 
     impl Fixture {
-        fn new(background: bool, fail: bool, incompatible: bool) -> Self {
+        pub(super) fn new(background: bool, fail: bool, incompatible: bool) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
                 "patinae-startup-{}-{}",
@@ -356,17 +390,17 @@ pub static PATINAE_PLUGIN_DECLARATION: PluginDeclaration = PluginDeclaration {{
             Self { root, library }
         }
 
-        fn discovery(&self) -> PluginDiscovery {
+        pub(super) fn discovery(&self) -> PluginDiscovery {
             PluginDiscovery::new(PathResolver::new(PathResolverInput {
                 config_dir: Some(self.root.clone()),
                 plugin_dir: Some(self.root.clone()),
                 ..Default::default()
             }))
         }
-        fn release(&self) {
+        pub(super) fn release(&self) {
             std::fs::write(self.root.join("release"), "").unwrap();
         }
-        fn wait_for(&self, marker: &str) {
+        pub(super) fn wait_for(&self, marker: &str) {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !self.root.join(marker).exists() {
                 assert!(Instant::now() < deadline, "missing {marker}");

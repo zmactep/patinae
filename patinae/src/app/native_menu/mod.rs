@@ -37,7 +37,7 @@ pub(crate) fn sync_fetch_preview(
     menu.set_fetch_loading(false);
     let result = match outcome.status {
         TaskOutcomeStatus::Success { data: Some(data) } => {
-            serde_json::from_value::<crate::fetch::PdbMetadataMessage>(data.payload)
+            serde_json::from_value::<patinae_native::PdbMetadataMessage>(data.payload)
                 .map_err(|e| e.to_string())
         }
         TaskOutcomeStatus::Failure { error } => Err(error.message),
@@ -145,7 +145,7 @@ fn request_fetch_preview(app: &mut crate::app::App, window: &AppWindow, pdb_id: 
     menu.set_fetch_status(String::new().into());
     let admission = app
         .kernel
-        .spawn_task(crate::fetch::PdbMetadataTask::new(normalized));
+        .spawn_task(patinae_native::PdbMetadataTask::new(normalized));
     match admission {
         Ok(id) => menu.set_fetch_task_id(id.to_string().into()),
         Err(error) => {

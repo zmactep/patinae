@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 
 .PHONY: help clean check check-release-metadata lint test test-core test-bindings test-abi test-gpu test-ci \
-       patinae patinae-dev patinae-fast patinae-fast-plugins \
+       patinae patinae-headless patinae-dev patinae-fast patinae-fast-plugins \
        plugins plugins-install \
        python-release python-dev \
        icon icon-windows app app-full \
@@ -132,6 +132,9 @@ clean:
 
 patinae:
 	$(CARGO) build --locked -p patinae --release
+
+patinae-headless:
+	$(CARGO) build --locked --release -p patinae-native --bin patinae-headless
 
 patinae-dev:
 	$(CARGO) run -p patinae
@@ -365,6 +368,7 @@ help:
 	@echo ""
 	@echo "Patinae (Slint GUI):"
 	@echo "  patinae          Build Patinae release binary"
+	@echo "  patinae-headless Build the standalone PML runner without Slint"
 	@echo "  patinae-dev      Run Patinae in debug mode"
 	@echo "  patinae-fast     Build Patinae with fast profile (FAST_PROFILE=dev-fast)"
 	@echo "  patinae-fast-plugins  Build Patinae + plugins fast, staged beside binary"

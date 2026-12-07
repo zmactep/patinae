@@ -46,8 +46,10 @@ fn normalize_continuations(input: &str) -> String {
         if c == '\\' {
             // Check what follows the backslash
             if let Some(&next) = chars.peek() {
-                if next == '\n' {
-                    // Skip \ and newline (line continuation)
+                if next == '\n' || (next == '\r' && chars.clone().nth(1) == Some('\n')) {
+                    if next == '\r' {
+                        chars.next();
+                    }
                     chars.next();
                     // Also skip any leading whitespace on next line
                     while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
@@ -181,51 +183,52 @@ pub(crate) fn parse_steps(
     let mut steps = Vec::new();
     let mut current = input;
     let mut line = 1;
-    while !current.is_empty() {
-        let trimmed = current.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
-        line += current[..current.len() - trimmed.len()]
-            .matches('\n')
-            .count();
-        current = trimmed;
-        if current.is_empty() {
-            break;
+    while let Some((command, rest)) = split_command(current, &syntax, true) {
+        if !command.is_empty() {
+            steps.push((
+                line,
+                parse_with_syntax(command, &syntax).map_err(|error| (line, error))?,
+            ));
         }
-        if current.starts_with('#') {
-            let end = current.find('\n').unwrap_or(current.len());
-            current = &current[end..];
-            continue;
-        }
-        let (_, name) =
-            parse_command_name(current).map_err(|error| (line, ParseError::from(error)))?;
-        let mode = syntax(name);
-        let end = if mode == crate::ArgumentSyntax::Verbatim {
-            // A verbatim command owns the rest of its logical line, including semicolons.
-            // Preserve explicit line continuations for its language adapter.
-            let mut end = current.len();
-            for (index, _) in current.match_indices('\n') {
-                if !current[..index].trim_end_matches('\r').ends_with('\\') {
-                    end = index;
-                    break;
-                }
-            }
-            end
-        } else {
-            find_command_end(current)
-        };
-        let command = &current[..end];
-        steps.push((
-            line,
-            parse_with_syntax(command, |_| mode).map_err(|error| (line, error))?,
-        ));
-        line += command.matches('\n').count();
-        current = &current[end..];
+        line += current[..current.len() - rest.len()].matches('\n').count();
+        current = rest;
     }
     Ok(steps)
 }
 
-/// Find the end of a command (semicolon or newline), respecting quotes and parens
-fn find_command_end(input: &str) -> usize {
-    let mut depth: i32 = 0; // Paren/bracket depth
+/// Split off one step, returning empty text for comments and empty commands.
+pub(crate) fn split_command(
+    input: &str,
+    syntax: impl Fn(&str) -> crate::ArgumentSyntax,
+    eof: bool,
+) -> Option<(&str, &str)> {
+    if input.is_empty() {
+        return None;
+    }
+    let command = input.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+    let comment = command.starts_with('#');
+    let separator = if comment {
+        input.find('\n')
+    } else if parse_command_name(command)
+        .is_ok_and(|(_, name)| syntax(name) == crate::ArgumentSyntax::Verbatim)
+    {
+        // The language adapter owns semicolons and escaped newlines.
+        input
+            .match_indices('\n')
+            .find_map(|(i, _)| (!input[..i].trim_end_matches('\r').ends_with('\\')).then_some(i))
+    } else {
+        pml_separator(input)
+    };
+    let (step, rest) = match separator {
+        Some(end) => (&input[..end], &input[end + 1..]),
+        None if eof => (input, ""),
+        None => return None,
+    };
+    Some((if comment { "" } else { step.trim() }, rest))
+}
+
+fn pml_separator(input: &str) -> Option<usize> {
+    let mut depth: usize = 0;
     let mut in_string = false;
     let mut string_char = '"';
     let mut chars = input.char_indices().peekable();
@@ -249,13 +252,38 @@ fn find_command_end(input: &str) -> usize {
                 '\\' if chars.peek().is_some_and(|(_, next)| *next == '\n') => {
                     chars.next();
                 }
-                ';' | '\n' if depth == 0 => return i,
+                '\\' if input[i + 1..].starts_with("\r\n") => {
+                    chars.next();
+                    chars.next();
+                }
+                ';' | '\n' if depth == 0 => return Some(i),
                 _ => {}
             }
         }
     }
 
-    input.len()
+    None
+}
+
+#[test]
+fn stream_separators_follow_pml_and_verbatim_syntax() {
+    use crate::ArgumentSyntax::{Pml, Verbatim};
+
+    let syntax = |name: &str| if name == "raw" { Verbatim } else { Pml };
+    for (source, first) in [
+        ("raw a;b\\\r\nc;d\r\nnext\n", "raw a;b\\\r\nc;d"),
+        ("hello A\\\r\nB;next\n", "hello A\\\r\nB"),
+        ("select (a\n or b);next", "select (a\n or b)"),
+        ("hello \"a;b\nc\";next", "hello \"a;b\nc\""),
+        ("  # 'ignore;this\nnext", ""),
+        ("command )\nnext", "command )"),
+    ] {
+        assert_eq!(split_command(source, syntax, false).unwrap().0, first);
+    }
+    assert_eq!(split_command("raw a;b\\\n", syntax, false), None);
+    assert_eq!(split_command("select (a\n", syntax, false), None);
+    let parsed = parse_steps("hello A\\\r\nB\r\n", syntax).unwrap();
+    assert_eq!(parsed[0].1.get_str(0), Some("AB"));
 }
 
 /// Parse a single command (name and arguments)

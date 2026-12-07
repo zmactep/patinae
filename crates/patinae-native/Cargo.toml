@@ -1,0 +1,41 @@
+[package]
+name = "patinae-native"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Patinae session and windowless PML runner"
+
+[[bin]]
+name = "patinae-headless"
+path = "src/main.rs"
+
+[dependencies]
+env_logger = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+patinae-cmd = { workspace = true, features = ["native-io", "traj"] }
+patinae-color = { workspace = true }
+patinae-framework = { workspace = true }
+patinae-io = { workspace = true, features = ["fetch-async"] }
+patinae-mol = { workspace = true }
+patinae-plugin-host = { workspace = true }
+patinae-render = { workspace = true, features = ["native-memory"] }
+patinae-scene = { workspace = true, features = ["render-bridge"] }
+patinae-settings = { workspace = true }
+pollster = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+wgpu = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+lin_alg = { workspace = true }
+
+[lints]
+workspace = true

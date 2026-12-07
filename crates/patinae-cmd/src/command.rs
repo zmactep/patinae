@@ -1293,6 +1293,13 @@ impl CommandRegistry {
         crate::parser::parse_with_syntax(input, |name| self.argument_syntax(name))
     }
 
+    /// Split a terminated PML command from the remainder of a stream.
+    ///
+    /// Returns empty command text for a comment or blank step, and `None` for partial input.
+    pub fn split_terminated_command<'a>(&self, input: &'a str) -> Option<(&'a str, &'a str)> {
+        crate::parser::split_command(input, |name| self.argument_syntax(name), false)
+    }
+
     /// Parse command sequences using the same grammar as individual invocations.
     ///
     /// # Errors

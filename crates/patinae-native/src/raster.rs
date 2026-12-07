@@ -7,18 +7,17 @@ use std::sync::Arc;
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::{
     copy_rgba_buffer_to_viewport_texture, is_wgpu_oom, render_memory_policy_from_settings,
-    GpuViewportImage, PreparedRenderState, RenderArtifactSnapshot, RenderConfig, RenderInput,
-    RenderMemoryPolicy, RenderState, SceneLod,
+    GpuViewportImage, PreparedRenderState, RenderArtifactSnapshot, RenderConfig,
+    RenderMemoryPolicy, RenderState,
 };
 use patinae_scene::bridge::{
-    configure_frame_effects, frame_uniforms_from_camera, visit_render_scene_deferred,
-    ResolvedSceneMarkers, ResolvedSceneStrokes,
+    configure_frame_effects, frame_uniforms_from_camera, with_export_input, ResolvedSceneStrokes,
 };
 use patinae_scene::{Camera, ObjectRegistry, ViewerError};
-use patinae_settings::{ResolvedSettings, Settings};
+use patinae_settings::Settings;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_png(
+pub fn capture_png(
     state: &mut RenderState,
     errors: &WgpuErrorFlags,
     path: &Path,
@@ -31,59 +30,31 @@ pub(crate) fn capture_png(
     themed: &ThemedPalette,
     clear_color: [f32; 3],
 ) -> Result<(), ViewerError> {
-    // Build per-atom colours + render objects via the same bridges the
-    // live frame uses, so the captured PNG matches the on-screen scene
-    // (modulo resolution).
-    // Capture path doesn't have access to a `Session`; render with no
-    // markers (selection / hover overlays are interactive UI affordances
-    // and don't belong in offscreen captures).
-    let markers = ResolvedSceneMarkers::default();
-    let mut object_inputs = Vec::new();
-    let mut map_inputs = Vec::new();
-    visit_render_scene_deferred(
+    let mut resolved_strokes = ResolvedSceneStrokes::default();
+    resolved_strokes.rebuild(registry, settings, named);
+    let frame = frame_uniforms_from_camera(camera, settings, (width, height), clear_color);
+    with_export_input(
         registry,
         settings,
         named,
         themed,
-        &markers,
-        &mut |_name, obj| object_inputs.push(obj),
-        &mut |_name, map| map_inputs.push(map),
-    );
-    let mut resolved_strokes = ResolvedSceneStrokes::default();
-    resolved_strokes.rebuild(registry, settings, named);
-    let stroke_inputs = resolved_strokes.render_inputs();
-
-    let frame = frame_uniforms_from_camera(camera, settings, (width, height), clear_color);
-
-    let resolved = ResolvedSettings::resolve(settings, None);
-    let lod = object_inputs
-        .first()
-        .map(|o| o.lod)
-        .unwrap_or(SceneLod::Auto);
-    let input = RenderInput {
-        objects: &object_inputs,
-        maps: &map_inputs,
-        strokes: &stroke_inputs,
-        settings: &resolved,
-        lod,
-    };
-
-    let device = state.ctx.device.clone();
-    let image = errors.checked(&device, || {
-        configure_frame_effects(state, settings, named);
-        state.set_clear_color(clear_color, settings.ui.opaque_background);
-        patinae_render::capture::capture_image(state, width, height, &frame, &input)
-    })?;
-    publish_png(path, &image)
-        .map_err(|error| ViewerError::capture_error(format!("PNG {}: {error}", path.display())))?;
-    drop(object_inputs);
-    registry.clear_all_dirty_objects();
-
-    Ok(())
+        resolved_strokes.render_inputs(),
+        |input| {
+            let device = state.ctx.device.clone();
+            let image = errors.checked(&device, || {
+                configure_frame_effects(state, settings, named);
+                state.set_clear_color(clear_color, settings.ui.opaque_background);
+                patinae_render::capture::capture_image(state, width, height, &frame, input)
+            })?;
+            publish_png(path, &image).map_err(|error| {
+                ViewerError::capture_error(format!("PNG {}: {error}", path.display()))
+            })
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn visit_render_artifacts(
+pub fn visit_render_artifacts(
     state: &mut RenderState,
     errors: &WgpuErrorFlags,
     frame: &patinae_render::FrameUniforms,
@@ -93,47 +64,20 @@ pub(crate) fn visit_render_artifacts(
     themed: &ThemedPalette,
     visitor: &mut dyn FnMut(RenderArtifactSnapshot<'_>) -> Result<(), String>,
 ) -> Result<(), ViewerError> {
-    let markers = ResolvedSceneMarkers::default();
-    let mut object_inputs = Vec::new();
-    let mut map_inputs = Vec::new();
-    visit_render_scene_deferred(
-        registry,
-        settings,
-        named,
-        themed,
-        &markers,
-        &mut |_name, obj| object_inputs.push(obj),
-        &mut |_name, map| map_inputs.push(map),
-    );
-
-    let resolved = ResolvedSettings::resolve(settings, None);
-    let lod = object_inputs
-        .first()
-        .map(|o| o.lod)
-        .unwrap_or(SceneLod::Auto);
-    let input = RenderInput {
-        objects: &object_inputs,
-        maps: &map_inputs,
-        strokes: &[],
-        settings: &resolved,
-        lod,
-    };
-
-    if object_inputs
-        .iter()
-        .any(|object| object.instances.is_some())
-    {
-        return Err(ViewerError::capture_error(
-            "Render artifact export requires explicit objects; run materialize first",
-        ));
-    }
-    let device = state.ctx.device.clone();
-    let snapshot = errors.checked(&device, || state.render_artifact_snapshot(&input, frame))?;
-    visitor(snapshot).map_err(ViewerError::capture_error)?;
-    drop(object_inputs);
-    registry.clear_all_dirty_objects();
-
-    Ok(())
+    with_export_input(registry, settings, named, themed, Vec::new(), |input| {
+        if input
+            .objects
+            .iter()
+            .any(|object| object.instances.is_some())
+        {
+            return Err(ViewerError::capture_error(
+                "Render artifact export requires explicit objects; run materialize first",
+            ));
+        }
+        let device = state.ctx.device.clone();
+        let snapshot = errors.checked(&device, || state.render_artifact_snapshot(input, frame))?;
+        visitor(snapshot).map_err(ViewerError::capture_error)
+    })
 }
 
 /// Complete device validation before making the result of a GPU operation available.
@@ -156,18 +100,18 @@ pub(crate) fn checked_gpu<T>(
 
 /// The last completed image supplied to a native viewport.
 #[derive(Default)]
-pub(crate) struct StoredViewportImage(Option<GpuViewportImage>);
+pub struct StoredViewportImage(Option<GpuViewportImage>);
 
 impl StoredViewportImage {
-    pub(crate) fn as_ref(&self) -> Option<&GpuViewportImage> {
+    pub fn as_ref(&self) -> Option<&GpuViewportImage> {
         self.0.as_ref()
     }
 
-    pub(crate) fn clear(&mut self) -> bool {
+    pub fn clear(&mut self) -> bool {
         self.0.take().is_some()
     }
 
-    pub(crate) fn set(
+    pub fn set(
         &mut self,
         state: &RenderState,
         errors: &WgpuErrorFlags,
@@ -191,7 +135,7 @@ impl StoredViewportImage {
         Ok(())
     }
 
-    pub(crate) fn save(
+    pub fn save(
         &self,
         state: &RenderState,
         errors: &WgpuErrorFlags,
@@ -233,7 +177,7 @@ fn writing_png_preserves_existing_file_identity() {
     assert_eq!(image::open(alias).unwrap().to_rgba8(), pixels);
 }
 
-pub(crate) const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[test]
 #[ignore = "requires a native GPU for validation and readback"]
@@ -273,11 +217,7 @@ fn gpu_capture_validation_returns_command_error_before_publication() {
     assert_eq!(std::fs::read(path).unwrap(), b"prior contents");
 }
 
-pub(crate) fn rebuild(
-    state: &RenderState,
-    viewport: (u32, u32),
-    config: RenderConfig,
-) -> RenderState {
+pub fn rebuild(state: &RenderState, viewport: (u32, u32), config: RenderConfig) -> RenderState {
     RenderState::with_config(
         state.ctx.device.clone(),
         state.ctx.queue.clone(),
@@ -288,7 +228,7 @@ pub(crate) fn rebuild(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WgpuErrorFlags {
+pub struct WgpuErrorFlags {
     oom: Arc<AtomicBool>,
     device_lost: Arc<AtomicBool>,
 }
@@ -340,29 +280,25 @@ impl WgpuErrorFlags {
         self.device_lost.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn take_oom(&self) -> bool {
+    pub fn take_oom(&self) -> bool {
         self.oom.swap(false, Ordering::Relaxed)
     }
 
-    pub(crate) fn take_device_lost(&self) -> bool {
+    pub fn take_device_lost(&self) -> bool {
         self.device_lost.swap(false, Ordering::Relaxed)
     }
 }
 
 /// Common device setup; the desktop finishes preparation when the first frame is ready.
-pub(crate) struct PreparedRaster {
-    pub(crate) state: PreparedRenderState,
-    pub(crate) config: RenderConfig,
-    pub(crate) errors: WgpuErrorFlags,
+pub struct PreparedRaster {
+    pub state: PreparedRenderState,
+    pub config: RenderConfig,
+    pub errors: WgpuErrorFlags,
     pub(crate) auto_memory: RenderMemoryPolicy,
 }
 
 impl PreparedRaster {
-    pub(crate) fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        settings: Option<&Settings>,
-    ) -> Self {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, settings: Option<&Settings>) -> Self {
         let auto_memory = crate::gpu_startup::memory_policy(
             &device.adapter_info(),
             &device.limits(),

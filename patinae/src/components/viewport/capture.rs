@@ -39,7 +39,7 @@ impl CaptureRenderer for ViewportRenderer {
         clear_color: [f32; 3],
     ) -> Result<(), ViewerError> {
         self.prepare_capture(settings, registry)?;
-        crate::raster::capture_png(
+        patinae_native::raster::capture_png(
             &mut self.state,
             &self.wgpu_errors,
             path,
@@ -90,38 +90,10 @@ impl CaptureRenderer for ViewportRenderer {
         _clear_color: [f32; 3],
         options: &GeometryExportOptions,
     ) -> Result<DisplayedGeometry, ViewerError> {
-        let markers = ResolvedSceneMarkers::default();
-        let mut object_inputs = Vec::new();
-        let mut map_inputs = Vec::new();
-        visit_render_scene_deferred(
-            registry,
-            settings,
-            named,
-            themed,
-            &markers,
-            &mut |_name, obj| object_inputs.push(obj),
-            &mut |_name, map| map_inputs.push(map),
-        );
-
-        let resolved = ResolvedSettings::resolve(settings, None);
-        let lod = object_inputs
-            .first()
-            .map(|o| o.lod)
-            .unwrap_or(SceneLod::Auto);
-        let input = RenderInput {
-            objects: &object_inputs,
-            maps: &map_inputs,
-            strokes: &[],
-            settings: &resolved,
-            lod,
-        };
-
-        let geometry = self
-            .state
-            .export_displayed_geometry(&input, options)
-            .map_err(|e| ViewerError::capture_error(e.to_string()))?;
-        drop(object_inputs);
-        registry.clear_all_dirty_objects();
+        let geometry = with_export_input(registry, settings, named, themed, Vec::new(), |input| {
+            self.state.export_displayed_geometry(input, options)
+        })
+        .map_err(|error| ViewerError::capture_error(error.to_string()))?;
 
         // Restore live viewport size on the next frame, matching capture.
         self.last_viewport_size = None;
@@ -139,37 +111,11 @@ impl CaptureRenderer for ViewportRenderer {
         options: &GeometryExportOptions,
         visitor: &mut dyn FnMut(TraceGeometryChunk) -> Result<(), String>,
     ) -> Result<(), ViewerError> {
-        let markers = ResolvedSceneMarkers::default();
-        let mut object_inputs = Vec::new();
-        let mut map_inputs = Vec::new();
-        visit_render_scene_deferred(
-            registry,
-            settings,
-            named,
-            themed,
-            &markers,
-            &mut |_name, obj| object_inputs.push(obj),
-            &mut |_name, map| map_inputs.push(map),
-        );
-
-        let resolved = ResolvedSettings::resolve(settings, None);
-        let lod = object_inputs
-            .first()
-            .map(|o| o.lod)
-            .unwrap_or(SceneLod::Auto);
-        let input = RenderInput {
-            objects: &object_inputs,
-            maps: &map_inputs,
-            strokes: &[],
-            settings: &resolved,
-            lod,
-        };
-
-        self.state
-            .for_each_trace_geometry_chunk(&input, options, visitor)
-            .map_err(|e| ViewerError::capture_error(e.to_string()))?;
-        drop(object_inputs);
-        registry.clear_all_dirty_objects();
+        with_export_input(registry, settings, named, themed, Vec::new(), |input| {
+            self.state
+                .for_each_trace_geometry_chunk(input, options, visitor)
+        })
+        .map_err(|error| ViewerError::capture_error(error.to_string()))?;
 
         self.last_viewport_size = None;
         Ok(())
@@ -185,7 +131,7 @@ impl CaptureRenderer for ViewportRenderer {
         visitor: &mut dyn FnMut(RenderArtifactSnapshot<'_>) -> Result<(), String>,
     ) -> Result<(), ViewerError> {
         self.prepare_capture(settings, registry)?;
-        crate::raster::visit_render_artifacts(
+        patinae_native::raster::visit_render_artifacts(
             &mut self.state,
             &self.wgpu_errors,
             frame,
@@ -198,4 +144,60 @@ impl CaptureRenderer for ViewportRenderer {
         self.last_viewport_size = None;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires a native GPU for viewport geometry export"]
+fn gpu_geometry_export_keeps_failed_chunks_retryable() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+
+    let (_instance, adapter, memory) = patinae_native::gpu_startup::select_adapter().unwrap();
+    let (device, queue) = patinae_native::gpu_startup::request_device(&adapter, memory).unwrap();
+    let (mut viewport, _) = ViewportRenderer::prepare(device, queue).finish();
+    let mut kernel = patinae_native::native_kernel();
+    let mut molecule = ObjectMolecule::new("iron");
+    molecule.add_atom(Atom::new("FE", Element::Iron));
+    molecule.add_coord_set(CoordSet::from_vec3(&[Vec3::new(0.0, 0.0, 0.0)]));
+    kernel
+        .session
+        .registry
+        .add(patinae_scene::MoleculeObject::new(molecule));
+
+    let size = (64, 64);
+    let options = GeometryExportOptions::default();
+    viewport.last_viewport_size = Some(size);
+    let error = kernel
+        .mutate_viewer(Some(&mut viewport), size, |viewer| {
+            viewer.for_each_trace_geometry_chunk(&options, &mut |_| Err("visitor stopped".into()))
+        })
+        .unwrap_err();
+    assert!(error.contains("visitor stopped"));
+    assert!(kernel
+        .session
+        .registry
+        .get_molecule("iron")
+        .unwrap()
+        .is_dirty());
+    assert_eq!(viewport.last_viewport_size, Some(size));
+
+    kernel.mutate_viewer(Some(&mut viewport), size, |viewer| {
+        let mut spheres = 0;
+        viewer
+            .for_each_trace_geometry_chunk(&options, &mut |chunk| {
+                spheres += chunk.spheres.len();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(spheres, 1);
+        assert!(!viewer.objects().get_molecule("iron").unwrap().is_dirty());
+        assert_eq!(
+            viewer
+                .export_displayed_geometry(&options)
+                .unwrap()
+                .primitive_count(),
+            1
+        );
+    });
+    assert_eq!(viewport.last_viewport_size, None);
 }

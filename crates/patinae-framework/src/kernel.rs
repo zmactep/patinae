@@ -5,6 +5,8 @@
 //! frontend (Slint, egui, web).
 
 use lin_alg::f32::Vec3;
+use patinae_cmd::script::ScriptExecution;
+use patinae_cmd::tasks::{TaskId, TaskSpec, TaskStartError};
 use patinae_cmd::{
     AnnotationOutcome, AnnotationRequest, AsyncCommandAcceptance, AsyncCommandRequest, CmdError,
     CommandAction, CommandExecution, CommandExecutor, CommandOutput, FetchRequest, ViewerLike,
@@ -200,7 +202,7 @@ impl AppKernel {
             if let AsyncCommandRequest::RunScript { path } = request {
                 let path = patinae_cmd::commands::io::expand_path(&path);
                 let canonical = path.canonicalize().unwrap_or(path.clone());
-                let execution = match patinae_cmd::script::ScriptExecution::new(
+                let execution = match ScriptExecution::new(
                     path.to_string_lossy().into_owned(),
                     canonical.to_string_lossy().into_owned(),
                     &script_lineage,
@@ -208,15 +210,8 @@ impl AppKernel {
                     Ok(execution) => execution,
                     Err(error) => return AsyncCommandAcceptance::Rejected(error),
                 };
-                let mut spec = patinae_cmd::tasks::TaskSpec::new("script", PML_EXECUTOR);
-                spec.parent_id = parent_id;
-                spec.silent = quiet;
-                spec.message = format!("Running {}", path.display());
-                return match tasks.admit(spec) {
-                    Ok(task_id) => {
-                        pml_tasks.push(PmlExecution { task_id, execution });
-                        AsyncCommandAcceptance::Accepted(task_id)
-                    }
+                return match admit_pml(tasks, pml_tasks, execution, parent_id, quiet) {
+                    Ok(id) => AsyncCommandAcceptance::Accepted(id),
                     Err(error) => AsyncCommandAcceptance::Rejected(error),
                 };
             }
@@ -614,6 +609,24 @@ impl AppKernel {
         processed > 0
     }
 
+    /// Run one PML command and its children as a tracked script step.
+    ///
+    /// The source name identifies diagnostics and the base for relative includes.
+    ///
+    /// # Errors
+    /// Returns an admission error if the session cannot start a task.
+    pub fn start_pml_command(
+        &mut self,
+        source: &str,
+        line: usize,
+        command: &str,
+    ) -> Result<TaskId, TaskStartError> {
+        let execution = ScriptExecution::from_command(source, line, command);
+        let id = admit_pml(&self.tasks, &mut self.pml_tasks, execution, None, false)?;
+        let _ = self.tasks.started(id, PML_EXECUTOR);
+        Ok(id)
+    }
+
     /// Admit native work through this session's task lifecycle.
     pub fn spawn_task(
         &self,
@@ -798,9 +811,54 @@ impl AppKernel {
 }
 
 const PML_EXECUTOR: &str = "native:pml";
+
+#[test]
+fn streamed_pml_command_waits_for_its_include_and_reports_source_line() {
+    use patinae_cmd::tasks::{TaskOutcomeStatus, TaskState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input");
+    std::fs::write(dir.path().join("child.pml"), "set sphere_scale, 2").unwrap();
+    let mut kernel = AppKernel::new();
+    let id = kernel
+        .start_pml_command(source.to_str().unwrap(), 7, "@ child.pml")
+        .unwrap();
+    kernel.process_async_tasks(None, (1, 1));
+    assert!(!kernel.tasks.get(id).unwrap().state.is_terminal());
+    while kernel.process_async_tasks(None, (1, 1)) {}
+    assert_eq!(kernel.tasks.get(id).unwrap().state, TaskState::Succeeded);
+
+    let id = kernel
+        .start_pml_command("<stdin>", 8, "unknown_stream_command")
+        .unwrap();
+    kernel.process_async_tasks(None, (1, 1));
+    let TaskOutcomeStatus::Failure { error } =
+        kernel.tasks.get(id).unwrap().outcome.unwrap().status
+    else {
+        panic!("expected command failure");
+    };
+    assert!(error.message.contains("<stdin>: line 8"));
+}
+
 struct PmlExecution {
-    task_id: patinae_cmd::tasks::TaskId,
-    execution: patinae_cmd::script::ScriptExecution,
+    task_id: TaskId,
+    execution: ScriptExecution,
+}
+
+fn admit_pml(
+    tasks: &TaskRunner,
+    queue: &mut Vec<PmlExecution>,
+    execution: ScriptExecution,
+    parent: Option<TaskId>,
+    silent: bool,
+) -> Result<TaskId, TaskStartError> {
+    let mut spec = TaskSpec::new("script", PML_EXECUTOR);
+    spec.parent_id = parent;
+    spec.silent = silent;
+    spec.message = format!("Running {}", execution.path());
+    let task_id = tasks.admit(spec)?;
+    queue.push(PmlExecution { task_id, execution });
+    Ok(task_id)
 }
 
 fn admit_plugin_task(

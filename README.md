@@ -63,6 +63,16 @@ Run a PML script without opening a window:
 patinae --headless analysis.pml
 ```
 
+Use `--stdin` to enter commands after an optional startup script. Commands run in
+order. An open input stream keeps the session available to plugins even while idle.
+Command errors go to stderr and the session accepts further commands. At EOF, Patinae
+finishes pending commands and exits with status 1 if any failed. Use `quit` or
+send SIGTERM on Unix to exit immediately.
+
+```bash
+patinae --headless --stdin analysis.pml
+```
+
 Python package:
 
 ```bash
@@ -80,6 +90,19 @@ git clone https://github.com/zmactep/patinae
 cd patinae
 make patinae
 ./target/release/patinae
+```
+
+Or build and run the standalone PML runner without Slint:
+
+```bash
+make patinae-headless
+./target/release/patinae-headless analysis.pml
+```
+
+The standalone runner also accepts commands from a pipe.
+
+```bash
+printf 'capabilities\n' | ./target/release/patinae-headless --stdin
 ```
 
 For development setup, build targets, and verification, see

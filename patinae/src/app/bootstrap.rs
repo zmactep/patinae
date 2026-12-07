@@ -19,7 +19,7 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut app_state = App::new();
-    let discovery = crate::native_plugin_discovery(&mut app_state.kernel);
+    let discovery = patinae_native::native_plugin_discovery(&mut app_state.kernel);
     let config = discovery.load_config();
     let selected_theme = app_state.kernel.session.settings.ui.theme;
     app_state

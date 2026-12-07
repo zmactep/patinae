@@ -3817,7 +3817,6 @@ version = "0.5.4"
 dependencies = [
  "ab_glyph",
  "copypasta",
- "env_logger",
  "i-slint-backend-testing",
  "image",
  "lin_alg",
@@ -3829,6 +3828,7 @@ dependencies = [
  "patinae-framework",
  "patinae-io",
  "patinae-mol",
+ "patinae-native",
  "patinae-plugin-host",
  "patinae-render",
  "patinae-scene",
@@ -3838,12 +3838,9 @@ dependencies = [
  "pulldown-cmark",
  "raw-window-handle",
  "rfd",
- "serde",
  "serde_json",
  "slint",
  "slint-build",
- "tempfile",
- "tokio",
  "webbrowser",
  "wgpu",
 ]
@@ -3984,6 +3981,32 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "patinae-native"
+version = "0.5.4"
+dependencies = [
+ "env_logger",
+ "image",
+ "lin_alg",
+ "log",
+ "patinae-cmd",
+ "patinae-color",
+ "patinae-framework",
+ "patinae-io",
+ "patinae-mol",
+ "patinae-plugin-host",
+ "patinae-render",
+ "patinae-scene",
+ "patinae-settings",
+ "pollster",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "tokio",
+ "wgpu",
 ]
 
 [[package]]
@@ -5184,6 +5207,16 @@ name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+
+[[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
 
 [[package]]
 name = "signal-hook-registry"

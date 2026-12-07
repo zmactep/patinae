@@ -56,6 +56,13 @@ impl PluginLoadSession {
     pub fn finished(&self) -> bool {
         self.loader.is_none()
     }
+
+    /// Stops discovery and releases pending registrations before the process exits.
+    pub fn cancel_and_wait(self) {
+        if let Some(loader) = self.loader {
+            loader.cancel_and_wait();
+        }
+    }
     /// Number of libraries attempted, including individual failures.
     pub fn processed(&self) -> usize {
         self.processed

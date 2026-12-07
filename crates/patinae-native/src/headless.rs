@@ -1,11 +1,18 @@
-//! Run a script to completion on the native session.
+//! Run native PML from a file or standard input.
+mod input;
 mod renderer;
 use std::error::Error;
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use patinae_cmd::tasks::TaskOutcomeStatus;
+use patinae_cmd::tasks::{TaskId, TaskOutcomeStatus};
+use patinae_framework::kernel::AppKernel;
 use patinae_framework::message::AppMessage;
 use patinae_framework::model::OutputKind;
 use patinae_plugin_host::{PluginHost, PluginLoadSession};
@@ -15,9 +22,75 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 // Match the initial native scripting viewport before any explicit resize.
 const INITIAL_VIEWPORT: (u32, u32) = (1024, 768);
 
-pub(crate) fn run(path: &Path) -> Result<(), Box<dyn Error>> {
+/// Runs a PML file or reads commands from stdin after an optional startup file.
+pub fn run_headless_cli(args: impl Iterator<Item = OsString>, invocation: &str) -> ExitCode {
+    crate::init_logging("warn");
+    let mut args = args.peekable();
+    let stdin = args.next_if(|arg| arg == "--stdin").is_some();
+    let script = match (args.next().map(PathBuf::from), args.next()) {
+        (Some(path), None) if path.extension().is_some_and(|ext| ext == "pml") => Some(path),
+        (None, None) if stdin => None,
+        _ => {
+            let _ = writeln!(
+                io::stderr(),
+                "Usage: {invocation} FILE.pml\n       {invocation} --stdin [FILE.pml]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match run(script.as_deref(), stdin) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start_script(
+    path: &Path,
+    kernel: &mut AppKernel,
+    renderer: &mut renderer::RasterTarget,
+) -> Result<TaskId, Box<dyn Error>> {
     // Use the same command quoting as a nested PML include.
     let command = format!("run {}", serde_json::to_string(path)?);
+    let execution = kernel.execute_command(&command, false, Some(renderer), INITIAL_VIEWPORT)?;
+    let &[root] = execution.task_ids.as_slice() else {
+        return Err("run did not start a script task".into());
+    };
+    Ok(root)
+}
+
+fn task_finished(kernel: &AppKernel, root: TaskId) -> Result<bool, Box<dyn Error>> {
+    match kernel
+        .tasks
+        .get(root)?
+        .outcome
+        .map(|outcome| outcome.status)
+    {
+        None => Ok(false),
+        Some(TaskOutcomeStatus::Success { .. }) => Ok(true),
+        Some(TaskOutcomeStatus::Failure { error }) => Err(error.into()),
+        Some(TaskOutcomeStatus::Cancelled { reason }) => Err(reason.into()),
+    }
+}
+
+fn write_line<W: Write>(stream: &mut Option<W>, text: impl Display, stdin: bool) -> io::Result<()> {
+    if let Some(writer) = stream {
+        match writeln!(writer, "{text}") {
+            Err(error) if stdin && error.kind() == io::ErrorKind::BrokenPipe => *stream = None,
+            result => return result,
+        }
+    }
+    Ok(())
+}
+
+fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let terminate = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    if stdin {
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&terminate))?;
+    }
     let mut kernel = crate::native_kernel();
     kernel.session.camera.set_immediate_transitions(true);
     kernel.resize(INITIAL_VIEWPORT.0, INITIAL_VIEWPORT.1);
@@ -25,8 +98,15 @@ pub(crate) fn run(path: &Path) -> Result<(), Box<dyn Error>> {
     let mut plugins = PluginHost::new();
     let mut loading = PluginLoadSession::discover(crate::native_plugin_discovery(&mut kernel))?;
     while !loading.finished() {
+        if terminate.load(Ordering::Relaxed) {
+            loading.cancel_and_wait();
+            return Ok(ExitCode::SUCCESS);
+        }
         let update = loading.tick(&mut plugins, &mut kernel.executor);
         if let Some(error) = update.error {
+            if stdin {
+                loading.cancel_and_wait();
+            }
             return Err(error.into());
         }
         if !loading.finished() {
@@ -42,13 +122,23 @@ pub(crate) fn run(path: &Path) -> Result<(), Box<dyn Error>> {
         .collect();
     let setting_names = patinae_settings::setting_names();
     let stream = kernel.output.stream_messages();
-    let execution =
-        kernel.execute_command(&command, false, Some(&mut renderer), INITIAL_VIEWPORT)?;
-    let &[root] = execution.task_ids.as_slice() else {
-        return Err("run did not start a script task".into());
+    let mut stdout = Some(io::stdout());
+    let mut stderr = Some(io::stderr());
+    let mut input = stdin.then(input::StdinCommands::open).transpose()?;
+    let mut eof_status = ExitCode::SUCCESS;
+    let mut root = match path
+        .map(|p| start_script(p, &mut kernel, &mut renderer))
+        .transpose()
+    {
+        Err(error) if stdin => {
+            write_line(&mut stderr, error, stdin)?;
+            eof_status = ExitCode::FAILURE;
+            None
+        }
+        result => result?,
     };
 
-    loop {
+    while !terminate.load(Ordering::Relaxed) {
         plugins.poll_session(
             &mut kernel,
             Some(&mut renderer),
@@ -71,28 +161,57 @@ pub(crate) fn run(path: &Path) -> Result<(), Box<dyn Error>> {
         for message in stream.try_iter() {
             match message.kind {
                 OutputKind::Normal | OutputKind::Info => {
-                    writeln!(io::stdout().lock(), "{}", message.text)?
+                    write_line(&mut stdout, message.text, stdin)?
                 }
                 OutputKind::Warning | OutputKind::Error => {
-                    writeln!(io::stderr().lock(), "{}", message.text)?
+                    write_line(&mut stderr, message.text, stdin)?
                 }
                 OutputKind::Command | OutputKind::Timing => {}
             }
         }
-        if let Some(outcome) = kernel.tasks.get(root)?.outcome {
-            return match outcome.status {
-                TaskOutcomeStatus::Success { .. } => Ok(()),
-                TaskOutcomeStatus::Failure { error } => Err(error.into()),
-                TaskOutcomeStatus::Cancelled { reason } => Err(reason.into()),
-            };
+        if let Some(id) = root {
+            match task_finished(&kernel, id) {
+                Ok(false) => {}
+                result if !stdin => return result.map(|_| ExitCode::SUCCESS),
+                result => {
+                    if let Err(error) = result {
+                        write_line(&mut stderr, error, stdin)?;
+                        eof_status = ExitCode::FAILURE;
+                    }
+                    // Terminal task records expire while the session continues polling.
+                    root = None;
+                }
+            }
         }
         if quit {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(input) = input.as_mut().filter(|_| root.is_none()) {
+            let timeout = if progressed {
+                Duration::ZERO
+            } else {
+                POLL_INTERVAL
+            };
+            match input.next(kernel.executor.registry(), timeout)? {
+                input::Input::Command { line, text } => {
+                    match kernel.start_pml_command("<stdin>", line, text) {
+                        Ok(id) => root = Some(id),
+                        Err(error) => {
+                            write_line(&mut stderr, error, stdin)?;
+                            eof_status = ExitCode::FAILURE;
+                        }
+                    }
+                }
+                input::Input::Eof => return Ok(eof_status),
+                input::Input::Pending => {}
+            }
+            continue;
         }
         if !progressed {
             std::thread::sleep(POLL_INTERVAL);
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[test]

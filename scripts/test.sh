@@ -9,6 +9,16 @@ cargo_bin=${CARGO:-cargo}
 if [[ "${1:-}" == core ]]; then
     exec "$cargo_bin" test --locked --no-fail-fast
 fi
+if [[ "${1:-}" == headless ]]; then
+    graph=$("$cargo_bin" tree --locked -p patinae-native --target all -e normal,build,dev --prefix none)
+    if grep -E '^(slint |slint-|i-slint-)' <<< "$graph"; then
+        echo 'Slint dependency in the headless package' >&2
+        exit 1
+    fi
+    "$cargo_bin" build --locked -p patinae-native --bin patinae-headless
+    "$cargo_bin" test --locked -p patinae-native
+    exec "$cargo_bin" clippy --locked -p patinae-native --all-targets -- -D warnings
+fi
 python_version=${PATINAE_TEST_PYTHON_VERSION:-3.13}
 export PYO3_PYTHON
 PYO3_PYTHON=$("$uv_bin" python find --system --python-preference only-managed "$python_version")
@@ -23,26 +33,34 @@ fi
 work="$root/target/test-runtime"
 mkdir -p "$work"
 case "$(uname -s)" in
-    Darwin) suffix=dylib; prefix=lib; exe=patinae ;;
-    MINGW*|MSYS*|CYGWIN*) suffix=dll; prefix=; exe=patinae.exe ;;
-    *) suffix=so; prefix=lib; exe=patinae ;;
+    Darwin) suffix=dylib; prefix=lib; exe_suffix= ;;
+    MINGW*|MSYS*|CYGWIN*) suffix=dll; prefix=; exe_suffix=.exe ;;
+    *) suffix=so; prefix=lib; exe_suffix= ;;
 esac
 
 # Run a staged binary so discovery sees only the configured fixture libraries.
-stage_headless() {
+stage_binaries() {
     local build_dir=$1
+    shift
     mkdir bin
-    ln "$build_dir/debug/$exe" "bin/$exe" || cp "$build_dir/debug/$exe" "bin/$exe"
+    local name
+    for name in "$@"; do
+        ln "$build_dir/debug/$name$exe_suffix" "bin/$name$exe_suffix" || cp "$build_dir/debug/$name$exe_suffix" bin/
+    done
     export PATINAE_CONFIG_DIR="$PWD/config" PATINAE_PLUGIN_DIR="$PWD/libraries"
     unset DISPLAY WAYLAND_DISPLAY
 }
 
-run_headless() {
+run_cli() {
     "$uv_bin" run --no-project --python "$PYO3_PYTHON" python -I -c '
 import subprocess
 import sys
 sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)
-' "bin/$exe" --headless "$@"
+' "$@"
+}
+
+run_headless() {
+    run_cli "bin/patinae-headless$exe_suffix" "$@"
 }
 
 case "${1:-}" in
@@ -93,12 +111,18 @@ case "${1:-}" in
         PATINAE_PLUGIN_DIR="$plugins/libraries" PATINAE_TEST_COMMAND='hello Alice' \
             PATINAE_TEST_OUTPUT='Greetings from plug-in system, Alice!' \
             "$cargo_bin" test --locked -p patinae-plugin-host configured_library_registers_a_cpu_command_without_a_window -- --ignored
+        "$cargo_bin" build --locked -p patinae-native --bin patinae-headless
         "$cargo_bin" build --locked -p patinae
+        if [[ $suffix != dll ]]; then
+            "$cargo_bin" build --locked -p ipc-plugin
+            mkdir "$plugins/stdin-libraries"
+            cp "$build_dir/debug/${prefix}ipc_plugin.$suffix" "$plugins/libraries/${prefix}hello_plugin.$suffix" "$plugins/stdin-libraries/"
+        fi
         cp "$build_dir/debug/${prefix}ai_plugin.$suffix" "$plugins/libraries/"
         (
             cd "$plugins"
             mkdir scripts
-            stage_headless "$build_dir"
+            stage_binaries "$build_dir" patinae-headless patinae
             # GL is excluded by native GPU policy, including on machines with a GPU.
             export WGPU_BACKEND=gl
             printf '%s\n' 'capabilities' '@ child.pml' 'hello Finished' > 'scripts/batch demo.pml'
@@ -108,6 +132,8 @@ case "${1:-}" in
             grep -Fxq 'Greetings from plug-in system, Alice!' stdout
             grep -Fxq 'AI: idle' stdout
             grep -Fxq 'Greetings from plug-in system, Finished!' stdout
+            run_cli "bin/patinae$exe_suffix" --headless 'scripts/batch demo.pml' > desktop.stdout
+            cmp stdout desktop.stdout
 
             printf '%s\n' 'unknown_headless_command' > scripts/child.pml
             status=0
@@ -116,13 +142,41 @@ case "${1:-}" in
             grep -Fq 'unknown_headless_command' stderr
             if grep -Fq 'Finished!' stdout; then exit 1; fi
             status=0
+            run_cli "bin/patinae$exe_suffix" --headless 'scripts/batch demo.pml' > desktop.stdout 2> desktop.stderr || status=$?
+            [[ $status == 1 ]]
+            cmp stdout desktop.stdout
+            grep -Fq 'unknown_headless_command' desktop.stderr
+            status=0
             run_headless > stdout 2> stderr || status=$?
             [[ $status == 2 ]]
-            grep -Fq 'Usage:' stderr
+            grep -Fxq 'Usage: patinae-headless FILE.pml' stderr
+            status=0
+            run_cli "bin/patinae$exe_suffix" --headless > desktop.stdout 2> desktop.stderr || status=$?
+            [[ $status == 2 ]]
+            grep -Fxq 'Usage: patinae --headless FILE.pml' desktop.stderr
 
             printf '%s\n' 'quit 1' 'hello Unreachable' > scripts/quit.pml
             run_headless scripts/quit.pml > stdout
             if grep -Fq 'Unreachable' stdout; then exit 1; fi
+
+            for cli in "bin/patinae-headless$exe_suffix" "bin/patinae$exe_suffix"; do
+                args=("$cli")
+                if [[ $cli == "bin/patinae$exe_suffix" ]]; then args+=(--headless); fi
+                run_cli "${args[@]}" --stdin scripts/quit.pml </dev/null > stdout
+                if grep -Fq 'Unreachable' stdout; then exit 1; fi
+                status=0
+                run_cli "${args[@]}" --stdin invalid.txt > stdout 2> stderr || status=$?
+                [[ $status == 2 ]]
+                status=0
+                run_cli "${args[@]}" --hold </dev/null > stdout 2> stderr || status=$?
+                [[ $status == 2 ]]
+                stdin_plugins="$plugins/libraries"
+                if [[ $suffix != dll ]]; then
+                    stdin_plugins="$plugins/stdin-libraries"
+                fi
+                PATINAE_PLUGIN_DIR="$stdin_plugins" \
+                    "$uv_bin" run --no-project --python "$PYO3_PYTHON" python -I "$root/scripts/test-headless-stdin.py" "${args[@]}"
+            done
 
             printf '%s\n' 'existing file' > expected
             cp expected protected.png
@@ -145,13 +199,17 @@ case "${1:-}" in
             run_headless scripts/quit.pml > stdout 2> stderr || status=$?
             [[ $status == 1 ]]
             grep -Fq 'missing-library' stderr
+            status=0
+            run_headless --stdin > stdout 2> stderr || status=$?
+            [[ $status == 1 ]]
+            grep -Fq 'missing-library' stderr
         )
         export PATINAE_AI_TEST_LIBRARY="$plugins/libraries/${prefix}ai_plugin.$suffix"
         "$cargo_bin" test --locked -p ai-plugin dynamic_plugin_round_trips_commands_images_and_cancellation -- --ignored --test-threads=1
         ;;
     gpu)
-        "$cargo_bin" test --locked -p patinae -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
-        "$cargo_bin" build --locked -p patinae -p python-plugin
+        "$cargo_bin" test --locked -p patinae -p patinae-native -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
+        "$cargo_bin" build --locked -p patinae-native -p python-plugin
         build_dir=$(cd "${CARGO_TARGET_DIR:-$root/target}" && pwd)
         captures=$(mktemp -d "$work/captures.XXXXXX")
         trap 'rm -rf "$captures"' EXIT
@@ -159,7 +217,7 @@ case "${1:-}" in
             cd "$captures"
             mkdir libraries
             cp "$build_dir/debug/${prefix}python_plugin.$suffix" libraries/
-            stage_headless "$build_dir"
+            stage_binaries "$build_dir" patinae-headless
             mkdir -p "$PATINAE_CONFIG_DIR"
             printf '%s\n' 'theme = "dark"' > "$PATINAE_CONFIG_DIR/config.toml"
             cat > model.xyz <<'XYZ'
@@ -230,8 +288,8 @@ PML
             [[ $status == 1 && -s warmup.png && ! -e unreachable.png ]]
             cmp expected protected.png
         )
-        PATINAE_TEST_CAPTURE_DIR="$captures" "$cargo_bin" test --locked -p patinae \
-            headless_raster_images_follow_viewport_camera_and_color -- --ignored
+        PATINAE_TEST_CAPTURE_DIR="$captures" "$cargo_bin" test --locked -p patinae-native --lib \
+            headless::headless_raster_images_follow_viewport_camera_and_color -- --ignored --exact
         ;;
-    *) echo 'Usage: scripts/test.sh {clippy|core|workspace|bindings|abi|gpu}' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test.sh {clippy|core|workspace|bindings|headless|abi|gpu}' >&2; exit 2 ;;
 esac

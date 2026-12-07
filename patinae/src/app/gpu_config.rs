@@ -5,8 +5,8 @@ use super::*;
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn patinae_wgpu_settings() -> slint::wgpu_30::WGPUSettings {
     let mut settings = slint::wgpu_30::WGPUSettings::default();
-    settings.power_preference = crate::gpu_startup::POWER_PREFERENCE;
-    settings.backends = crate::gpu_startup::patinae_wgpu_backends(
+    settings.power_preference = patinae_native::gpu_startup::POWER_PREFERENCE;
+    settings.backends = patinae_native::gpu_startup::patinae_wgpu_backends(
         slint::wgpu_30::wgpu::Backends::from_env(),
         cfg!(target_os = "windows"),
     );
@@ -29,7 +29,7 @@ pub(super) fn patinae_wgpu_configuration(
         return Err(cpu_wgpu_adapter_error().into());
     }
 
-    settings.device_required_features = crate::gpu_startup::optional_device_features();
+    settings.device_required_features = patinae_native::gpu_startup::optional_device_features();
     settings.device_required_limits = patinae_windows_required_limits(&settings)?;
     log_windows_wgpu_limits("wgpu Windows configuration", &settings);
 
@@ -40,13 +40,13 @@ pub(super) fn patinae_wgpu_configuration(
 #[cfg(not(target_os = "windows"))]
 pub(super) fn patinae_wgpu_configuration(
 ) -> Result<slint::wgpu_30::WGPUConfiguration, Box<dyn std::error::Error>> {
-    let (instance, adapter, memory) = crate::gpu_startup::select_adapter()?;
+    let (instance, adapter, memory) = patinae_native::gpu_startup::select_adapter()?;
     log_selected_gpu(&adapter.get_info());
     crate::allocator_startup::apply(memory.profile)?;
     if let Some(notice) = crate::allocator_startup::restart_notice(memory.profile) {
         log::info!("{notice}");
     }
-    let (device, queue) = crate::gpu_startup::request_device(&adapter, memory)?;
+    let (device, queue) = patinae_native::gpu_startup::request_device(&adapter, memory)?;
 
     Ok(slint::wgpu_30::WGPUConfiguration::Manual {
         instance,
@@ -76,7 +76,7 @@ pub(super) fn log_windows_wgpu_limits(prefix: &str, settings: &slint::wgpu_30::W
 fn patinae_windows_required_limits(
     settings: &slint::wgpu_30::WGPUSettings,
 ) -> Result<slint::wgpu_30::wgpu::Limits, Box<dyn std::error::Error>> {
-    let instance = crate::gpu_startup::instance(settings.backends);
+    let instance = patinae_native::gpu_startup::instance(settings.backends);
     let adapters = pollster::block_on(instance.enumerate_adapters(settings.backends));
     let mut candidates = Vec::with_capacity(adapters.len());
     for adapter in &adapters {
@@ -98,8 +98,8 @@ fn patinae_windows_required_limits(
     for (info, candidate) in &candidates {
         if info.device_type != slint::wgpu_30::wgpu::DeviceType::Cpu
             && desired_name
-                .as_ref()
-                .is_none_or(|name| info.name.to_lowercase().contains(&name.to_lowercase()))
+                .as_deref()
+                .is_none_or(|name| patinae_native::gpu_startup::adapter_name_matches(info, name))
             && (candidate.max_buffer_size > limits.max_buffer_size
                 || candidate.max_storage_buffer_binding_size
                     > limits.max_storage_buffer_binding_size)
@@ -121,12 +121,10 @@ pub(super) fn windows_candidate_limits(
     desired_name: Option<&str>,
 ) -> Result<slint::wgpu_30::wgpu::Limits, String> {
     use slint::wgpu_30::wgpu::{DeviceType, Limits};
-    let desired_name = desired_name.map(str::to_lowercase);
     let mut common: Option<Limits> = None;
     for (info, limits) in candidates {
         if desired_name
-            .as_ref()
-            .is_some_and(|name| !info.name.to_lowercase().contains(name))
+            .is_some_and(|name| !patinae_native::gpu_startup::adapter_name_matches(info, name))
         {
             continue;
         }
@@ -235,7 +233,7 @@ mod windows_tests {
         let limits = windows_candidate_limits(&candidates, None).unwrap();
         assert_eq!(limits.max_buffer_size, 1 << 30);
         assert_eq!(limits.max_storage_buffer_binding_size, 512 << 20);
-        let selected = windows_candidate_limits(&candidates, Some("rTx")).unwrap();
+        let selected = windows_candidate_limits(&candidates, Some("tX")).unwrap();
         assert_eq!(
             selected.max_buffer_size,
             patinae_render::DEVICE_BUFFER_TARGET_BYTES

@@ -5,10 +5,11 @@
 
 use std::cell::RefCell;
 
+use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::{RenderInput, RenderMapInput, RenderObjectInput, RenderStrokeInput, SceneLod};
-use patinae_settings::ResolvedSettings;
+use patinae_settings::{ResolvedSettings, Settings};
 
-use crate::{session::Session, ResolvedAnnotationBundle};
+use crate::{session::Session, ObjectRegistry, ResolvedAnnotationBundle};
 
 use super::{
     objects::visit_render_scene_deferred, picking::render_id_slot_index, ResolvedSceneMarkers,
@@ -79,8 +80,8 @@ impl CachedRenderScene {
             );
         }
 
-        let mut objects = Vec::new();
-        let mut maps = Vec::new();
+        let mut frame =
+            CachedRenderFrame::new(&session.settings, self.annotation_strokes.render_inputs());
         {
             let names = RefCell::new(&mut self.object_names);
             names.borrow_mut().clear();
@@ -97,26 +98,16 @@ impl CachedRenderScene {
                             .map_or(&[], Vec::as_slice),
                     );
                     record_object_name(&mut names.borrow_mut(), obj.object_id.0, name);
-                    objects.push(obj);
+                    frame.objects.push(obj);
                 },
                 &mut |name, map| {
                     record_object_name(&mut names.borrow_mut(), map.object_id.0, name);
-                    maps.push(map);
+                    frame.maps.push(map);
                 },
             );
         }
 
-        let settings = ResolvedSettings::resolve(&session.settings, None);
-        let lod = objects.first().map(|o| o.lod).unwrap_or(SceneLod::Auto);
-        let strokes = self.annotation_strokes.render_inputs();
-
-        CachedRenderFrame {
-            objects,
-            maps,
-            strokes,
-            settings,
-            lod,
-        }
+        frame
     }
 
     /// Returns sparse names indexed by `RenderObjectId::slot_index()`.
@@ -146,10 +137,18 @@ pub struct CachedRenderFrame<'a> {
     maps: Vec<RenderMapInput<'a>>,
     strokes: Vec<RenderStrokeInput<'a>>,
     settings: ResolvedSettings,
-    lod: SceneLod,
 }
 
 impl<'a> CachedRenderFrame<'a> {
+    fn new(settings: &Settings, strokes: Vec<RenderStrokeInput<'a>>) -> Self {
+        Self {
+            objects: Vec::new(),
+            maps: Vec::new(),
+            strokes,
+            settings: ResolvedSettings::resolve(settings, None),
+        }
+    }
+
     /// Returns borrowed render input for [`patinae_render::RenderState::sync`].
     pub fn render_input(&self) -> RenderInput<'_> {
         RenderInput {
@@ -157,8 +156,83 @@ impl<'a> CachedRenderFrame<'a> {
             maps: &self.maps,
             strokes: &self.strokes,
             settings: &self.settings,
-            lod: self.lod,
+            lod: self
+                .objects
+                .first()
+                .map_or(SceneLod::Auto, |object| object.lod),
         }
+    }
+}
+
+/// Exports the scene without interactive markers and clears dirty flags on success.
+///
+/// # Errors
+///
+/// Returns the exporter's error and keeps the scene dirty for a retry.
+pub fn with_export_input<T, E>(
+    registry: &mut ObjectRegistry,
+    settings: &Settings,
+    named: &NamedPalette,
+    themed: &ThemedPalette,
+    strokes: Vec<RenderStrokeInput<'_>>,
+    export: impl FnOnce(&RenderInput<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let result = {
+        let markers = ResolvedSceneMarkers::default();
+        let mut frame = CachedRenderFrame::new(settings, strokes);
+        visit_render_scene_deferred(
+            registry,
+            settings,
+            named,
+            themed,
+            &markers,
+            &mut |_, object| frame.objects.push(object),
+            &mut |_, map| frame.maps.push(map),
+        );
+        export(&frame.render_input())?
+    };
+    registry.clear_all_dirty_objects();
+    Ok(result)
+}
+
+#[test]
+fn export_input_preserves_strokes_and_dirty_objects_until_success() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+    use patinae_render::ObjectId;
+
+    let mut session = Session::new();
+    let mut molecule = ObjectMolecule::new("carbon");
+    molecule.add_atom(Atom::new("C", Element::Carbon));
+    molecule.add_coord_set(CoordSet::from_vec3(&[Vec3::new(0.0, 0.0, 0.0)]));
+    session.registry.add(crate::MoleculeObject::new(molecule));
+
+    for result in [Err("export failed"), Ok(())] {
+        let stroke = RenderStrokeInput {
+            object_id: ObjectId(42),
+            segments: &[],
+            bounds: None,
+            geometry_revision: 1,
+            material_revision: 1,
+        };
+        let actual = with_export_input(
+            &mut session.registry,
+            &session.settings,
+            &session.named_palette,
+            &session.palette,
+            vec![stroke],
+            |input| {
+                assert_eq!(input.lod, SceneLod::High);
+                assert_eq!(input.objects[0].lod, input.lod);
+                assert_eq!(input.strokes[0].object_id, ObjectId(42));
+                result
+            },
+        );
+        assert_eq!(actual, result);
+        assert_eq!(
+            session.registry.get_molecule("carbon").unwrap().is_dirty(),
+            result.is_err()
+        );
     }
 }
 

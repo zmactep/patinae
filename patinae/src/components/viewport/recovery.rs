@@ -154,7 +154,7 @@ impl ViewportRenderer {
     pub(super) fn rebuild_for_policy(&mut self, policy: RenderMemoryPolicy) {
         self.config.memory = policy;
         let viewport = self.last_viewport_size.unwrap_or((1, 1));
-        self.state = crate::raster::rebuild(&self.state, viewport, self.config);
+        self.state = patinae_native::raster::rebuild(&self.state, viewport, self.config);
         self.drop_transient_resources();
     }
 

@@ -58,7 +58,7 @@ impl ViewportRenderer {
             device_name: adapter_info.name.clone(),
             backend: format!("{:?}", adapter_info.backend),
         });
-        let raster = crate::raster::PreparedRaster::new(device, queue, None);
+        let raster = patinae_native::raster::PreparedRaster::new(device, queue, None);
         log::debug!(
             "Viewport preparation: {:.3} ms",
             started.elapsed().as_secs_f64() * 1000.0

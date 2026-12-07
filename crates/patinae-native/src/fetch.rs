@@ -27,7 +27,7 @@ pub struct PdbMetadataMessage {
 }
 
 /// Convert a command request into a task bound to the current scene.
-pub fn task_from_request(
+pub(crate) fn task_from_request(
     request: AsyncCommandRequest,
     scene_epoch: u64,
 ) -> Option<Box<dyn AsyncTask>> {
@@ -288,123 +288,126 @@ fn to_io_format(format: FetchFormatCode) -> patinae_io::FetchFormat {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use patinae_cmd::tasks::{TaskOutcomeStatus, TaskState};
-    use patinae_mol::{Atom, CoordSet, Element};
-    use std::time::Instant;
+use patinae_cmd::tasks::{TaskOutcomeStatus, TaskState};
+#[cfg(test)]
+use patinae_mol::{Atom, CoordSet, Element};
+#[cfg(test)]
+use std::time::Instant;
 
-    struct ReadyFetch(FetchResult);
-    impl AsyncTask for ReadyFetch {
-        fn notification_message(&self) -> String {
-            "fixture fetch".into()
+#[cfg(test)]
+struct ReadyFetch(FetchResult);
+#[cfg(test)]
+impl AsyncTask for ReadyFetch {
+    fn notification_message(&self) -> String {
+        "fixture fetch".into()
+    }
+    fn execute(self: Box<Self>) -> Pin<Box<dyn Future<Output = Box<dyn TaskResult>> + Send>> {
+        Box::pin(async move { Box::new(self.0) as Box<dyn TaskResult> })
+    }
+}
+
+#[cfg(test)]
+fn request(name: &str) -> FetchRequest {
+    FetchRequest {
+        code: "1ubq".into(),
+        name: name.into(),
+        format: FetchFormatCode::Cif,
+        bond_tolerance: 0.4,
+        auto_dss: false,
+        dss_algorithm: patinae_settings::DssAlgorithm::default(),
+    }
+}
+
+#[cfg(test)]
+fn finish(kernel: &mut AppKernel, id: TaskId) -> patinae_cmd::tasks::TaskSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        kernel.process_async_tasks(None, (1, 1));
+        let snapshot = kernel.tasks.get(id).unwrap();
+        if snapshot.state.is_terminal() {
+            return snapshot;
         }
-        fn execute(self: Box<Self>) -> Pin<Box<dyn Future<Output = Box<dyn TaskResult>> + Send>> {
-            Box::pin(async move { Box::new(self.0) as Box<dyn TaskResult> })
-        }
+        assert!(Instant::now() < deadline, "task did not finish");
+        std::thread::yield_now();
     }
+}
 
-    fn request(name: &str) -> FetchRequest {
-        FetchRequest {
-            code: "1ubq".into(),
-            name: name.into(),
-            format: FetchFormatCode::Cif,
-            bond_tolerance: 0.4,
-            auto_dss: false,
-            dss_algorithm: patinae_settings::DssAlgorithm::default(),
-        }
-    }
+#[test]
+fn fetch_success_contains_result_after_scene_and_movie_finalization() {
+    let mut kernel = AppKernel::new();
+    let mut molecule = ObjectMolecule::new("source");
+    molecule.add_atom(Atom::new("CA", Element::Carbon));
+    molecule.add_coord_set(CoordSet::from_vec3(&[lin_alg::f32::Vec3::new(
+        0.0, 0.0, 0.0,
+    )]));
+    let id = kernel
+        .spawn_task(ReadyFetch(FetchResult {
+            request: request("target"),
+            result: Ok(molecule),
+        }))
+        .unwrap();
+    let snapshot = finish(&mut kernel, id);
+    assert_eq!(snapshot.state, TaskState::Succeeded);
+    assert!(kernel.session.registry.get("target").is_some());
+    let outcome = snapshot.outcome.unwrap();
+    assert_eq!(outcome.effects, TaskEffects::Applied);
+    let TaskOutcomeStatus::Success { data: Some(data) } = outcome.status else {
+        panic!("expected structure result");
+    };
+    assert_eq!(data.payload["object_name"], "target");
+    assert_eq!(data.payload["atom_count"], 1);
+    assert_eq!(data.schema_version, 1);
+}
 
-    fn finish(kernel: &mut AppKernel, id: TaskId) -> patinae_cmd::tasks::TaskSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            kernel.process_async_tasks(None, (1, 1));
-            let snapshot = kernel.tasks.get(id).unwrap();
-            if snapshot.state.is_terminal() {
-                return snapshot;
-            }
-            assert!(Instant::now() < deadline, "task did not finish");
-            std::thread::yield_now();
-        }
-    }
+#[test]
+fn late_error_is_retained_without_console_parsing() {
+    let mut kernel = AppKernel::new();
+    let id = kernel
+        .spawn_task(ReadyFetch(FetchResult {
+            request: request("missing"),
+            result: Err(TaskError::new("network_error", "fixture unavailable")),
+        }))
+        .unwrap();
+    let snapshot = finish(&mut kernel, id);
+    assert_eq!(snapshot.state, TaskState::Failed);
+    let TaskOutcomeStatus::Failure { error } = snapshot.outcome.unwrap().status else {
+        panic!("expected failure");
+    };
+    assert_eq!(error.code, "network_error");
+    assert_eq!(error.message, "fixture unavailable");
+    assert!(kernel.session.registry.get("missing").is_none());
+}
 
-    #[test]
-    fn fetch_success_contains_result_after_scene_and_movie_finalization() {
-        let mut kernel = AppKernel::new();
-        let mut molecule = ObjectMolecule::new("source");
-        molecule.add_atom(Atom::new("CA", Element::Carbon));
-        molecule.add_coord_set(CoordSet::from_vec3(&[lin_alg::f32::Vec3::new(
-            0.0, 0.0, 0.0,
-        )]));
-        let id = kernel
-            .spawn_task(ReadyFetch(FetchResult {
-                request: request("target"),
-                result: Ok(molecule),
-            }))
-            .unwrap();
-        let snapshot = finish(&mut kernel, id);
-        assert_eq!(snapshot.state, TaskState::Succeeded);
-        assert!(kernel.session.registry.get("target").is_some());
-        let outcome = snapshot.outcome.unwrap();
-        assert_eq!(outcome.effects, TaskEffects::Applied);
-        let TaskOutcomeStatus::Success { data: Some(data) } = outcome.status else {
-            panic!("expected structure result");
-        };
-        assert_eq!(data.payload["object_name"], "target");
-        assert_eq!(data.payload["atom_count"], 1);
-        assert_eq!(data.schema_version, 1);
-    }
+#[test]
+fn oversized_result_is_rejected_before_insertion() {
+    let mut kernel = AppKernel::new();
+    let name = "x".repeat(70_000);
+    let id = kernel
+        .spawn_task(ReadyFetch(FetchResult {
+            request: request(&name),
+            result: Ok(ObjectMolecule::new("source")),
+        }))
+        .unwrap();
+    let snapshot = finish(&mut kernel, id);
+    let TaskOutcomeStatus::Failure { error } = snapshot.outcome.unwrap().status else {
+        panic!("expected failure");
+    };
+    assert_eq!(error.code, "result_too_large");
+    assert!(kernel.session.registry.get(&name).is_none());
+}
 
-    #[test]
-    fn late_error_is_retained_without_console_parsing() {
-        let mut kernel = AppKernel::new();
-        let id = kernel
-            .spawn_task(ReadyFetch(FetchResult {
-                request: request("missing"),
-                result: Err(TaskError::new("network_error", "fixture unavailable")),
-            }))
-            .unwrap();
-        let snapshot = finish(&mut kernel, id);
-        assert_eq!(snapshot.state, TaskState::Failed);
-        let TaskOutcomeStatus::Failure { error } = snapshot.outcome.unwrap().status else {
-            panic!("expected failure");
-        };
-        assert_eq!(error.code, "network_error");
-        assert_eq!(error.message, "fixture unavailable");
-        assert!(kernel.session.registry.get("missing").is_none());
-    }
-
-    #[test]
-    fn oversized_result_is_rejected_before_insertion() {
-        let mut kernel = AppKernel::new();
-        let name = "x".repeat(70_000);
-        let id = kernel
-            .spawn_task(ReadyFetch(FetchResult {
-                request: request(&name),
-                result: Ok(ObjectMolecule::new("source")),
-            }))
-            .unwrap();
-        let snapshot = finish(&mut kernel, id);
-        let TaskOutcomeStatus::Failure { error } = snapshot.outcome.unwrap().status else {
-            panic!("expected failure");
-        };
-        assert_eq!(error.code, "result_too_large");
-        assert!(kernel.session.registry.get(&name).is_none());
-    }
-
-    #[test]
-    fn io_errors_preserve_machine_readable_categories() {
-        assert_eq!(
-            io_task_error(patinae_io::IoError::parse_msg("bad cif")).code,
-            "parse_error"
-        );
-        assert_eq!(
-            io_task_error(patinae_io::IoError::fetch("offline")).code,
-            "network_error"
-        );
-        assert_eq!(
-            io_task_error(patinae_io::IoError::invalid_pdb_id("!")).code,
-            "invalid_pdb_id"
-        );
-    }
+#[test]
+fn io_errors_preserve_machine_readable_categories() {
+    assert_eq!(
+        io_task_error(patinae_io::IoError::parse_msg("bad cif")).code,
+        "parse_error"
+    );
+    assert_eq!(
+        io_task_error(patinae_io::IoError::fetch("offline")).code,
+        "network_error"
+    );
+    assert_eq!(
+        io_task_error(patinae_io::IoError::invalid_pdb_id("!")).code,
+        "invalid_pdb_id"
+    );
 }

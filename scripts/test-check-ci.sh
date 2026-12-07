@@ -38,6 +38,6 @@ for failure in '' 'cargo:fmt --all -- --check' 'make:lint' 'npm:ci'; do
     # Early failures must neither skip the last lane nor hide the summary.
     grep -qx 'make:test-abi' "$CI_TEST_CALLS"
     grep -q '^== CI summary (local host) ==' "$runtime/output"
-    [[ $(grep -Ec '^(PASS|FAIL \(exit [0-9]+\)) ' "$runtime/output") == 14 ]]
+    [[ $(grep -Ec '^(PASS|FAIL \(exit [0-9]+\)) ' "$runtime/output") == 15 ]]
 done
 printf 'CI orchestration: success and all three failure scenarios passed.\n'

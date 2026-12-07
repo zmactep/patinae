@@ -35,9 +35,9 @@ pub(crate) fn memory_policy(
     selection.policy
 }
 
-pub(crate) const POWER_PREFERENCE: wgpu::PowerPreference = wgpu::PowerPreference::HighPerformance;
+pub const POWER_PREFERENCE: wgpu::PowerPreference = wgpu::PowerPreference::HighPerformance;
 
-pub(crate) fn patinae_wgpu_backends(
+pub fn patinae_wgpu_backends(
     env_backends: Option<wgpu::Backends>,
     is_windows: bool,
 ) -> wgpu::Backends {
@@ -62,14 +62,19 @@ fn no_hardware_wgpu_adapter_error(
     ))
 }
 
-pub(crate) fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = backends;
     pollster::block_on(wgpu::util::new_instance_with_webgpu_detection(descriptor))
 }
 
+/// Matches the case-insensitive substring supplied through `WGPU_ADAPTER_NAME`.
+pub fn adapter_name_matches(info: &wgpu::AdapterInfo, requested: &str) -> bool {
+    info.name.to_lowercase().contains(&requested.to_lowercase())
+}
+
 /// Select a hardware adapter without requiring a window surface.
-pub(crate) fn select_adapter(
+pub fn select_adapter(
 ) -> Result<(wgpu::Instance, wgpu::Adapter, RenderMemoryPolicy), Box<dyn std::error::Error>> {
     let backends = patinae_wgpu_backends(wgpu::Backends::from_env(), cfg!(target_os = "windows"));
     if backends.is_empty() {
@@ -78,10 +83,9 @@ pub(crate) fn select_adapter(
     let instance = instance(backends);
     let adapter = if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
         // wgpu's environment helper panics if the named adapter is missing.
-        let desired = name.to_lowercase();
         pollster::block_on(instance.enumerate_adapters(backends))
             .into_iter()
-            .find(|adapter| adapter.get_info().name.to_lowercase().contains(&desired))
+            .find(|adapter| adapter_name_matches(&adapter.get_info(), &name))
             .ok_or_else(|| {
                 format!("No GPU adapter matches WGPU_ADAPTER_NAME={name:?} for {backends:?}")
             })?
@@ -105,7 +109,7 @@ pub(crate) fn select_adapter(
     Ok((instance, adapter, memory))
 }
 
-pub(crate) fn optional_device_features() -> wgpu::Features {
+pub fn optional_device_features() -> wgpu::Features {
     // Windows desktop requests the baseline device; its surface adapter is
     // selected later by Slint. Offscreen sessions use that same feature set.
     if cfg!(target_os = "windows") {
@@ -117,7 +121,7 @@ pub(crate) fn optional_device_features() -> wgpu::Features {
     }
 }
 
-pub(crate) fn request_device(
+pub fn request_device(
     adapter: &wgpu::Adapter,
     memory_policy: RenderMemoryPolicy,
 ) -> Result<(wgpu::Device, wgpu::Queue), Box<dyn std::error::Error>> {
