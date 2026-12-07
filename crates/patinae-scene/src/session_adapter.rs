@@ -137,14 +137,7 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
 
     fn set_named_color(&mut self, name: &str, color: patinae_color::Color) -> u32 {
-        if let Some((index, existing)) = self.session.named_palette.get_by_name(name) {
-            if existing == color {
-                return index;
-            }
-        }
-        let index = self.session.named_palette.set(name, color);
-        self.session.record_mutation();
-        index
+        self.session.set_named_color(name, color)
     }
     fn viewport_image_ref(&self) -> Option<&ViewportImage> {
         self.session.viewport_image.as_ref()
@@ -184,12 +177,11 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<(), String> {
+        let (w, h) = crate::resolve_pixel_dimensions(self.viewport_size(), width, height)?;
         let target = self
             .render_context
             .as_deref_mut()
             .ok_or_else(|| "No render context available".to_string())?;
-        let w = width.unwrap_or(self.default_size.0);
-        let h = height.unwrap_or(self.default_size.1);
         target
             .capture_png(
                 path,
@@ -310,17 +302,17 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
 
     fn gpu_device(&self) -> Option<&wgpu::Device> {
-        // `Arc::as_ref(&Arc<T>) -> &T` deref to the underlying device
-        // without bumping the refcount.
         self.render_context
             .as_deref()
-            .map(|c| c.gpu_device().as_ref())
+            .and_then(CaptureRenderer::gpu_handles)
+            .map(|(device, _)| device)
     }
 
     fn gpu_queue(&self) -> Option<&wgpu::Queue> {
         self.render_context
             .as_deref()
-            .map(|c| c.gpu_queue().as_ref())
+            .and_then(CaptureRenderer::gpu_handles)
+            .map(|(_, queue)| queue)
     }
 
     fn prepare_render(&mut self) {
@@ -383,7 +375,20 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
 
     fn viewport_size(&self) -> (u32, u32) {
-        self.default_size
+        self.render_context
+            .as_deref()
+            .and_then(CaptureRenderer::viewport_size)
+            .unwrap_or(self.default_size)
+    }
+
+    fn viewport_set_size(&mut self, width: u32, height: u32) {
+        if let Some(target) = self.render_context.as_deref_mut() {
+            target.set_viewport_size(width, height);
+            if let Some((w, h)) = target.viewport_size() {
+                self.session.camera.resize_viewport(w, h);
+                *self.needs_redraw = true;
+            }
+        }
     }
 }
 
@@ -396,7 +401,6 @@ mod tests {
     use lin_alg::f32::Vec3;
     use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
     use patinae_settings::groups::RecentPickLimit;
-    use std::sync::Arc;
 
     struct StateCheckingRenderer {
         expected_state: usize,
@@ -442,14 +446,6 @@ mod tests {
     }
 
     impl CaptureRenderer for StateCheckingRenderer {
-        fn gpu_device(&self) -> &Arc<wgpu::Device> {
-            panic!("gpu_device is not used by this test")
-        }
-
-        fn gpu_queue(&self) -> &Arc<wgpu::Queue> {
-            panic!("gpu_queue is not used by this test")
-        }
-
         fn capture_png(
             &mut self,
             _path: &Path,

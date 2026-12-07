@@ -500,14 +500,6 @@ pub(crate) mod tests {
     }
 
     impl patinae_scene::CaptureRenderer for ClearCountingRenderer {
-        fn gpu_device(&self) -> &Arc<wgpu::Device> {
-            unreachable!("test renderer does not expose a GPU device")
-        }
-
-        fn gpu_queue(&self) -> &Arc<wgpu::Queue> {
-            unreachable!("test renderer does not expose a GPU queue")
-        }
-
         #[allow(clippy::too_many_arguments)]
         fn capture_png(
             &mut self,

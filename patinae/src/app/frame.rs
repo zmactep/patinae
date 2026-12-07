@@ -6,15 +6,12 @@ impl App {
     pub(super) fn render_frame(&mut self, app: &AppWindow) {
         // Window chrome must be ready for the first frame, even while GPU
         // resources are still being prepared in the background.
-        let theme_changed = crate::bridges::theme::sync_theme(
+        crate::bridges::theme::sync_theme(
             &mut self.kernel,
             &app.global::<Theme>(),
             app,
             &mut self.theme,
         );
-        if theme_changed {
-            self.kernel.session.registry.mark_all_dirty();
-        }
         self.platform.sync(app);
 
         if self.rendering.renderer.is_none() {

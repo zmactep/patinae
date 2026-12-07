@@ -11,7 +11,7 @@ use patinae_select::{
     evaluate, parse, EvalContext, MacroSpec, Pattern, ResiItem, SelectionExpr, SelectionOptions,
     SelectionResult,
 };
-use patinae_settings::Settings;
+use patinae_settings::{Settings, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera;
@@ -33,6 +33,8 @@ use crate::viewer_trait::ViewportImage;
 /// Implements `Serialize` and `Deserialize` via a proxy that converts
 /// the [`ObjectRegistry`] to/from an [`ObjectRegistrySnapshot`].
 pub struct Session {
+    // Set by hosts that resolve the user's theme. Files and plugin payloads never carry it.
+    appearance: Option<HostAppearance>,
     // Transient causal boundary for background results; never restored from a file.
     task_epoch: u64,
     // Transient command write boundary; never persisted with molecular data.
@@ -88,6 +90,12 @@ pub struct Session {
     pub highlight_state: HighlightState,
     /// Active hover target. `None` when nothing is hovered.
     pub hover_target: Option<HoverTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct HostAppearance {
+    system_dark: bool,
+    palette_dark: bool,
 }
 
 /// Opaque observation of applied writes and unrestricted mutable access.
@@ -233,6 +241,7 @@ impl<'de> Deserialize<'de> for Session {
         let mut recent_atoms = proxy.recent_atoms;
         recent_atoms.enforce_limit(proxy.settings.behavior.recent_pick_limit());
         let mut session = Session {
+            appearance: None,
             task_epoch: 0,
             mutation_revision: MutationStamp::default(),
             registry: ObjectRegistry::from_snapshot(proxy.registry),
@@ -267,6 +276,7 @@ impl Session {
     /// Create a new session with default values.
     pub fn new() -> Self {
         Self {
+            appearance: None,
             task_epoch: 0,
             mutation_revision: MutationStamp::default(),
             registry: ObjectRegistry::new(),
@@ -285,6 +295,54 @@ impl Session {
             highlight_state: HighlightState::new(),
             hover_target: None,
         }
+    }
+
+    /// Apply the user's theme using the system appearance supplied by the host.
+    /// Returns whether the active scientific palette is dark.
+    pub fn sync_theme(&mut self, system_dark: bool) -> bool {
+        let dark = match self.settings.ui.theme {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark,
+        };
+        let previous = self.appearance.replace(HostAppearance {
+            system_dark,
+            palette_dark: dark,
+        });
+        if previous.is_none_or(|appearance| appearance.palette_dark != dark) {
+            self.palette = if dark {
+                ThemedPalette::dark()
+            } else {
+                ThemedPalette::light()
+            };
+            self.registry.mark_all_dirty();
+        }
+        if !self.clear_color_set {
+            self.clear_color = self.palette.viewport_bg.to_array();
+        }
+        dark
+    }
+
+    /// Apply a theme setting written between native window events or PML commands.
+    /// Hosts that own their own palette keep it across setting writes.
+    pub fn refresh_theme(&mut self) {
+        if let Some(appearance) = self.appearance {
+            self.sync_theme(appearance.system_dark);
+        }
+    }
+
+    /// Keep a palette entry's index stable and refresh resolved molecular colors
+    /// when its existing definition changes.
+    pub(crate) fn set_named_color(&mut self, name: &str, color: patinae_color::Color) -> u32 {
+        if let Some((index, existing)) = self.named_palette.get_by_name(name) {
+            if existing == color {
+                return index;
+            }
+            self.registry.invalidate_molecule_colors();
+        }
+        let index = self.named_palette.set(name, color);
+        self.record_mutation();
+        index
     }
 
     /// Reconciles durable recent paths against the current molecular registry.
@@ -604,6 +662,7 @@ impl Session {
 
     /// Replaces all session state and invalidates transient observer tokens.
     pub fn replace_contents(&mut self, mut replacement: Session) {
+        replacement.camera.inherit_host_state(&self.camera);
         replacement.mutation_revision = self.mutation_revision;
         replacement.record_mutation();
         replacement.task_epoch = self
@@ -616,10 +675,17 @@ impl Session {
         let old_recent_incarnation = self.recent_atoms.incarnation();
         replacement.reconcile_recent_atoms();
 
+        let appearance = self.appearance;
         *self = replacement;
+        self.appearance = None;
         self.recent_atoms
             .mark_replaced_after(old_recent_incarnation);
-        self.registry.mark_all_dirty();
+        if let Some(appearance) = appearance {
+            self.sync_theme(appearance.system_dark);
+        } else {
+            self.registry.mark_all_dirty();
+        }
+
         if self.registry.generation() == old_registry_generation {
             self.registry.invalidate();
         }
@@ -947,6 +1013,52 @@ fn exact_singleton_target_in_contexts(
         }
     }
     target
+}
+
+#[test]
+fn theme_tracks_host_appearance_and_preserves_explicit_background() {
+    let mut scene = Session::new();
+    let mut previous = scene.registry.generation();
+    assert!(!scene.sync_theme(false));
+    assert_ne!(scene.registry.generation(), previous);
+    assert_eq!(
+        scene.clear_color,
+        patinae_color::VIEWPORT_BG_LIGHT.to_array()
+    );
+    previous = scene.registry.generation();
+
+    assert!(!scene.sync_theme(false));
+    assert_eq!(scene.registry.generation(), previous);
+    scene.clear_color = [1.0, 0.0, 0.0];
+    scene.clear_color_set = true;
+    assert!(scene.sync_theme(true));
+    assert_eq!(scene.palette.viewport_bg, patinae_color::VIEWPORT_BG_DARK);
+    assert_eq!(scene.clear_color, [1.0, 0.0, 0.0]);
+
+    let mut replacement = Session::new();
+    replacement.settings.ui.theme = ThemeMode::Light;
+    scene.replace_contents(replacement);
+    assert_eq!(
+        scene.clear_color,
+        patinae_color::VIEWPORT_BG_LIGHT.to_array()
+    );
+    scene.settings.ui.theme = ThemeMode::System;
+    scene.refresh_theme();
+    assert_eq!(
+        scene.clear_color,
+        patinae_color::VIEWPORT_BG_DARK.to_array()
+    );
+
+    // A round trip retains scene colors; the receiving host supplies its own appearance.
+    let bytes = serde_json::to_value(&scene).unwrap();
+    let mut restored: Session = serde_json::from_value(bytes).unwrap();
+    restored.settings.ui.theme = ThemeMode::Light;
+    restored.refresh_theme();
+    assert_eq!(
+        restored.palette.viewport_bg,
+        patinae_color::VIEWPORT_BG_DARK
+    );
+    assert!(!restored.sync_theme(true));
 }
 
 #[cfg(test)]
@@ -1348,4 +1460,48 @@ mod tests {
         assert_eq!(session.recent_atoms.generation(), recent_generation + 1);
         assert_eq!(session.registry.generation(), registry_generation + 2);
     }
+}
+
+#[test]
+fn replacing_session_resolves_pending_camera_transitions_for_batch_host() {
+    let target = crate::SceneView {
+        fov: 40.0,
+        ..crate::SceneView::default()
+    };
+    let mut incoming = Session::new();
+    incoming.camera.animate_to(target.clone(), 1.0);
+    assert!(incoming.camera.is_animating());
+    assert_ne!(incoming.camera.current_view().fov, target.fov);
+
+    let mut batch = Session::new();
+    batch.camera.set_immediate_transitions(true);
+    batch.replace_contents(incoming);
+    assert!(!batch.camera.is_animating());
+    assert_eq!(batch.camera.current_view().fov, target.fov);
+
+    batch.camera.reset_pose();
+    batch.camera.animate_to(target.clone(), 1.0);
+    assert!(!batch.camera.is_animating());
+    assert_eq!(batch.camera.current_view().fov, target.fov);
+}
+
+#[test]
+fn restored_camera_uses_receiving_viewport_when_bound() {
+    let mut saved = Session::new();
+    saved.camera.resize_viewport(640, 480);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    let mut session = Session::new();
+    session.camera.set_aspect(2.0);
+    session.replace_contents(serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(session.camera.aspect(), 4.0 / 3.0);
+
+    // Reading the unbound camera above must not attach the saved viewport.
+    session.replace_contents(Session::new());
+    assert_eq!(session.camera.aspect(), 1.0);
+
+    session.camera.resize_viewport(320, 180);
+    session.replace_contents(serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(session.camera.aspect(), 16.0 / 9.0);
+    session.replace_contents(Session::new());
+    assert_eq!(session.camera.aspect(), 16.0 / 9.0);
 }

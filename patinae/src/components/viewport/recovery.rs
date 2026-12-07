@@ -152,12 +152,9 @@ impl ViewportRenderer {
     }
 
     pub(super) fn rebuild_for_policy(&mut self, policy: RenderMemoryPolicy) {
-        let device = self.state.ctx.device.clone();
-        let queue = self.state.ctx.queue.clone();
         self.config.memory = policy;
         let viewport = self.last_viewport_size.unwrap_or((1, 1));
-        self.state =
-            RenderState::with_config(device, queue, VIEWPORT_FORMAT, viewport, self.config);
+        self.state = crate::raster::rebuild(&self.state, viewport, self.config);
         self.drop_transient_resources();
     }
 

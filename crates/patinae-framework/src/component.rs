@@ -65,6 +65,7 @@ impl<'a> SharedContext<'a> {
         command_names: &'a [String],
         setting_names: &'a [&'a str],
     ) -> Self {
+        let (gpu_device, gpu_queue) = renderer.and_then(CaptureRenderer::gpu_handles).unzip();
         Self {
             tasks: Some(tasks),
             registry: &session.registry,
@@ -75,8 +76,8 @@ impl<'a> SharedContext<'a> {
             movie: &session.movie,
             settings: &session.settings,
             clear_color: session.clear_color,
-            gpu_device: renderer.map(|r| r.gpu_device().as_ref()),
-            gpu_queue: renderer.map(|r| r.gpu_queue().as_ref()),
+            gpu_device,
+            gpu_queue,
             scene_generation: Self::session_scene_generation(session),
             viewport_image: session.viewport_image.as_ref(),
             command_names,

@@ -368,33 +368,6 @@ fn wgpu_required_limits_use_adapter_resolution_limits() {
 }
 
 #[test]
-fn wgpu_windows_default_backend_prefers_dx12() {
-    let backends = patinae_wgpu_backends(None, true);
-
-    assert_eq!(backends, slint::wgpu_30::wgpu::Backends::DX12);
-}
-
-#[test]
-fn wgpu_windows_backend_env_is_respected_without_gl() {
-    let backends = patinae_wgpu_backends(
-        Some(slint::wgpu_30::wgpu::Backends::VULKAN | slint::wgpu_30::wgpu::Backends::GL),
-        true,
-    );
-
-    assert_eq!(backends, slint::wgpu_30::wgpu::Backends::VULKAN);
-}
-
-#[test]
-fn wgpu_non_windows_default_backend_keeps_wgpu_default_without_gl() {
-    let backends = patinae_wgpu_backends(None, false);
-
-    assert_eq!(
-        backends,
-        slint::wgpu_30::wgpu::Backends::default() & !slint::wgpu_30::wgpu::Backends::GL
-    );
-}
-
-#[test]
 fn startup_renderer_error_message_explains_hardware_requirement() {
     let message = startup_renderer_error_message("adapter failed");
 
@@ -402,15 +375,6 @@ fn startup_renderer_error_message_explains_hardware_requirement() {
     assert!(message.contains("adapter failed"));
     assert!(message.contains("VM 3D acceleration"));
     assert!(message.contains("Patinae will now exit"));
-}
-
-#[test]
-fn wgpu_no_hardware_adapter_error_disables_cpu_fallbacks() {
-    let err = no_hardware_wgpu_adapter_error(slint::wgpu_30::wgpu::Backends::DX12, None);
-    let message = err.to_string();
-
-    assert!(message.contains("No hardware-accelerated WGPU adapter"));
-    assert!(message.contains("CPU/WARP/llvmpipe software rendering is disabled"));
 }
 
 #[test]

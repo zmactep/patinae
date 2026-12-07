@@ -57,7 +57,7 @@ Standalone executable:
 patinae protein.pdb
 ```
 
-Run a PML script without opening a window or initializing a GPU:
+Run a PML script without opening a window:
 
 ```bash
 patinae --headless analysis.pml
@@ -65,7 +65,16 @@ patinae --headless analysis.pml
 
 Headless mode loads the configured plugins and runs the supplied script, including
 its nested scripts and awaited tasks. It skips the desktop startup script
-(`patinaerc`). Interactive dialogs and GPU rendering are unavailable.
+(`patinaerc`). Interactive dialogs are unavailable.
+
+CPU scripts run without a GPU. To render the scene, use `png` in the script.
+The first raster capture opens a compatible GPU device. The initial viewport
+is 1024×768. For example, `viewport 320,180` followed by `png scene.png`
+writes a 320×180 image. An explicit size such as `png detail.png,640,360`
+applies to that capture only. In batch scripts, `scene` and `view` recall
+the saved camera position immediately. With the default `system` theme, windowless
+sessions use the dark palette. Set `theme` to `light` or `dark` to select
+the palette explicitly.
 
 Command output goes to stdout and diagnostics go to stderr. The process exits
 with 0 on success, 1 on execution or startup failure, and 2 for invalid headless

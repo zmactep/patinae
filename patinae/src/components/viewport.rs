@@ -13,7 +13,7 @@ mod preparation;
 mod recovery;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,45 +35,12 @@ use patinae_scene::bridge::{
     ResolvedSceneMarkers,
 };
 
-const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+use crate::raster::{WgpuErrorFlags, VIEWPORT_FORMAT};
 const LARGE_LOD_HOVER_PICK_INTERVAL: Duration = Duration::from_millis(33);
 
 pub struct AdapterInfo {
     pub device_name: String,
     pub backend: String,
-}
-
-#[derive(Debug, Clone)]
-struct WgpuErrorFlags {
-    oom: Arc<AtomicBool>,
-    device_lost: Arc<AtomicBool>,
-}
-
-impl Default for WgpuErrorFlags {
-    fn default() -> Self {
-        Self {
-            oom: Arc::new(AtomicBool::new(false)),
-            device_lost: Arc::new(AtomicBool::new(false)),
-        }
-    }
-}
-
-impl WgpuErrorFlags {
-    fn mark_oom(&self) {
-        self.oom.store(true, Ordering::Relaxed);
-    }
-
-    fn mark_device_lost(&self) {
-        self.device_lost.store(true, Ordering::Relaxed);
-    }
-
-    fn take_oom(&self) -> bool {
-        self.oom.swap(false, Ordering::Relaxed)
-    }
-
-    fn take_device_lost(&self) -> bool {
-        self.device_lost.swap(false, Ordering::Relaxed)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,16 +113,18 @@ pub struct ViewportRenderer {
 
 /// GPU-only preparation result; live scene caches are created on attachment.
 pub(crate) struct PreparedViewport {
-    state: patinae_render::PreparedRenderState,
-    config: RenderConfig,
-    wgpu_errors: WgpuErrorFlags,
+    raster: crate::raster::PreparedRaster,
     info: Option<AdapterInfo>,
 }
 
 impl PreparedViewport {
     pub(crate) fn finish(self) -> (ViewportRenderer, Option<AdapterInfo>) {
         (
-            ViewportRenderer::from_prepared(self.state.finish(), self.config, self.wgpu_errors),
+            ViewportRenderer::from_prepared(
+                self.raster.state.finish(),
+                self.raster.config,
+                self.raster.errors,
+            ),
             self.info,
         )
     }

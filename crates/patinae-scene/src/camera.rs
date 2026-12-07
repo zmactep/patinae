@@ -245,6 +245,12 @@ pub struct Camera {
     animation: Option<CameraAnimation>,
     /// Viewport aspect ratio
     aspect: f32,
+    /// An attached host's viewport takes precedence over a restored camera's aspect.
+    #[serde(skip)]
+    viewport_bound: bool,
+    /// Host without an animation clock applies transitions at submission.
+    #[serde(skip)]
+    immediate_transitions: bool,
 }
 
 impl Default for Camera {
@@ -254,6 +260,8 @@ impl Default for Camera {
             projection: Projection::Perspective,
             animation: None,
             aspect: 1.0,
+            viewport_bound: false,
+            immediate_transitions: false,
         }
     }
 }
@@ -262,6 +270,35 @@ impl Camera {
     /// Create a new camera with default settings
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Select how this host applies camera transitions. Batch hosts have no
+    /// presentation clock, so a command following an animated recall needs
+    /// to observe the destination view immediately.
+    pub fn set_immediate_transitions(&mut self, immediate: bool) {
+        self.immediate_transitions = immediate;
+        if immediate {
+            if let Some(animation) = self.animation.take() {
+                self.view = animation.target;
+            }
+        }
+    }
+
+    /// Reapply presentation state supplied by the receiving host when a scene
+    /// replaces the camera, including deliveries outside the render loop.
+    pub(crate) fn inherit_host_state(&mut self, previous: &Self) {
+        self.viewport_bound = previous.viewport_bound;
+        if self.viewport_bound {
+            self.aspect = previous.aspect;
+        }
+        self.set_immediate_transitions(previous.immediate_transitions);
+    }
+
+    /// Reset the view and projection while keeping the host's viewport and clock policy.
+    pub(crate) fn reset_pose(&mut self) {
+        self.view = SceneView::default();
+        self.projection = Projection::Perspective;
+        self.animation = None;
     }
 
     /// Get the current view
@@ -304,9 +341,15 @@ impl Camera {
         self.aspect
     }
 
-    /// Set the aspect ratio
+    /// Set the projection aspect ratio.
     pub fn set_aspect(&mut self, aspect: f32) {
         self.aspect = aspect;
+    }
+
+    /// Bind this camera to the host's persistent viewport dimensions.
+    pub fn resize_viewport(&mut self, width: u32, height: u32) {
+        self.set_aspect(width.max(1) as f32 / height.max(1) as f32);
+        self.viewport_bound = true;
     }
 
     /// Get the view matrix
@@ -492,7 +535,7 @@ impl Camera {
 
     /// Start an animated transition to a target view
     pub fn animate_to(&mut self, target: SceneView, duration: f32) {
-        if duration <= 0.0 {
+        if duration <= 0.0 || self.immediate_transitions {
             self.view = target;
             self.animation = None;
         } else {

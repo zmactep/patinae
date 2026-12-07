@@ -384,6 +384,27 @@ impl ParsedCommand {
         self.str_arg(pos, name).unwrap_or(default)
     }
 
+    /// Positive integer pixel count, or None when the optional axis is omitted.
+    pub(crate) fn pixel_dimension(
+        &self,
+        position: usize,
+        name: &str,
+    ) -> crate::error::CmdResult<Option<u32>> {
+        let Some(value) = self.arg(position, name).filter(|v| v.is_some()) else {
+            return Ok(None);
+        };
+        value
+            .as_float()
+            .filter(|v| v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(v))
+            .map(|v| Some(v as u32))
+            .ok_or_else(|| {
+                crate::error::CmdError::invalid_argument(
+                    name,
+                    format!("expected a positive integer pixel count, got {value}"),
+                )
+            })
+    }
+
     /// Get a positional-or-named argument as `i64`.
     pub fn int_arg(&self, pos: usize, name: &str) -> Option<i64> {
         self.get_int(pos).or_else(|| self.get_named_int(name))

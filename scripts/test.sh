@@ -22,6 +22,28 @@ if [[ "$(uname -s)" == Linux ]]; then
 fi
 work="$root/target/test-runtime"
 mkdir -p "$work"
+case "$(uname -s)" in
+    Darwin) suffix=dylib; prefix=lib; exe=patinae ;;
+    MINGW*|MSYS*|CYGWIN*) suffix=dll; prefix=; exe=patinae.exe ;;
+    *) suffix=so; prefix=lib; exe=patinae ;;
+esac
+
+# Run a staged binary so discovery sees only the configured fixture libraries.
+stage_headless() {
+    local build_dir=$1
+    mkdir bin
+    ln "$build_dir/debug/$exe" "bin/$exe" || cp "$build_dir/debug/$exe" "bin/$exe"
+    export PATINAE_CONFIG_DIR="$PWD/config" PATINAE_PLUGIN_DIR="$PWD/libraries"
+    unset DISPLAY WAYLAND_DISPLAY
+}
+
+run_headless() {
+    "$uv_bin" run --no-project --python "$PYO3_PYTHON" python -I -c '
+import subprocess
+import sys
+sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)
+' "bin/$exe" --headless "$@"
+}
 
 case "${1:-}" in
     clippy)
@@ -64,11 +86,6 @@ case "${1:-}" in
     abi)
         plugins=$(mktemp -d "$work/plugins.XXXXXX")
         trap 'rm -rf "$plugins"' EXIT
-        case "$(uname -s)" in
-            Darwin) suffix=dylib; prefix=lib ;;
-            MINGW*|MSYS*|CYGWIN*) suffix=dll; prefix= ;;
-            *) suffix=so; prefix=lib ;;
-        esac
         "$cargo_bin" build --locked -p ai-plugin -p hello-plugin
         build_dir=$(cd "${CARGO_TARGET_DIR:-$root/target}" && pwd)
         mkdir "$plugins/libraries"
@@ -79,21 +96,11 @@ case "${1:-}" in
         "$cargo_bin" build --locked -p patinae
         cp "$build_dir/debug/${prefix}ai_plugin.$suffix" "$plugins/libraries/"
         (
-            # Isolate adjacent bundled plugins as well as the user's configuration.
             cd "$plugins"
-            mkdir bin scripts
-            exe=patinae
-            if [[ $suffix == dll ]]; then exe=patinae.exe; fi
-            ln "$build_dir/debug/$exe" "bin/$exe" || cp "$build_dir/debug/$exe" "bin/$exe"
-            export PATINAE_CONFIG_DIR="$PWD/config" PATINAE_PLUGIN_DIR="$PWD/libraries"
-            unset DISPLAY WAYLAND_DISPLAY
-            run_headless() {
-                "$uv_bin" run --no-project --python "$PYO3_PYTHON" python -I -c '
-import subprocess
-import sys
-sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)
-' "bin/$exe" --headless "$@"
-            }
+            mkdir scripts
+            stage_headless "$build_dir"
+            # GL is excluded by native GPU policy, including on machines with a GPU.
+            export WGPU_BACKEND=gl
             printf '%s\n' 'capabilities' '@ child.pml' 'hello Finished' > 'scripts/batch demo.pml'
             printf '%s\n' 'hello Alice' 'ai status' > scripts/child.pml
             run_headless 'scripts/batch demo.pml' > stdout
@@ -117,6 +124,16 @@ sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)
             run_headless scripts/quit.pml > stdout
             if grep -Fq 'Unreachable' stdout; then exit 1; fi
 
+            printf '%s\n' 'existing file' > expected
+            cp expected protected.png
+            printf '%s\n' 'png protected.png' 'hello Unreachable' > scripts/capture.pml
+            status=0
+            run_headless scripts/capture.pml > stdout 2> stderr || status=$?
+            [[ $status == 1 ]]
+            grep -Eiq 'adapter|backend' stderr
+            cmp expected protected.png
+            if grep -Fq 'Unreachable' stdout; then exit 1; fi
+
             printf '%s\n' 'invalid = [' > config/config.toml
             status=0
             run_headless scripts/quit.pml > stdout 2> stderr || status=$?
@@ -133,7 +150,88 @@ sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)
         "$cargo_bin" test --locked -p ai-plugin dynamic_plugin_round_trips_commands_images_and_cancellation -- --ignored --test-threads=1
         ;;
     gpu)
-        "$cargo_bin" test --locked -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
+        "$cargo_bin" test --locked -p patinae -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
+        "$cargo_bin" build --locked -p patinae -p python-plugin
+        build_dir=$(cd "${CARGO_TARGET_DIR:-$root/target}" && pwd)
+        captures=$(mktemp -d "$work/captures.XXXXXX")
+        trap 'rm -rf "$captures"' EXIT
+        (
+            cd "$captures"
+            mkdir libraries
+            cp "$build_dir/debug/${prefix}python_plugin.$suffix" libraries/
+            stage_headless "$build_dir"
+            mkdir -p "$PATINAE_CONFIG_DIR"
+            printf '%s\n' 'theme = "dark"' > "$PATINAE_CONFIG_DIR/config.toml"
+            cat > model.xyz <<'XYZ'
+3
+Asymmetric geometry for camera and color checks
+C -2.0 0.0 0.0
+O  1.0 0.0 0.0
+N  0.0 2.0 1.0
+XYZ
+            cat > capture.py <<'PY'
+import sys
+reply = sys._patinae_backend.execute("png plugin.png", True)
+assert reply["result"] == {"Ok": None}, reply
+PY
+            cat > render.pml <<'PML'
+capabilities
+load model.xyz, mol
+hide everything
+show spheres, mol
+color red, mol
+set opaque_background, off
+orient mol
+viewport
+viewport 320,180
+run capture.py
+png red.png
+png half.png, width=160
+png square.png, 200, 200
+png restored.png
+set opaque_background, on
+png opaque.png
+set opaque_background, off
+scene Home, store
+view Home, store
+turn y, 65
+png rotated.png
+scene Home
+png recalled-scene.png
+turn y, 65
+view Home, recall, 1
+png recalled-view.png
+turn y, 65
+set_color batch_color, [255, 0, 0]
+color batch_color, mol
+png palette-red.png
+set_color batch_color, [0, 0, 255]
+png palette-blue.png
+color blue, mol
+png blue.png
+set opaque_background, on
+set theme, light; png light.png
+bg_color green
+set theme, dark
+png explicit-bg.png
+PML
+            # A late macOS allocator re-exec would replay the first statement.
+            unset MallocLargeCache
+            PATINAE_RENDER_MEMORY_PROFILE=lite run_headless render.pml >stdout
+            [[ $(grep -Fxc 'Capabilities:' stdout) == 1 ]]
+            grep -Fq 'Viewport: 1024 x 768' stdout
+            # Keep prior output intact when an active device rejects the dimensions.
+            printf '%s\n' 'existing file' > expected
+            cp expected protected.png
+            printf '%s\n' 'png warmup.png, 32, 32' 'png protected.png, 1000000, 2' \
+                'png unreachable.png' > oversized.pml
+            status=0
+            run_headless oversized.pml > stdout 2> stderr || status=$?
+            [[ $status == 1 && -s warmup.png && ! -e unreachable.png ]]
+            cmp expected protected.png
+        )
+        PATINAE_TEST_CAPTURE_DIR="$captures" "$cargo_bin" test --locked -p patinae \
+            headless_raster_images_follow_viewport_camera_and_color -- --ignored
         ;;
     *) echo 'Usage: scripts/test.sh {clippy|core|workspace|bindings|abi|gpu}' >&2; exit 2 ;;
 esac

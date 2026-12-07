@@ -1280,56 +1280,23 @@ impl Command for ViewportCommand {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let width = args.int_arg(0, "width");
-        let height = args.int_arg(1, "height");
-
-        match (width, height) {
-            (None, None) => {
-                // Display current viewport size
-                let (w, h) = ctx.viewer.viewport_size();
-                if w > 0 && h > 0 {
-                    ctx.print(&format!(" Viewport: {} x {}", w, h));
-                } else {
-                    ctx.print(" Viewport size not available.");
-                }
-            }
-            (Some(w), None) => {
-                // Width only - maintain aspect ratio
-                let (current_w, current_h) = ctx.viewer.viewport_size();
-                let aspect = if current_w > 0 {
-                    current_h as f64 / current_w as f64
-                } else {
-                    0.75 // Default 4:3 aspect
-                };
-                let h = (w as f64 * aspect).round() as u32;
-                ctx.viewer.viewport_set_size(w as u32, h);
-                if !ctx.quiet {
-                    ctx.print(&format!(" Viewport set to {} x {}", w, h));
-                }
-            }
-            (Some(w), Some(h)) => {
-                // Both specified
-                ctx.viewer.viewport_set_size(w as u32, h as u32);
-                if !ctx.quiet {
-                    ctx.print(&format!(" Viewport set to {} x {}", w, h));
-                }
-            }
-            (None, Some(h)) => {
-                // Height only - maintain aspect ratio
-                let (current_w, current_h) = ctx.viewer.viewport_size();
-                let aspect = if current_h > 0 {
-                    current_w as f64 / current_h as f64
-                } else {
-                    4.0 / 3.0 // Default 4:3 aspect
-                };
-                let w = (h as f64 * aspect).round() as u32;
-                ctx.viewer.viewport_set_size(w, h as u32);
-                if !ctx.quiet {
-                    ctx.print(&format!(" Viewport set to {} x {}", w, h));
-                }
+        let width = args.pixel_dimension(0, "width")?;
+        let height = args.pixel_dimension(1, "height")?;
+        if width.is_some() || height.is_some() {
+            let (w, h) =
+                patinae_scene::resolve_pixel_dimensions(ctx.viewer.viewport_size(), width, height)
+                    .map_err(CmdError::execution)?;
+            ctx.viewer.viewport_set_size(w, h);
+            if ctx.quiet {
+                return Ok(());
             }
         }
-
+        let (w, h) = ctx.viewer.viewport_size();
+        if w > 0 && h > 0 {
+            ctx.print(&format!(" Viewport: {w} x {h}"));
+        } else {
+            ctx.print(" Viewport size not available.");
+        }
         Ok(())
     }
 }

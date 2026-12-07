@@ -13,8 +13,6 @@ use gpu_config::*;
 mod bootstrap;
 #[cfg(any(target_os = "windows", test))]
 use bootstrap::cpu_wgpu_adapter_error;
-#[cfg(any(not(target_os = "windows"), test))]
-use bootstrap::no_hardware_wgpu_adapter_error;
 pub(crate) use bootstrap::run;
 #[cfg(test)]
 use bootstrap::startup_renderer_error_message;
@@ -53,10 +51,9 @@ use patinae_framework::message::AppMessage;
 use patinae_framework::plugin_ui::{PanelEvent, PanelEventKind, PanelValue};
 use patinae_framework::topics::{self, SaveFileRequest, SAVE_FILE_REQUEST_TOPIC};
 use patinae_plugin_host::PluginHost;
-use patinae_render::required_device_limits;
-use patinae_render::{
-    bytes_to_mib, FrameStatsHistory, RenderMemoryProfile, RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE,
-};
+use patinae_render::{bytes_to_mib, FrameStatsHistory, RenderMemoryProfile};
+#[cfg(any(target_os = "windows", test))]
+use patinae_render::{required_device_limits, RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE};
 use patinae_scene::{
     bridge::ProjectedAnnotationLabel, canonical_atom_path_for_hit, expand_pick_to_selection,
     pick_expression_for_hit, CaptureRenderer, KeyBinding, PickHit, ViewportImage,

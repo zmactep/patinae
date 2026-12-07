@@ -6,7 +6,6 @@
 //! renderer that can produce a PNG from the current scene state.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_settings::Settings;
@@ -20,13 +19,73 @@ use patinae_render::{
     DisplayedGeometry, GeometryExportOptions, RenderArtifactSnapshot, TraceGeometryChunk,
 };
 
+/// Resolve pixel dimensions against a viewport, preserving its aspect ratio
+/// when only one axis is specified.
+///
+/// # Errors
+/// Returns an error for zero dimensions or a scaled axis that exceeds the pixel range.
+pub fn resolve_pixel_dimensions(
+    viewport: (u32, u32),
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(u32, u32), &'static str> {
+    let scaled = |specified, numerator, denominator| {
+        if denominator == 0 || numerator == 0 {
+            return Err("viewport dimensions must be positive");
+        }
+        let value = (u64::from(specified) * u64::from(numerator) + u64::from(denominator) / 2)
+            / u64::from(denominator);
+        u32::try_from(value.max(1)).map_err(|_| "dimensions exceed the pixel range")
+    };
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, scaled(w, viewport.1, viewport.0)?),
+        (None, Some(h)) => (scaled(h, viewport.0, viewport.1)?, h),
+        (None, None) => viewport,
+    };
+    (w > 0 && h > 0)
+        .then_some((w, h))
+        .ok_or("dimensions must be positive")
+}
+
+#[test]
+fn resolves_physical_pixel_dimensions() {
+    let viewport = (800, 600);
+    assert_eq!(resolve_pixel_dimensions(viewport, None, None), Ok(viewport));
+    assert_eq!(
+        resolve_pixel_dimensions(viewport, Some(1600), None),
+        Ok((1600, 1200))
+    );
+    assert_eq!(
+        resolve_pixel_dimensions(viewport, None, Some(300)),
+        Ok((400, 300))
+    );
+    assert_eq!(
+        resolve_pixel_dimensions((0, 0), Some(801), Some(509)),
+        Ok((801, 509))
+    );
+    assert_eq!(resolve_pixel_dimensions((1, 9), None, Some(1)), Ok((1, 1)));
+    assert!(resolve_pixel_dimensions(viewport, Some(0), None).is_err());
+    assert!(resolve_pixel_dimensions((0, 9), Some(1), None).is_err());
+    assert!(resolve_pixel_dimensions((1, 10), Some(u32::MAX), None).is_err());
+}
+
 /// Headless-renderable target. The host owns the GPU resources and
 /// implements `capture_png` however it wishes.
 pub trait CaptureRenderer {
-    /// Shared device, exposed for commands that need raw GPU handles.
-    fn gpu_device(&self) -> &Arc<wgpu::Device>;
-    /// Shared queue, exposed for commands that need raw GPU handles.
-    fn gpu_queue(&self) -> &Arc<wgpu::Queue>;
+    /// Dimensions in physical pixels when the target owns its viewport size.
+    /// Window-backed targets use the dimensions supplied by the frontend.
+    fn viewport_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Resize a target-owned viewport without allocating capture resources.
+    fn set_viewport_size(&mut self, _width: u32, _height: u32) {}
+
+    /// Borrow an already initialized GPU without starting one during command or plugin polling.
+    fn gpu_handles(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
+        None
+    }
 
     /// Render the current scene state into a PNG file. Width/height come
     /// from the caller (defaults from the viewport when unset upstream).

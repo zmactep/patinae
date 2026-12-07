@@ -1781,26 +1781,6 @@ fn save_to(
 /// Save current view as PNG image
 struct PngCommand;
 
-fn png_dimension(
-    args: &ParsedCommand,
-    position: usize,
-    name: &str,
-) -> Result<Option<u32>, CmdError> {
-    let Some(value) = args.arg(position, name).filter(|v| v.is_some()) else {
-        return Ok(None);
-    };
-    value
-        .as_float()
-        .filter(|v| v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(v))
-        .map(|v| Some(v as u32))
-        .ok_or_else(|| {
-            CmdError::invalid_argument(
-                name,
-                format!("expected a positive integer pixel count, got {value}"),
-            )
-        })
-}
-
 impl Command for PngCommand {
     fn name(&self) -> &str {
         "png"
@@ -1845,8 +1825,8 @@ impl Command for PngCommand {
             .str_arg(0, "filename")
             .ok_or_else(|| CmdError::missing_argument("filename".to_string()))?;
 
-        let width = png_dimension(args, 1, "width")?;
-        let height = png_dimension(args, 2, "height")?;
+        let width = args.pixel_dimension(1, "width")?;
+        let height = args.pixel_dimension(2, "height")?;
 
         // Get dpi (optional, not yet used)
         let _dpi = args.float_arg(3, "dpi");

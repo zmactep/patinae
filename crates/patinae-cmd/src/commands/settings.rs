@@ -106,17 +106,8 @@ fn apply_side_effects_from_slice<'v, 'r>(
                 }
             }
             SideEffectCategory::ColorRebuild => {
-                let names: Vec<_> = ctx
-                    .viewer
-                    .objects()
-                    .names()
-                    .map(|s| s.to_string())
-                    .collect();
-                for obj_name in names {
-                    if let Some(mol) = ctx.viewer.objects_mut().get_molecule_mut(&obj_name) {
-                        mol.invalidate(DirtyFlags::COLOR);
-                    }
-                }
+                ctx.viewer.session_mut().refresh_theme();
+                ctx.viewer.objects_mut().invalidate_molecule_colors();
             }
             SideEffectCategory::SurfaceTransparency => {
                 let names: Vec<_> = ctx

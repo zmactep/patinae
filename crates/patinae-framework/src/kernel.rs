@@ -785,19 +785,7 @@ impl AppKernel {
 
     /// Update camera aspect ratio for the given viewport dimensions.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        self.session.camera.set_aspect(w as f32 / h as f32);
-    }
-
-    /// Sync viewport background color from the theme.
-    ///
-    /// Only applies if the user hasn't explicitly set a background color
-    /// via the `bg_color` command.
-    pub fn sync_clear_color(&mut self, theme_bg: [f32; 3]) {
-        if !self.session.clear_color_set {
-            self.session.clear_color = theme_bg;
-        }
+        self.session.camera.resize_viewport(width, height);
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -1787,22 +1775,6 @@ mod tests {
         assert!(!unhandled
             .iter()
             .any(|msg| matches!(msg, AppMessage::RecordRecentFile { .. })));
-    }
-
-    #[test]
-    fn sync_clear_color_respects_explicit_set() {
-        let mut kernel = AppKernel::new();
-        kernel.session.clear_color_set = true;
-        kernel.session.clear_color = [1.0, 0.0, 0.0];
-        kernel.sync_clear_color([0.0, 0.0, 0.0]);
-        assert_eq!(kernel.session.clear_color, [1.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn sync_clear_color_applies_when_not_set() {
-        let mut kernel = AppKernel::new();
-        kernel.sync_clear_color([0.1, 0.2, 0.3]);
-        assert_eq!(kernel.session.clear_color, [0.1, 0.2, 0.3]);
     }
 
     #[test]

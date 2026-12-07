@@ -3,6 +3,7 @@
 //! Provides storage and rendering of volumetric density data
 //! with isomesh and isosurface visualization.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lin_alg::f32::Vec3;
@@ -102,8 +103,7 @@ pub struct MapObject {
     carve_positions: Option<Vec<[f32; 3]>>,
     /// Per-object settings overrides
     overrides: Option<ObjectOverrides>,
-    /// Whether the cached data needs rebuilding (consumed by patinae-render
-    /// when its map mesh path is implemented).
+    /// Whether geometry or material has changed since renderer synchronization.
     dirty: bool,
     /// Revision bumped when contour geometry inputs change.
     geometry_revision: u64,
@@ -111,42 +111,24 @@ pub struct MapObject {
     material_revision: u64,
 }
 
+/// A restored map can have the same render ID as an older map. Geometry
+/// revisions must distinguish both objects across their entire lifetimes.
+fn next_geometry_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl MapObject {
     /// Create a new map object from grid data
     pub fn new(name: &str, grid: Grid3D) -> Self {
-        Self {
-            name: name.to_string(),
-            state: ObjectState::default(),
-            states: vec![MapData::new(grid)],
-            current_state: 0,
-            level: 1.0,
-            display_mode: MapDisplayMode::default(),
-            mesh_color: [0.0, 0.5, 1.0, 1.0], // Blue
-            carve_radius: 0.0,
-            carve_positions: None,
-            overrides: None,
-            dirty: true,
-            geometry_revision: 1,
-            material_revision: 1,
-        }
+        Self::from_map_data(name, MapData::new(grid))
     }
 
     /// Create a map object with map data
     pub fn from_map_data(name: &str, data: MapData) -> Self {
         Self {
-            name: name.to_string(),
-            state: ObjectState::default(),
             states: vec![data],
-            current_state: 0,
-            level: 1.0,
-            display_mode: MapDisplayMode::default(),
-            mesh_color: [0.0, 0.5, 1.0, 1.0],
-            carve_radius: 0.0,
-            carve_positions: None,
-            overrides: None,
-            dirty: true,
-            geometry_revision: 1,
-            material_revision: 1,
+            ..Self::empty(name)
         }
     }
 
@@ -164,7 +146,7 @@ impl MapObject {
             carve_positions: None,
             overrides: None,
             dirty: true,
-            geometry_revision: 1,
+            geometry_revision: next_geometry_revision(),
             material_revision: 1,
         }
     }
@@ -319,7 +301,7 @@ impl MapObject {
 
     /// Mark contour geometry as dirty.
     pub fn invalidate_geometry(&mut self) {
-        self.geometry_revision = self.geometry_revision.wrapping_add(1).max(1);
+        self.geometry_revision = next_geometry_revision();
         self.dirty = true;
     }
 
@@ -334,7 +316,7 @@ impl MapObject {
         self.dirty = false;
     }
 
-    /// Get the current geometry revision.
+    /// Contour cache token, unique across map objects and their geometry edits.
     pub fn geometry_revision(&self) -> u64 {
         self.geometry_revision
     }
@@ -427,6 +409,40 @@ impl Object for MapObject {
     fn set_name(&mut self, name: String) {
         self.name = name;
     }
+}
+
+#[test]
+fn replacing_a_session_refreshes_the_contour_for_a_restored_render_id() {
+    use crate::{ObjectRegistry, Session};
+
+    let restored = |peak: usize| {
+        let mut values = vec![0.0; 8];
+        values[peak] = 2.0;
+        let mut map = MapObject::new(
+            "density",
+            Grid3D::from_dims([0.0; 3], [1.0; 3], [1; 3], values),
+        );
+        map.set_display_mode(MapDisplayMode::Isosurface);
+        let mut objects = ObjectRegistry::new();
+        objects.add(map);
+        let mut session = Session::new();
+        session.registry = ObjectRegistry::from_snapshot(objects.to_snapshot());
+        session
+    };
+
+    let mut scene = Session::new();
+    scene.replace_contents(restored(0));
+    let render_id = scene.registry.render_id("density").unwrap();
+    let revision = scene
+        .registry
+        .get_map("density")
+        .unwrap()
+        .geometry_revision();
+    scene.replace_contents(restored(7));
+    assert_eq!(scene.registry.render_id("density"), Some(render_id));
+    let replacement = scene.registry.get_map("density").unwrap();
+    assert_eq!(replacement.grid().unwrap().values[7], 2.0);
+    assert_ne!(replacement.geometry_revision(), revision);
 }
 
 #[cfg(test)]

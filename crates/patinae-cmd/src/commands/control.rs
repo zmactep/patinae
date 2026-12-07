@@ -151,6 +151,7 @@ impl Command for ReinitializeCommand {
             }
             "settings" => {
                 *ctx.viewer.settings_mut() = patinae_settings::Settings::default();
+                ctx.viewer.session_mut().refresh_theme();
                 ctx.viewer.reconcile_recent_atoms();
             }
             "objects" => {

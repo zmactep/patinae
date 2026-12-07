@@ -33,27 +33,6 @@ impl PendingCapture {
     }
 }
 
-fn dimensions(
-    live: (u32, u32),
-    width: Option<u32>,
-    height: Option<u32>,
-) -> Result<(u32, u32), String> {
-    if width == Some(0) || height == Some(0) {
-        return Err("PNG dimensions must be positive".into());
-    }
-    let scaled = |specified, numerator, denominator| {
-        let value = (u64::from(specified) * u64::from(numerator) + u64::from(denominator) / 2)
-            / u64::from(denominator);
-        u32::try_from(value.max(1)).map_err(|_| "PNG dimensions exceed the pixel range".to_owned())
-    };
-    match (width, height) {
-        (Some(w), Some(h)) => Ok((w, h)),
-        (Some(w), None) => Ok((w, scaled(w, live.1, live.0)?)),
-        (None, Some(h)) => Ok((scaled(h, live.0, live.1)?, h)),
-        (None, None) => Ok(live),
-    }
-}
-
 /// Submit the capture before restoring live uniforms or yielding to JavaScript.
 pub(crate) fn begin(
     gpu: &mut GpuState,
@@ -64,7 +43,8 @@ pub(crate) fn begin(
     transparent: Option<bool>,
 ) -> Result<PendingCapture, String> {
     let live = (gpu.surface_config.width, gpu.surface_config.height);
-    let (width, height) = dimensions(live, width, height)?;
+    let (width, height) = patinae_scene::resolve_pixel_dimensions(live, width, height)
+        .map_err(|error| format!("PNG {error}"))?;
     let opaque = transparent.map_or(session.settings.ui.opaque_background, |value| !value);
     let device = gpu.state.ctx.device.clone();
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -105,21 +85,4 @@ pub(crate) fn begin(
         view_proj: frame.view_proj,
         mapped,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_physical_pixel_dimensions() {
-        let live = (800, 600);
-        assert_eq!(dimensions(live, None, None), Ok(live));
-        assert_eq!(dimensions(live, Some(1600), None), Ok((1600, 1200)));
-        assert_eq!(dimensions(live, None, Some(300)), Ok((400, 300)));
-        assert_eq!(dimensions(live, Some(801), Some(509)), Ok((801, 509)));
-        assert_eq!(dimensions((1, 9), None, Some(1)), Ok((1, 1)));
-        assert!(dimensions(live, Some(0), None).is_err());
-        assert!(dimensions((1, 10), Some(u32::MAX), None).is_err());
-    }
 }

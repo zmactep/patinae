@@ -257,7 +257,7 @@ pub trait ViewerLike {
 
     /// Reset the camera to default view
     fn reset_view(&mut self) {
-        *self.camera_mut() = Camera::new();
+        self.camera_mut().reset_pose();
         self.set_viewport_image_internal(None);
         let options = MeasurementResolveOptions::from_settings(&self.settings().measurement);
         if let Some((min, max)) = self.objects().extent_with_options(options) {
@@ -289,7 +289,7 @@ pub trait ViewerLike {
 
     /// Register or update a named color, returning its palette index.
     fn set_named_color(&mut self, name: &str, color: patinae_color::Color) -> u32 {
-        self.named_palette_mut().set(name, color)
+        self.session_mut().set_named_color(name, color)
     }
 
     /// Set the background color

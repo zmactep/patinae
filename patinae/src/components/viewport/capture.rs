@@ -3,12 +3,8 @@
 use super::*;
 
 impl CaptureRenderer for ViewportRenderer {
-    fn gpu_device(&self) -> &Arc<wgpu::Device> {
-        &self.state.ctx.device
-    }
-
-    fn gpu_queue(&self) -> &Arc<wgpu::Queue> {
-        &self.state.ctx.queue
+    fn gpu_handles(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
+        Some((&self.state.ctx.device, &self.state.ctx.queue))
     }
 
     fn capture_png(
@@ -34,6 +30,7 @@ impl CaptureRenderer for ViewportRenderer {
         }
         crate::raster::capture_png(
             &mut self.state,
+            &self.wgpu_errors,
             path,
             width,
             height,

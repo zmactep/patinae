@@ -90,7 +90,7 @@ pub use pick::{
 };
 #[doc(inline)]
 pub use recent_atoms::{RecentAtomId, RecentAtomRow, RecentAtoms};
-pub use render_target::CaptureRenderer;
+pub use render_target::{resolve_pixel_dimensions, CaptureRenderer};
 pub use scene::{Scene, SceneManager, SceneObjectData, ScenePerAtomData, SceneStoreMask};
 pub use selection::{SelectionEntry, SelectionManager};
 pub use session::{AnimationUpdate, HoverTarget, MovieStateSnapshot, MutationStamp, Session};

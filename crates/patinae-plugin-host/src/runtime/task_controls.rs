@@ -494,14 +494,6 @@ mod tasks {
     }
 
     impl patinae_scene::CaptureRenderer for RecordingRenderer {
-        fn gpu_device(&self) -> &std::sync::Arc<wgpu::Device> {
-            panic!("PNG routing does not require a GPU device")
-        }
-
-        fn gpu_queue(&self) -> &std::sync::Arc<wgpu::Queue> {
-            panic!("PNG routing does not require a GPU queue")
-        }
-
         fn capture_png(
             &mut self,
             path: &std::path::Path,

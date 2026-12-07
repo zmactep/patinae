@@ -894,6 +894,15 @@ impl ObjectRegistry {
         }
     }
 
+    /// Refresh the renderer's color lookup after a shared color definition changes.
+    pub fn invalidate_molecule_colors(&mut self) {
+        for object in self.objects.values_mut() {
+            if let Some(molecule) = Self::object_as_mut::<MoleculeObject>(object.as_mut()) {
+                molecule.invalidate(DirtyFlags::COLOR);
+            }
+        }
+    }
+
     /// Clear pending dirty flags on every molecule object.
     /// patinae-render tracks dirty per-rep internally; this clears the
     /// host-side flag set by commands so the scene model doesn't perpetually

@@ -39,6 +39,8 @@ fn native_plugin_discovery(
         .as_ref()
         .map(|config| config.theme)
         .unwrap_or_default();
+    // Native hosts without a system appearance notification start with dark.
+    kernel.session.sync_theme(true);
     discovery.with_config(config)
 }
 

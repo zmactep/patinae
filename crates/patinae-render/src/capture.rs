@@ -25,6 +25,19 @@ pub fn capture_png(
     frame_uniforms: &FrameUniforms,
     input: &RenderInput,
 ) -> Result<(), CaptureError> {
+    capture_image(state, width, height, frame_uniforms, input)?
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| CaptureError::Image(format!("PNG encode failed: {e}")))
+}
+
+/// Render and read back a straight-alpha image without opening an output file.
+pub fn capture_image(
+    state: &mut RenderState,
+    width: u32,
+    height: u32,
+    frame_uniforms: &FrameUniforms,
+    input: &RenderInput,
+) -> Result<image::RgbaImage, CaptureError> {
     let width = width.max(1);
     let height = height.max(1);
     state
@@ -33,13 +46,9 @@ pub fn capture_png(
     let readback = state.submit_capture((width, height), *frame_uniforms, state.clear_color())?;
     readback.map_blocking(&state.ctx.device)?;
     let tightly_packed = readback.take_mapped_straight_rgba()?;
-    let buffer = image::RgbaImage::from_raw(width, height, tightly_packed).ok_or(
-        CaptureError::Image("RgbaImage::from_raw size mismatch".into()),
-    )?;
-    buffer
-        .save_with_format(path, image::ImageFormat::Png)
-        .map_err(|e| CaptureError::Image(format!("PNG encode failed: {e}")))?;
-    Ok(())
+    image::RgbaImage::from_raw(width, height, tightly_packed).ok_or(CaptureError::Image(
+        "RgbaImage::from_raw size mismatch".into(),
+    ))
 }
 
 /// Render `input` headlessly and return tightly packed premultiplied RGBA8 bytes.

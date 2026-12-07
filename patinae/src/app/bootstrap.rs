@@ -223,20 +223,6 @@ pub(super) fn startup_renderer_error_message(reason: &str) -> String {
     )
 }
 
-#[cfg(any(not(target_os = "windows"), test))]
-pub(super) fn no_hardware_wgpu_adapter_error(
-    backends: slint::wgpu_30::wgpu::Backends,
-    selected_cpu_adapter: Option<&slint::wgpu_30::wgpu::AdapterInfo>,
-) -> std::io::Error {
-    let selected = selected_cpu_adapter
-        .map(|info| format!("; selected adapter was {} ({:?})", info.name, info.backend))
-        .unwrap_or_default();
-    std::io::Error::other(format!(
-        "No hardware-accelerated WGPU adapter is available for {backends:?}{selected}. \
-         CPU/WARP/llvmpipe software rendering is disabled."
-    ))
-}
-
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn cpu_wgpu_adapter_error() -> std::io::Error {
     std::io::Error::other(

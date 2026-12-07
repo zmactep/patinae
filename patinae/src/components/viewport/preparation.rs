@@ -58,78 +58,11 @@ impl ViewportRenderer {
             device_name: adapter_info.name.clone(),
             backend: format!("{:?}", adapter_info.backend),
         });
-        let memory_policy = crate::gpu_startup::memory_policy(
-            &adapter_info,
-            &device.limits(),
-            patinae_render::device_memory_budget(&device),
-            "created-device",
-        );
-        log::info!(
-            "render memory profile: profile={} allocation_budget={:?} handoff_ring={}",
-            memory_policy.profile,
-            memory_policy.budget_bytes,
-            memory_policy.frame_targets.viewport_handoff_ring
-        );
-        log_wgpu_device_diagnostics(&device);
-        let wgpu_errors = install_wgpu_error_handlers(&device);
-
-        let config = RenderConfig {
-            memory: memory_policy,
-            ..Default::default()
-        };
-        let state = RenderState::prepare_with_config(
-            Arc::new(device),
-            Arc::new(queue),
-            VIEWPORT_FORMAT,
-            (1, 1),
-            config,
-        );
+        let raster = crate::raster::PreparedRaster::new(device, queue, None);
         log::info!(
             "Viewport preparation: {:.3} ms",
             started.elapsed().as_secs_f64() * 1000.0
         );
-        PreparedViewport {
-            state,
-            config,
-            wgpu_errors,
-            info,
-        }
+        PreparedViewport { raster, info }
     }
-}
-pub(super) fn log_wgpu_device_diagnostics(device: &wgpu::Device) {
-    let limits = device.limits();
-    let features = device.features();
-    log::info!(
-        "wgpu device limits: max_storage_buffer_binding_size={} max_buffer_size={} \
-         max_compute_workgroups_per_dimension={} max_texture_dimension_2d={}",
-        limits.max_storage_buffer_binding_size,
-        limits.max_buffer_size,
-        limits.max_compute_workgroups_per_dimension,
-        limits.max_texture_dimension_2d,
-    );
-    log::info!(
-        "wgpu device features: buffer_binding_array={} storage_resource_binding_array={} timestamp_query={}",
-        features.contains(wgpu::Features::BUFFER_BINDING_ARRAY),
-        features.contains(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY),
-        features.contains(wgpu::Features::TIMESTAMP_QUERY),
-    );
-}
-
-pub(super) fn install_wgpu_error_handlers(device: &wgpu::Device) -> WgpuErrorFlags {
-    let flags = WgpuErrorFlags::default();
-    let uncaptured = flags.clone();
-    device.on_uncaptured_error(Arc::new(move |error| {
-        if is_wgpu_oom(&error) {
-            uncaptured.mark_oom();
-            log::warn!("Uncaptured WGPU OOM: {error}");
-        } else {
-            log::error!("Uncaptured WGPU error: {error}");
-        }
-    }));
-    let lost = flags.clone();
-    device.set_device_lost_callback(move |reason, message| {
-        lost.mark_device_lost();
-        log::error!("WGPU device lost: {reason:?}: {message}");
-    });
-    flags
 }
