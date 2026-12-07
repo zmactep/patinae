@@ -134,8 +134,10 @@ fn gpu_scene_resource_limit_stops_upload_and_recovers_after_scene_shrinks() {
     assert!(renderer.sync(&input).is_err());
     assert!(renderer.take_memory_warnings().is_empty());
     assert!(renderer.pick(0, 0).is_none());
-    assert!(renderer.render_artifact_snapshot(&input).is_err());
     let uniforms = renderer.uniforms;
+    assert!(renderer
+        .render_artifact_snapshot(&input, &uniforms)
+        .is_err());
     assert!(capture_rgba(&mut renderer, 16, 16, &uniforms, &input).is_err());
     // No dirty flags are required to recover after shrinking the failed object
     // under the same id, or after replacing it with a different object.

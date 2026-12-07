@@ -168,17 +168,27 @@ impl RenderState {
     ) -> u64 {
         #[cfg(feature = "stats")]
         self.stats.mark_record_start();
-        let hash = hash_view_proj(&uniforms.view_proj);
         if purpose == FramePurpose::Viewport {
             self.poll_viewport_lod();
         }
-        let compute_rebuilt = self.record_pending_compute_builds(encoder);
-        self.prepare_instance_draws(encoder);
-        self.dispatch_cull(encoder, uniforms, hash, compute_rebuilt);
+        let hash = self.prepare_visible_geometry(encoder, uniforms);
         if purpose == FramePurpose::Viewport {
             self.record_viewport_lod_readbacks(encoder);
         }
         self.record_shadow_pass(encoder, uniforms);
+        hash
+    }
+
+    /// Record the geometry builds and visibility counts consumed by draws, picks and snapshots.
+    pub(super) fn prepare_visible_geometry(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &crate::FrameUniforms,
+    ) -> u64 {
+        let hash = hash_view_proj(&uniforms.view_proj);
+        let rebuilt = self.record_pending_compute_builds(encoder);
+        self.prepare_instance_draws(encoder);
+        self.dispatch_cull(encoder, uniforms, hash, rebuilt);
         hash
     }
 

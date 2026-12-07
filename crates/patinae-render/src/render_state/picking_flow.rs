@@ -1,4 +1,3 @@
-use super::math::hash_view_proj;
 use super::picking_budget::{plan_picking_budget, uses_lazy_manual_picking};
 use super::state::PickingTextureSource;
 use super::state::RepPickingState;
@@ -531,11 +530,8 @@ impl RenderState {
     }
 
     fn refresh_picking_for_pick(&mut self, encoder: &mut wgpu::CommandEncoder, x: u32, y: u32) {
-        let view_proj_hash = hash_view_proj(&self.uniforms.view_proj);
-        let rebuilt = self.record_pending_compute_builds(encoder);
-        self.prepare_instance_draws(encoder);
         let uniforms = self.uniforms;
-        self.dispatch_cull(encoder, &uniforms, view_proj_hash, rebuilt);
+        let view_proj_hash = self.prepare_visible_geometry(encoder, &uniforms);
         let camera_changed = view_proj_hash != self.picking.last_view_proj_hash;
         let (width, height) = self.targets.picking_dims();
         let region = PickRegion::around(x, y, width, height);

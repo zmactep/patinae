@@ -161,13 +161,13 @@ impl ViewportRenderer {
     pub(super) fn drop_transient_resources(&mut self) {
         self.pending_hover = None;
         self.last_hover_submit = None;
-        self.viewport_gpu_image = None;
+        self.viewport_gpu_image.clear();
         self.color_textures.clear();
         self.color_textures_next = 0;
     }
 
     pub(crate) fn clear_viewport_gpu_image(&mut self) -> bool {
-        self.viewport_gpu_image.take().is_some()
+        self.viewport_gpu_image.clear()
     }
 
     pub(crate) fn invalidate_live_textures(&mut self) {

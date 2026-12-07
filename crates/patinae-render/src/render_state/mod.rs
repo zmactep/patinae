@@ -331,7 +331,7 @@ mod memory_render_parity {
                     canonical_geometry(&actual_export),
                     canonical_geometry(&expected_export)
                 );
-                state.render_artifact_snapshot(&input).unwrap();
+                state.render_artifact_snapshot(&input, &uniforms).unwrap();
                 state
                     .for_each_trace_geometry_chunk(&input, &options, &mut |_| Ok(()))
                     .unwrap();

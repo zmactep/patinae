@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::{
-    is_wgpu_oom, render_memory_policy_from_settings, PreparedRenderState, RenderConfig,
-    RenderInput, RenderMemoryPolicy, RenderState, SceneLod,
+    copy_rgba_buffer_to_viewport_texture, is_wgpu_oom, render_memory_policy_from_settings,
+    GpuViewportImage, PreparedRenderState, RenderArtifactSnapshot, RenderConfig, RenderInput,
+    RenderMemoryPolicy, RenderState, SceneLod,
 };
 use patinae_scene::bridge::{
     configure_frame_effects, frame_uniforms_from_camera, visit_render_scene_deferred,
@@ -68,21 +69,67 @@ pub(crate) fn capture_png(
     };
 
     let device = state.ctx.device.clone();
-    let image = checked_gpu(&device, || {
+    let image = errors.checked(&device, || {
         configure_frame_effects(state, settings, named);
         state.set_clear_color(clear_color, settings.ui.opaque_background);
         patinae_render::capture::capture_image(state, width, height, &frame, &input)
-    })
-    .map_err(|error| {
-        if is_wgpu_oom(&error) {
-            errors.mark_oom();
-        }
-        ViewerError::capture_error(error.to_string())
-    })?
-    .map_err(|error| ViewerError::capture_error(error.to_string()))?;
-    errors.check_capture()?;
+    })?;
     publish_png(path, &image)
         .map_err(|error| ViewerError::capture_error(format!("PNG {}: {error}", path.display())))?;
+    drop(object_inputs);
+    registry.clear_all_dirty_objects();
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_render_artifacts(
+    state: &mut RenderState,
+    errors: &WgpuErrorFlags,
+    frame: &patinae_render::FrameUniforms,
+    registry: &mut ObjectRegistry,
+    settings: &Settings,
+    named: &NamedPalette,
+    themed: &ThemedPalette,
+    visitor: &mut dyn FnMut(RenderArtifactSnapshot<'_>) -> Result<(), String>,
+) -> Result<(), ViewerError> {
+    let markers = ResolvedSceneMarkers::default();
+    let mut object_inputs = Vec::new();
+    let mut map_inputs = Vec::new();
+    visit_render_scene_deferred(
+        registry,
+        settings,
+        named,
+        themed,
+        &markers,
+        &mut |_name, obj| object_inputs.push(obj),
+        &mut |_name, map| map_inputs.push(map),
+    );
+
+    let resolved = ResolvedSettings::resolve(settings, None);
+    let lod = object_inputs
+        .first()
+        .map(|o| o.lod)
+        .unwrap_or(SceneLod::Auto);
+    let input = RenderInput {
+        objects: &object_inputs,
+        maps: &map_inputs,
+        strokes: &[],
+        settings: &resolved,
+        lod,
+    };
+
+    if object_inputs
+        .iter()
+        .any(|object| object.instances.is_some())
+    {
+        return Err(ViewerError::capture_error(
+            "Render artifact export requires explicit objects; run materialize first",
+        ));
+    }
+    let device = state.ctx.device.clone();
+    let snapshot = errors.checked(&device, || state.render_artifact_snapshot(&input, frame))?;
+    visitor(snapshot).map_err(ViewerError::capture_error)?;
     drop(object_inputs);
     registry.clear_all_dirty_objects();
 
@@ -104,6 +151,63 @@ pub(crate) fn checked_gpu<T>(
     match oom.or(internal).or(validation) {
         Some(error) => Err(error),
         None => Ok(result),
+    }
+}
+
+/// The last completed image supplied to a native viewport.
+#[derive(Default)]
+pub(crate) struct StoredViewportImage(Option<GpuViewportImage>);
+
+impl StoredViewportImage {
+    pub(crate) fn as_ref(&self) -> Option<&GpuViewportImage> {
+        self.0.as_ref()
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        state: &RenderState,
+        errors: &WgpuErrorFlags,
+        buffer: &wgpu::Buffer,
+        buffer_size: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), ViewerError> {
+        let ctx = &state.ctx;
+        let image = errors.checked(&ctx.device, || {
+            copy_rgba_buffer_to_viewport_texture(
+                &ctx.device,
+                &ctx.queue,
+                buffer,
+                buffer_size,
+                width,
+                height,
+            )
+        })?;
+        self.0 = Some(image);
+        Ok(())
+    }
+
+    pub(crate) fn save(
+        &self,
+        state: &RenderState,
+        errors: &WgpuErrorFlags,
+        path: &Path,
+    ) -> Result<Option<(u32, u32)>, ViewerError> {
+        let Some(image) = &self.0 else {
+            return Ok(None);
+        };
+        let ctx = &state.ctx;
+        let rgba = errors.checked(&ctx.device, || image.read_rgba(&ctx.device, &ctx.queue))?;
+        let pixels = image::RgbaImage::from_raw(image.width, image.height, rgba)
+            .ok_or_else(|| ViewerError::capture_error("Invalid viewport image size"))?;
+        publish_png(path, &pixels).map_err(|error| {
+            ViewerError::capture_error(format!("PNG {}: {error}", path.display()))
+        })?;
+        Ok(Some(pixels.dimensions()))
     }
 }
 
@@ -199,6 +303,22 @@ impl Default for WgpuErrorFlags {
 }
 
 impl WgpuErrorFlags {
+    fn checked<T, E: std::fmt::Display>(
+        &self,
+        device: &wgpu::Device,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, ViewerError> {
+        self.check_capture()?;
+        let result = checked_gpu(device, work).map_err(|error| {
+            if is_wgpu_oom(&error) {
+                self.mark_oom();
+            }
+            ViewerError::capture_error(error.to_string())
+        })?;
+        self.check_capture()?;
+        result.map_err(|error| ViewerError::capture_error(error.to_string()))
+    }
+
     /// Observe asynchronous device errors without consuming the viewport's recovery signal.
     pub(crate) fn check_capture(&self) -> Result<(), ViewerError> {
         if self.device_lost.load(Ordering::Relaxed) {

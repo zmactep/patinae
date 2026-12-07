@@ -82,6 +82,16 @@ pub trait CaptureRenderer {
     /// Resize a target-owned viewport without allocating capture resources.
     fn set_viewport_size(&mut self, _width: u32, _height: u32) {}
 
+    /// Make this target's GPU device and queue available to a command.
+    ///
+    /// # Errors
+    /// Returns an error when the target cannot supply GPU handles.
+    fn ensure_gpu(&mut self, _settings: &Settings) -> Result<(), ViewerError> {
+        self.gpu_handles().map(|_| ()).ok_or_else(|| {
+            ViewerError::gpu_init_failed("render target has no GPU device and queue")
+        })
+    }
+
     /// Borrow an already initialized GPU without starting one during command or plugin polling.
     fn gpu_handles(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
         None
@@ -210,23 +220,14 @@ pub trait CaptureRenderer {
     #[allow(clippy::too_many_arguments)]
     fn visit_render_artifacts(
         &mut self,
-        camera: &mut Camera,
+        frame: &patinae_render::FrameUniforms,
         registry: &mut ObjectRegistry,
         settings: &Settings,
         named: &NamedPalette,
         themed: &ThemedPalette,
-        clear_color: [f32; 3],
         visitor: &mut dyn FnMut(RenderArtifactSnapshot<'_>) -> Result<(), String>,
     ) -> Result<(), ViewerError> {
-        let _ = (
-            camera,
-            registry,
-            settings,
-            named,
-            themed,
-            clear_color,
-            visitor,
-        );
+        let _ = (frame, registry, settings, named, themed, visitor);
         Err(ViewerError::capture_error(
             "Render artifact snapshot not supported by this renderer",
         ))

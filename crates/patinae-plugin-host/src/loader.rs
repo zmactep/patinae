@@ -1434,9 +1434,16 @@ impl Command for AbiCommandProxy {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let input =
-            command_runtime_input_from_context(ctx, args, self.command.runtime_requirements)
-                .map_err(|error| CmdError::execution(format!("plugin command input: {error}")))?;
+        let requirements = self.command.runtime_requirements;
+        if requirements.contains(CommandRuntimeRequirements::GPU_COMMANDS)
+            || requirements.contains(CommandRuntimeRequirements::RENDER_ARTIFACTS)
+        {
+            ctx.viewer
+                .prepare_gpu_runtime()
+                .map_err(CmdError::execution)?;
+        }
+        let input = command_runtime_input_from_context(ctx, args, requirements)
+            .map_err(|error| CmdError::execution(format!("plugin command input: {error}")))?;
         let execute = self
             .command
             .vtable
@@ -1445,7 +1452,7 @@ impl Command for AbiCommandProxy {
         let mut output: WireCommandOutput = {
             let mut runtime_state = HostCommandRuntimeState::with_cache(
                 ctx.viewer,
-                self.command.runtime_requirements,
+                requirements,
                 self.gpu_cache.clone(),
             );
             invoke_runtime("command execute", &input.input, |slice, sink, user_data| {
@@ -1469,7 +1476,7 @@ impl Command for AbiCommandProxy {
                 request.executor = self.task_owner.clone();
             }
         }
-        apply_command_output(ctx, output, self.command.runtime_requirements)
+        apply_command_output(ctx, output, requirements)
     }
 
     fn description(&self) -> &str {
@@ -1509,6 +1516,124 @@ impl Drop for AbiCommandProxy {
     fn drop(&mut self) {
         destroy_command_handle(self.command.handle, self.command.vtable);
     }
+}
+
+#[test]
+fn abi_commands_prepare_the_gpu_only_for_declared_gpu_requirements() {
+    use patinae_framework::kernel::AppKernel;
+    use patinae_plugin::registrar::PluginRegistrar;
+    use patinae_scene::{
+        Camera, CaptureRenderer, NamedPalette, ObjectRegistry, ThemedPalette, ViewerError,
+    };
+    use patinae_settings::Settings;
+
+    static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+    struct ProbeCommand(&'static str, CommandRuntimeRequirements);
+
+    impl Command for ProbeCommand {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn runtime_requirements(&self) -> CommandRuntimeRequirements {
+            self.1
+        }
+
+        fn execute<'v, 'r>(
+            &self,
+            _ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
+            _args: &ParsedCommand,
+        ) -> CmdResult {
+            CALLBACKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    unsafe extern "C" fn register(
+        handle: HostRegistrarHandle,
+        callbacks: *const HostCallbacks,
+    ) -> AbiStatus {
+        // SAFETY: The host provides both arguments for the duration of registration.
+        let Ok(mut registrar) = (unsafe { PluginRegistrar::from_abi(handle, callbacks) }) else {
+            return AbiStatus::INVALID;
+        };
+        registrar.set_metadata(PluginMetadata::new("probe", "1", "GPU preparation probe"));
+        let gpu = CommandRuntimeRequirements::GPU_COMMANDS;
+        let artifacts = CommandRuntimeRequirements::RENDER_ARTIFACTS;
+        for (name, requirements) in [
+            ("probe_cpu", CommandRuntimeRequirements::NONE),
+            ("probe_gpu", gpu),
+            ("probe_artifacts", artifacts),
+            ("probe_both", gpu.union(artifacts)),
+        ] {
+            registrar.register_command(ProbeCommand(name, requirements));
+        }
+        registrar.finish()
+    }
+
+    #[derive(Default)]
+    struct Target {
+        prepares: usize,
+        fail: bool,
+    }
+
+    impl CaptureRenderer for Target {
+        fn ensure_gpu(&mut self, _settings: &Settings) -> Result<(), ViewerError> {
+            self.prepares += 1;
+            if self.fail {
+                return Err(ViewerError::gpu_init_failed("unavailable probe device"));
+            }
+            Ok(())
+        }
+
+        fn capture_png(
+            &mut self,
+            _: &Path,
+            _: u32,
+            _: u32,
+            _: &mut Camera,
+            _: &mut ObjectRegistry,
+            _: &Settings,
+            _: &NamedPalette,
+            _: &ThemedPalette,
+            _: [f32; 3],
+        ) -> Result<(), ViewerError> {
+            unreachable!("the command never requests a PNG")
+        }
+    }
+
+    let mut kernel = AppKernel::new();
+    let mut host = PluginHost::new();
+    let declaration = PluginDeclaration {
+        abi_version: ABI_VERSION,
+        sdk_version: AbiStr::from_static(SDK_VERSION),
+        capabilities: CAPABILITY_REGISTRATION | patinae_plugin::ffi::CAPABILITY_COMMANDS,
+        init: None,
+        register: Some(register),
+    };
+    load_declaration_for_test(&mut host, &mut kernel.executor, declaration).unwrap();
+    let mut target = Target::default();
+    host.poll_session(&mut kernel, Some(&mut target), (1, 1), &mut Vec::new(), &[]);
+    assert_eq!(target.prepares, 0);
+    for (command, expected) in [
+        ("probe_cpu", 0),
+        ("probe_gpu", 1),
+        ("probe_artifacts", 2),
+        ("probe_both", 3),
+    ] {
+        let result = kernel.execute_command_captured(command, false, Some(&mut target), (1, 1));
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        assert_eq!(target.prepares, expected, "{command}");
+    }
+    assert_eq!(CALLBACKS.load(Ordering::Relaxed), 4);
+    target.fail = true;
+    let failed = kernel.execute_command_captured("probe_gpu", false, Some(&mut target), (1, 1));
+    assert!(failed
+        .result
+        .unwrap_err()
+        .to_string()
+        .contains("unavailable probe device"));
+    assert_eq!(CALLBACKS.load(Ordering::Relaxed), 4);
 }
 
 struct AbiPanelProxy {

@@ -51,8 +51,19 @@ impl RenderState {
     pub fn render_artifact_snapshot(
         &mut self,
         input: &RenderInput<'_>,
+        frame: &crate::FrameUniforms,
     ) -> Result<RenderArtifactSnapshot<'_>, crate::BufferSizeError> {
         self.sync(input)?;
+        self.uniforms = *frame;
+        self.ctx.upload_frame(frame);
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("patinae.artifacts.prepare"),
+            });
+        self.prepare_visible_geometry(&mut encoder, frame);
+        self.ctx.queue.submit([encoder.finish()]);
 
         let mut buffers = Vec::new();
         let mut reps = Vec::new();

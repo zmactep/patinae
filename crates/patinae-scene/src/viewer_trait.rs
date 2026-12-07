@@ -680,6 +680,17 @@ pub trait ViewerLike {
     // GPU Access — Optional Overrides
     // =========================================================================
 
+    /// Make the device and queue available for command-scoped GPU work.
+    ///
+    /// # Errors
+    /// Returns an error when the viewer cannot provide a GPU runtime.
+    fn prepare_gpu_runtime(&mut self) -> Result<(), String> {
+        self.gpu_device()
+            .zip(self.gpu_queue())
+            .map(|_| ())
+            .ok_or_else(|| "GPU command runtime is not available".to_string())
+    }
+
     /// Get the wgpu device (if available)
     fn gpu_device(&self) -> Option<&wgpu::Device> {
         None

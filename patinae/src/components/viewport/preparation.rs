@@ -24,7 +24,7 @@ impl ViewportRenderer {
             last_hover_submit: None,
             color_textures: Vec::new(),
             color_textures_next: 0,
-            viewport_gpu_image: None,
+            viewport_gpu_image: Default::default(),
         }
     }
 
