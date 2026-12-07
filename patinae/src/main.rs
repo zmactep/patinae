@@ -15,6 +15,7 @@ mod native_file_actions;
 mod native_file_dialogs;
 use app::native_menu;
 mod plugin_startup;
+mod raster;
 mod recent_files;
 mod recent_thumbnails;
 mod renderer_startup;

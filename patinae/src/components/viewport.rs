@@ -30,9 +30,9 @@ use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, PickHit, Session, V
 use patinae_settings::{ResolvedSettings, Settings};
 
 use patinae_scene::bridge::{
-    configure_frame_effects, frame_uniforms_from_camera, frame_uniforms_from_session, resolve_pick,
+    configure_frame_effects, frame_uniforms_from_session, resolve_pick,
     visit_render_scene_deferred, CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
-    ResolvedSceneMarkers, ResolvedSceneStrokes,
+    ResolvedSceneMarkers,
 };
 
 const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;

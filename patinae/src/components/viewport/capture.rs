@@ -32,53 +32,18 @@ impl CaptureRenderer for ViewportRenderer {
                 "Rendering is blocked after GPU memory exhaustion",
             ));
         }
-        // Build per-atom colours + render objects via the same bridges the
-        // live frame uses, so the captured PNG matches the on-screen scene
-        // (modulo resolution).
-        // Capture path doesn't have access to a `Session`; render with no
-        // markers (selection / hover overlays are interactive UI affordances
-        // and don't belong in offscreen captures).
-        let markers = ResolvedSceneMarkers::default();
-        let mut object_inputs = Vec::new();
-        let mut map_inputs = Vec::new();
-        visit_render_scene_deferred(
+        crate::raster::capture_png(
+            &mut self.state,
+            path,
+            width,
+            height,
+            camera,
             registry,
             settings,
             named,
             themed,
-            &markers,
-            &mut |_name, obj| object_inputs.push(obj),
-            &mut |_name, map| map_inputs.push(map),
-        );
-        let mut resolved_strokes = ResolvedSceneStrokes::default();
-        resolved_strokes.rebuild(registry, settings, named);
-        let stroke_inputs = resolved_strokes.render_inputs();
-
-        let frame = frame_uniforms_from_camera(camera, settings, (width, height), clear_color);
-
-        let resolved = ResolvedSettings::resolve(settings, None);
-        let lod = object_inputs
-            .first()
-            .map(|o| o.lod)
-            .unwrap_or(SceneLod::Auto);
-        let input = RenderInput {
-            objects: &object_inputs,
-            maps: &map_inputs,
-            strokes: &stroke_inputs,
-            settings: &resolved,
-            lod,
-        };
-
-        configure_frame_effects(&mut self.state, settings, named);
-        self.state
-            .set_clear_color(clear_color, settings.ui.opaque_background);
-
-        patinae_render::capture::capture_png(&mut self.state, path, width, height, &frame, &input)
-            .map_err(|e| ViewerError::capture_error(e.to_string()))?;
-        drop(object_inputs);
-        registry.clear_all_dirty_objects();
-
-        Ok(())
+            clear_color,
+        )
     }
 
     fn set_viewport_gpu_image_from_buffer(
