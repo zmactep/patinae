@@ -95,7 +95,7 @@ impl PluginLoadSession {
                 match attached {
                     Ok(name) => {
                         update.changed = true;
-                        log::info!(
+                        log::debug!(
                             "Loaded plugin: {name} ({:.3} ms)",
                             (preparation_time + started.elapsed()).as_secs_f64() * 1000.0
                         );

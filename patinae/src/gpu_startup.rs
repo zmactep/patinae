@@ -27,7 +27,7 @@ pub(crate) fn memory_policy(
         budget,
         override_profile,
     );
-    log::info!(
+    log::debug!(
         "render memory selection: phase={phase} adapter={} backend={:?} profile={} reason={:?} max_buffer_size={} max_storage_buffer_binding_size={} native_headroom={:?}",
         adapter.name, adapter.backend, selection.policy.profile, selection.reason,
         limits.max_buffer_size, limits.max_storage_buffer_binding_size, selection.headroom,
@@ -130,7 +130,7 @@ pub(crate) fn request_device(
     };
     let required_features = optional_device_features() & adapter.features();
     let required_limits = patinae_render::required_device_limits(&adapter_limits)?;
-    log::info!(
+    log::debug!(
         "wgpu limits: adapter max_storage_buffer_binding_size={} max_buffer_size={}; \
          requested max_storage_buffer_binding_size={} max_buffer_size={} \
          max_storage_buffers_per_shader_stage={}",
@@ -140,13 +140,13 @@ pub(crate) fn request_device(
         required_limits.max_buffer_size,
         required_limits.max_storage_buffers_per_shader_stage,
     );
-    log::info!(
+    log::debug!(
         "wgpu optional features: buffer_binding_array={} storage_resource_binding_array={} timestamp_query={}",
         required_features.contains(wgpu::Features::BUFFER_BINDING_ARRAY),
         required_features.contains(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY),
         required_features.contains(wgpu::Features::TIMESTAMP_QUERY),
     );
-    log::info!(
+    log::debug!(
         "render memory profile: profile={} allocation_budget={:?} memory_hints={:?}",
         memory_policy.profile,
         memory_policy.budget_bytes,

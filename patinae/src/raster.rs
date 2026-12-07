@@ -372,7 +372,7 @@ impl PreparedRaster {
         let memory_policy = settings.map_or(auto_memory, |s| {
             render_memory_policy_from_settings(s, auto_memory)
         });
-        log::info!(
+        log::debug!(
             "render memory profile: profile={} allocation_budget={:?} handoff_ring={}",
             memory_policy.profile,
             memory_policy.budget_bytes,
@@ -404,7 +404,7 @@ impl PreparedRaster {
 fn log_wgpu_device_diagnostics(device: &wgpu::Device) {
     let limits = device.limits();
     let features = device.features();
-    log::info!(
+    log::debug!(
         "wgpu device limits: max_storage_buffer_binding_size={} max_buffer_size={} \
          max_compute_workgroups_per_dimension={} max_texture_dimension_2d={}",
         limits.max_storage_buffer_binding_size,
@@ -412,7 +412,7 @@ fn log_wgpu_device_diagnostics(device: &wgpu::Device) {
         limits.max_compute_workgroups_per_dimension,
         limits.max_texture_dimension_2d,
     );
-    log::info!(
+    log::debug!(
         "wgpu device features: buffer_binding_array={} storage_resource_binding_array={} timestamp_query={}",
         features.contains(wgpu::Features::BUFFER_BINDING_ARRAY),
         features.contains(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY),

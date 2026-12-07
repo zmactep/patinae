@@ -198,7 +198,7 @@ pub(super) fn start_display_link_heartbeat(
     match crate::cv_display_link::DisplayLinkHeartbeat::start(window) {
         Ok(link) => {
             *heartbeat.borrow_mut() = Some(link);
-            log::info!("Started macOS CVDisplayLink render heartbeat");
+            log::debug!("Started macOS CVDisplayLink render heartbeat");
         }
         Err(err) => {
             log::warn!("Failed to start macOS CVDisplayLink render heartbeat: {err}");

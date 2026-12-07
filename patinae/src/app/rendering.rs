@@ -43,7 +43,7 @@ impl App {
             vp.set_engine_name(info.backend.into());
         }
 
-        log::info!(
+        log::debug!(
             "Viewport attached: {:.3} ms",
             started.elapsed().as_secs_f64() * 1000.0
         );

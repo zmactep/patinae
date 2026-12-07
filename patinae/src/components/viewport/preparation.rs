@@ -59,7 +59,7 @@ impl ViewportRenderer {
             backend: format!("{:?}", adapter_info.backend),
         });
         let raster = crate::raster::PreparedRaster::new(device, queue, None);
-        log::info!(
+        log::debug!(
             "Viewport preparation: {:.3} ms",
             started.elapsed().as_secs_f64() * 1000.0
         );

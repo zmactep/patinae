@@ -34,7 +34,7 @@ impl PluginStartup {
 
     pub(crate) fn after_frame(&mut self) {
         if matches!(self.stage, Stage::WaitingForFrame) {
-            log::info!(
+            log::debug!(
                 "Startup first frame: {:.3} ms",
                 self.started.elapsed().as_secs_f64() * 1000.0
             );

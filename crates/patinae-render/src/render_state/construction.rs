@@ -100,7 +100,7 @@ impl RenderState {
         let startup_started = web_time::Instant::now();
         let mut stage_started = startup_started;
         let mut report_stage = |name: &str| {
-            log::info!(
+            log::debug!(
                 "Viewport stage {name}: {:.3} ms",
                 stage_started.elapsed().as_secs_f64() * 1000.0
             );
@@ -330,7 +330,7 @@ impl RenderState {
         let stats = FrameStatsCollector::new(&ctx.device, &ctx.queue);
 
         report_stage("postprocessing and bindings");
-        log::info!(
+        log::debug!(
             "Viewport GPU resources total: {:.3} ms",
             startup_started.elapsed().as_secs_f64() * 1000.0
         );
