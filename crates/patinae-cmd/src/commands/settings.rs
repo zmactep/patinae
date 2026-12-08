@@ -25,13 +25,15 @@ fn resolve_legacy_setting_name<'v, 'r, 'a>(
     ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
     name: &'a str,
 ) -> std::borrow::Cow<'a, str> {
-    match name {
-        "transparency" => {
-            ctx.print_warning("'transparency' is deprecated, use 'surface_transparency' instead");
-            std::borrow::Cow::Borrowed("surface_transparency")
-        }
-        _ => std::borrow::Cow::Borrowed(name),
-    }
+    let canonical = match name {
+        "transparency" => "surface_transparency",
+        "antialias" => "ray_antialias",
+        _ => return std::borrow::Cow::Borrowed(name),
+    };
+    ctx.print_warning(&format!(
+        "'{name}' is deprecated, use '{canonical}' instead"
+    ));
+    std::borrow::Cow::Borrowed(canonical)
 }
 
 /// Format a setting source as an unknown-setting error.
@@ -469,7 +471,7 @@ impl Command for GetCommand {
         ]
         EXAMPLES [
             "get sphere_scale",
-            "get antialias",
+            "get selection_width",
         ]
     }
 

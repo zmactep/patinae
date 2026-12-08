@@ -24,8 +24,12 @@ mod shaders;
 // Plugin settings
 // ---------------------------------------------------------------------------
 
+const DEFAULT_ANTIALIAS: i32 = 1;
+
 define_plugin_settings! {
     RaySettings {
+        antialias: i32 = DEFAULT_ANTIALIAS, name = "ray_antialias",
+            min = 1.0, max = 4.0;
         max_passes: i32 = 25, name = "ray_max_passes",
             min = 1.0, max = 100.0;
         shadow: bool = true, name = "ray_shadow";

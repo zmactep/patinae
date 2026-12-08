@@ -65,7 +65,7 @@ pub(crate) struct RtPanel {
     width: u32,
     height: u32,
     preset: ResolutionPreset,
-    antialias: u32,
+    antialias: i32,
     output_open: bool,
     trace_open: bool,
     quality_open: bool,
@@ -95,7 +95,7 @@ impl Default for RtPanel {
             width: 1920,
             height: 1080,
             preset: ResolutionPreset::Hd1080,
-            antialias: 2,
+            antialias: crate::DEFAULT_ANTIALIAS,
             output_open: true,
             trace_open: true,
             quality_open: true,
@@ -151,6 +151,7 @@ impl RtPanel {
         sync_float!(shininess, "rt_shininess");
         sync_bool!(shadow, "ray_shadow");
         sync_bool!(transparency_shadows, "ray_transparency_shadows");
+        sync_int!(antialias, "ray_antialias");
         sync_int!(max_passes, "ray_max_passes");
         sync_int!(mode, "ray_trace_mode");
         sync_float!(fog, "ray_trace_fog");
@@ -381,12 +382,7 @@ impl RtPanel {
                 }
                 Vec::new()
             }
-            "antialias" => {
-                if let Some(v) = numeric_value(&event.value) {
-                    self.antialias = v.round().clamp(1.0, 4.0) as u32;
-                }
-                Vec::new()
-            }
+            "antialias" => self.set_int_from_event(event, "ray_antialias", |s, v| s.antialias = v),
             "render" => self.render_actions(),
             "save" => vec![self.save_file_request_action()],
             SAVE_REPLY_CONTROL_ID => {
@@ -504,7 +500,7 @@ impl RtPanel {
         }
 
         actions.push(PanelAction::ExecuteCommand {
-            command: format!("ray {}, {}, {}", self.width, self.height, self.antialias),
+            command: format!("ray {}, {}", self.width, self.height),
             silent: false,
         });
         actions
@@ -649,6 +645,26 @@ fn quote_command_arg(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+#[test]
+fn antialias_slider_updates_the_setting_used_by_render() {
+    let mut panel = RtPanel::default();
+    let actions = panel.apply_event(&PanelEvent {
+        panel_id: PANEL_ID.into(),
+        control_id: "antialias".into(),
+        kind: PanelEventKind::NumberChange,
+        value: PanelValue::Number(3.0),
+    });
+    assert!(
+        matches!(actions.as_slice(), [PanelAction::SetSetting { name, value: PanelValue::Text(value) }]
+        if name == "ray_antialias" && value == "3")
+    );
+    let actions = panel.render_actions();
+    assert!(
+        matches!(actions.last(), Some(PanelAction::ExecuteCommand { command, .. })
+        if command == "ray 1920, 1080")
+    );
 }
 
 #[cfg(test)]

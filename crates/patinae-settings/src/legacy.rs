@@ -29,8 +29,6 @@ static LEGACY_MAP: &[(&str, u16)] = &[
     ("direct", 8),
     ("reflect", 9),
     ("light", 10),
-    // UI
-    ("antialias", 12),
     // Ribbon
     ("ribbon_power", 17),
     ("ribbon_power_b", 18),

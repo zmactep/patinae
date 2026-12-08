@@ -208,7 +208,6 @@ mod tests {
             ("mesh_solvent_radius", SettingValue::Float(2.4)),
             ("mesh_transparency", SettingValue::Float(0.35)),
             ("bonding_vdw_cutoff", SettingValue::Float(0.6)),
-            ("antialias", SettingValue::Int(0)),
             ("opaque_background", SettingValue::Bool(true)),
             ("orthoscopic", SettingValue::Bool(true)),
             (

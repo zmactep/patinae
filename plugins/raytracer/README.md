@@ -47,7 +47,7 @@ All arguments also accept named form.
 | --- | --- | --- |
 | `width` | Output width in pixels | Viewport width, at least 1024 |
 | `height` | Output height in pixels | Viewport height, at least 768 |
-| `antialias` | Supersampling level: 1, 2, 3, or 4 | Global `antialias` setting |
+| `antialias` | Supersampling level: 1, 2, 3, or 4 | `ray_antialias` setting |
 | `filename` | PNG output path | Display in the viewport |
 | `quiet` | Suppress render feedback with `1` | `0` |
 
@@ -68,6 +68,7 @@ ray width=1600, height=1200, antialias=2, filename=outlined.png
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `ray_antialias` | `1` | Supersampling level from 1 to 4, shared by the command and panel. The old setting name `antialias` emits a deprecation warning. |
 | `ray_trace_mode` | `0` | 0: normal; 1: normal with outlines; 2: outlines only; 3: quantized colors with outlines |
 | `ray_shadow` | `true` | Enable shadows |
 | `ray_transparency_shadows` | `true` | Account for transparency in shadows |

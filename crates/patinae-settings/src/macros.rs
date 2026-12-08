@@ -646,19 +646,19 @@ macro_rules! define_settings_group {
     };
 
     // =========================================================================
-    // group_global: generates struct only, no Overrides
+    // group_global: unnamed fields occupy a Serde slot without registering a setting.
     // =========================================================================
     (
         $(#[$meta:meta])*
         group_global $Name:ident {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $default:expr,
-                    name = $sname:expr
+                $field:ident : $ty:ty = $default:expr
+                $(, name = $sname:expr
                     $(, min = $min:expr, max = $max:expr)?
                     $(, hints = $hints_ty:ty)?
                     $(, side_effects = [$($se:ident),* $(,)?])?
-                    ;
+                )?;
             )*
         }
     ) => {
@@ -685,7 +685,7 @@ macro_rules! define_settings_group {
             pub fn field_descriptors() -> Vec<$crate::macros::FieldDescriptor<Self, ()>> {
                 use $crate::SettingEnum as _;
                 vec![
-                    $(
+                    $($(
                         $crate::macros::FieldDescriptor::<Self, ()>::global::<$ty>(
                             $sname,
                             |s| &s.$field,
@@ -695,7 +695,7 @@ macro_rules! define_settings_group {
                             $crate::define_settings_group!(@hints $($hints_ty)?),
                             &[$($($crate::SideEffectCategory::$se),*)?],
                         ),
-                    )*
+                    )?)*
                 ]
             }
         }

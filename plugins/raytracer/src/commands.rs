@@ -34,7 +34,7 @@ impl Command for RayCommand {
         OPTIONAL [
             { "width", "integer", "width in pixels", "current viewport width" },
             { "height", "integer", "height in pixels", "current viewport height" },
-            { "antialias", "integer", "antialiasing level 1-4", "antialias setting" } => [
+            { "antialias", "integer", "antialiasing level 1-4", "ray_antialias setting" } => [
                 "1 = no antialiasing",
                 "2 = 2x2 supersampling",
                 "3 = 3x3 supersampling",
@@ -63,10 +63,12 @@ impl Command for RayCommand {
 
         let (width, height) = ray_dimensions(ctx.viewer.viewport_size(), args)?;
 
-        let antialias =
-            args.get_int(2)
-                .or_else(|| args.get_named_int("antialias"))
-                .unwrap_or_else(|| ctx.viewer.settings().ui.antialias as i64) as u32;
+        let antialias = args
+            .get_int(2)
+            .or_else(|| args.get_named_int("antialias"))
+            .unwrap_or_else(|| {
+                i64::from(ctx.setting_int("ray_antialias", crate::DEFAULT_ANTIALIAS))
+            }) as u32;
 
         let filename = args.get_str(3).or_else(|| args.get_named_str("filename"));
         let export_mode = filename.is_some();

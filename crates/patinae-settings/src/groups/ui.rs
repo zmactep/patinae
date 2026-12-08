@@ -17,9 +17,10 @@ define_settings_group! {
         mouse_wheel_scale: f32 = 0.5,
             name = "mouse_wheel_scale",
             min = 0.01, max = 10.0;
-        antialias: i32 = 1,
-            name = "antialias",
-            side_effects = [SceneInvalidate];
+        // Old PRS files and plugin snapshots expect an integer in this slot.
+        #[doc(hidden)]
+        #[serde(default, rename = "antialias", with = "legacy_antialias")]
+        reserved_antialias: () = ();
         // Outline thickness (in pixels) of the screen-space selection / hover
         // highlight. Was historically the dot-indicator radius before the
         // GPU-id highlight pass replaced it.
@@ -37,4 +38,40 @@ define_settings_group! {
             name = "orthoscopic",
             side_effects = [SceneInvalidate];
     }
+}
+
+mod legacy_antialias {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(_: &(), serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(1)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+        i32::deserialize(deserializer).map(drop)
+    }
+}
+
+#[test]
+fn legacy_antialias_is_ignored_in_named_and_positional_ui_settings() {
+    let defaults = serde_json::to_value(UiSettings::default()).unwrap();
+    let mut named = defaults.clone();
+    named["antialias"] = 4.into();
+    named["selection_width"] = 3.5.into();
+    let positional = serde_json::json!([
+        defaults["theme"],
+        defaults["mouse_selection_mode"],
+        0.5,
+        4,
+        3.5,
+        false,
+        false,
+        true
+    ]);
+    for old in [named, positional] {
+        let settings: UiSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(settings.selection_width, 3.5);
+        assert_eq!(serde_json::to_value(&settings).unwrap()["antialias"], 1);
+    }
+    assert!(crate::registry::lookup_by_name("antialias").is_none());
 }
