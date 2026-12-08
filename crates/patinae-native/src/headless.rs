@@ -1,17 +1,17 @@
 //! Run native PML from a file or standard input.
 mod input;
 mod renderer;
+mod scripts;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use patinae_cmd::tasks::{TaskId, TaskOutcomeStatus};
 use patinae_framework::kernel::AppKernel;
 use patinae_framework::message::AppMessage;
 use patinae_framework::model::OutputKind;
@@ -22,23 +22,42 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 // Match the initial native scripting viewport before any explicit resize.
 const INITIAL_VIEWPORT: (u32, u32) = (1024, 768);
 
+enum Launch {
+    Batch(PathBuf),
+    Stdin(Option<PathBuf>),
+}
+
+impl Launch {
+    fn parse(args: impl Iterator<Item = OsString>) -> Option<Self> {
+        let mut args = args.peekable();
+        let stdin = args.next_if(|arg| arg == "--stdin").is_some();
+        let path = args.next().map(PathBuf::from);
+        if args.next().is_some()
+            || path
+                .as_ref()
+                .is_some_and(|p| p.extension() != Some(OsStr::new("pml")))
+        {
+            return None;
+        }
+        if stdin {
+            Some(Self::Stdin(path))
+        } else {
+            path.map(Self::Batch)
+        }
+    }
+}
+
 /// Runs a PML file or reads commands from stdin after an optional startup file.
 pub fn run_headless_cli(args: impl Iterator<Item = OsString>, invocation: &str) -> ExitCode {
     crate::init_logging("warn");
-    let mut args = args.peekable();
-    let stdin = args.next_if(|arg| arg == "--stdin").is_some();
-    let script = match (args.next().map(PathBuf::from), args.next()) {
-        (Some(path), None) if path.extension().is_some_and(|ext| ext == "pml") => Some(path),
-        (None, None) if stdin => None,
-        _ => {
-            let _ = writeln!(
-                io::stderr(),
-                "Usage: {invocation} FILE.pml\n       {invocation} --stdin [FILE.pml]"
-            );
-            return ExitCode::from(2);
-        }
+    let Some(launch) = Launch::parse(args) else {
+        let _ = writeln!(
+            io::stderr(),
+            "Usage: {invocation} FILE.pml\n       {invocation} --stdin [FILE.pml]"
+        );
+        return ExitCode::from(2);
     };
-    match run(script.as_deref(), stdin) {
+    match run(launch) {
         Ok(status) => status,
         Err(error) => {
             let _ = writeln!(io::stderr(), "{error}");
@@ -47,45 +66,62 @@ pub fn run_headless_cli(args: impl Iterator<Item = OsString>, invocation: &str) 
     }
 }
 
-fn start_script(
-    path: &Path,
-    kernel: &mut AppKernel,
-    renderer: &mut renderer::RasterTarget,
-) -> Result<TaskId, Box<dyn Error>> {
-    // Use the same command quoting as a nested PML include.
-    let command = format!("run {}", serde_json::to_string(path)?);
-    let execution = kernel.execute_command(&command, false, Some(renderer), INITIAL_VIEWPORT)?;
-    let &[root] = execution.task_ids.as_slice() else {
-        return Err("run did not start a script task".into());
-    };
-    Ok(root)
+struct OutputPipe<W> {
+    writer: Option<W>,
+    allow_disconnect: bool,
 }
 
-fn task_finished(kernel: &AppKernel, root: TaskId) -> Result<bool, Box<dyn Error>> {
-    match kernel
-        .tasks
-        .get(root)?
-        .outcome
-        .map(|outcome| outcome.status)
-    {
-        None => Ok(false),
-        Some(TaskOutcomeStatus::Success { .. }) => Ok(true),
-        Some(TaskOutcomeStatus::Failure { error }) => Err(error.into()),
-        Some(TaskOutcomeStatus::Cancelled { reason }) => Err(reason.into()),
-    }
-}
-
-fn write_line<W: Write>(stream: &mut Option<W>, text: impl Display, stdin: bool) -> io::Result<()> {
-    if let Some(writer) = stream {
-        match writeln!(writer, "{text}") {
-            Err(error) if stdin && error.kind() == io::ErrorKind::BrokenPipe => *stream = None,
-            result => return result,
+impl<W: Write> OutputPipe<W> {
+    fn new(writer: W, allow_disconnect: bool) -> Self {
+        Self {
+            writer: Some(writer),
+            allow_disconnect,
         }
     }
-    Ok(())
+
+    fn line(&mut self, text: impl Display) -> io::Result<()> {
+        if let Some(writer) = &mut self.writer {
+            match writeln!(writer, "{text}") {
+                Err(error)
+                    if self.allow_disconnect && error.kind() == io::ErrorKind::BrokenPipe =>
+                {
+                    self.writer = None
+                }
+                result => return result,
+            }
+        }
+        Ok(())
+    }
 }
 
-fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
+fn load_plugins(
+    kernel: &mut AppKernel,
+    terminate: &AtomicBool,
+    wait_on_error: bool,
+) -> Result<Option<PluginHost>, Box<dyn Error>> {
+    let mut plugins = PluginHost::new();
+    let mut loading = PluginLoadSession::discover(crate::native_plugin_discovery(kernel))?;
+    while !loading.finished() {
+        if terminate.load(Ordering::Relaxed) {
+            loading.cancel_and_wait();
+            return Ok(None);
+        }
+        let update = loading.tick(&mut plugins, &mut kernel.executor);
+        if let Some(error) = update.error {
+            if wait_on_error {
+                loading.cancel_and_wait();
+            }
+            return Err(error.into());
+        }
+        if !loading.finished() {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+    Ok(Some(plugins))
+}
+
+fn run(launch: Launch) -> Result<ExitCode, Box<dyn Error>> {
+    let stdin = matches!(launch, Launch::Stdin(_));
     let terminate = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     if stdin {
@@ -95,25 +131,9 @@ fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
     kernel.session.camera.set_immediate_transitions(true);
     kernel.resize(INITIAL_VIEWPORT.0, INITIAL_VIEWPORT.1);
     let mut renderer = renderer::RasterTarget::new(INITIAL_VIEWPORT);
-    let mut plugins = PluginHost::new();
-    let mut loading = PluginLoadSession::discover(crate::native_plugin_discovery(&mut kernel))?;
-    while !loading.finished() {
-        if terminate.load(Ordering::Relaxed) {
-            loading.cancel_and_wait();
-            return Ok(ExitCode::SUCCESS);
-        }
-        let update = loading.tick(&mut plugins, &mut kernel.executor);
-        if let Some(error) = update.error {
-            if stdin {
-                loading.cancel_and_wait();
-            }
-            return Err(error.into());
-        }
-        if !loading.finished() {
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    }
-
+    let Some(mut plugins) = load_plugins(&mut kernel, &terminate, stdin)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
     let mut command_names = kernel
         .executor
         .registry()
@@ -122,21 +142,9 @@ fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
         .collect();
     let setting_names = patinae_settings::setting_names();
     let stream = kernel.output.stream_messages();
-    let mut stdout = Some(io::stdout());
-    let mut stderr = Some(io::stderr());
-    let mut input = stdin.then(input::StdinCommands::open).transpose()?;
-    let mut eof_status = ExitCode::SUCCESS;
-    let mut root = match path
-        .map(|p| start_script(p, &mut kernel, &mut renderer))
-        .transpose()
-    {
-        Err(error) if stdin => {
-            write_line(&mut stderr, error, stdin)?;
-            eof_status = ExitCode::FAILURE;
-            None
-        }
-        result => result?,
-    };
+    let mut stdout = OutputPipe::new(io::stdout(), stdin);
+    let mut stderr = OutputPipe::new(io::stderr(), stdin);
+    let mut scripts = scripts::Scripts::start(launch, &mut kernel, &mut renderer, &mut stderr)?;
 
     while !terminate.load(Ordering::Relaxed) {
         plugins.poll_session(
@@ -160,55 +168,18 @@ fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
         let progressed = !quit && kernel.process_async_tasks(Some(&mut renderer), INITIAL_VIEWPORT);
         for message in stream.try_iter() {
             match message.kind {
-                OutputKind::Normal | OutputKind::Info => {
-                    write_line(&mut stdout, message.text, stdin)?
-                }
-                OutputKind::Warning | OutputKind::Error => {
-                    write_line(&mut stderr, message.text, stdin)?
-                }
+                OutputKind::Normal | OutputKind::Info => stdout.line(message.text)?,
+                OutputKind::Warning | OutputKind::Error => stderr.line(message.text)?,
                 OutputKind::Command | OutputKind::Timing => {}
             }
         }
-        if let Some(id) = root {
-            match task_finished(&kernel, id) {
-                Ok(false) => {}
-                result if !stdin => return result.map(|_| ExitCode::SUCCESS),
-                result => {
-                    if let Err(error) = result {
-                        write_line(&mut stderr, error, stdin)?;
-                        eof_status = ExitCode::FAILURE;
-                    }
-                    // Terminal task records expire while the session continues polling.
-                    root = None;
-                }
-            }
-        }
-        if quit {
-            return Ok(ExitCode::SUCCESS);
-        }
-        if let Some(input) = input.as_mut().filter(|_| root.is_none()) {
-            let timeout = if progressed {
-                Duration::ZERO
-            } else {
-                POLL_INTERVAL
-            };
-            match input.next(kernel.executor.registry(), timeout)? {
-                input::Input::Command { line, text } => {
-                    match kernel.start_pml_command("<stdin>", line, text) {
-                        Ok(id) => root = Some(id),
-                        Err(error) => {
-                            write_line(&mut stderr, error, stdin)?;
-                            eof_status = ExitCode::FAILURE;
-                        }
-                    }
-                }
-                input::Input::Eof => return Ok(eof_status),
-                input::Input::Pending => {}
-            }
-            continue;
-        }
-        if !progressed {
-            std::thread::sleep(POLL_INTERVAL);
+        let wait = if progressed {
+            Duration::ZERO
+        } else {
+            POLL_INTERVAL
+        };
+        if let Some(status) = scripts.advance(&mut kernel, quit, wait, &mut stderr)? {
+            return Ok(status);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -218,6 +189,7 @@ fn run(path: Option<&Path>, stdin: bool) -> Result<ExitCode, Box<dyn Error>> {
 #[ignore = "reads the native CLI captures produced by make test-gpu"]
 fn headless_raster_images_follow_viewport_camera_and_color() {
     use patinae_color::{VIEWPORT_BG_DARK, VIEWPORT_BG_LIGHT};
+    use std::path::Path;
 
     let dir = std::env::var_os("PATINAE_TEST_CAPTURE_DIR").unwrap();
     let read = |name: &str| {
