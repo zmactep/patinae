@@ -8,10 +8,10 @@
 use core::ffi::c_void;
 
 /// ABI version bumped when any descriptor or callback layout changes.
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
-/// Host callback table version expected by ABI v5 plugins.
-pub const HOST_CALLBACKS_VERSION: u32 = 5;
+/// Host registration callback table version.
+pub const HOST_CALLBACKS_VERSION: u32 = 6;
 
 /// Command runtime callback table version expected by ABI v4 plugins.
 pub const HOST_COMMAND_RUNTIME_CALLBACKS_VERSION: u32 = 1;
@@ -716,6 +716,9 @@ pub type HostRegisterPanelFn =
 /// Host setting registration callback.
 pub type HostRegisterSettingFn =
     unsafe extern "C" fn(HostRegistrarHandle, *const AbiSettingDescriptor) -> AbiStatus;
+/// Register one deprecated name and its canonical setting name.
+pub type HostRegisterLegacySettingAliasFn =
+    unsafe extern "C" fn(HostRegistrarHandle, AbiStr, AbiStr) -> AbiStatus;
 /// Host message handler registration callback.
 pub type HostRegisterMessageHandlerFn =
     unsafe extern "C" fn(HostRegistrarHandle, *const AbiMessageHandlerDescriptor) -> AbiStatus;
@@ -756,6 +759,8 @@ pub struct HostCallbacks {
     pub register_hotkey: Option<HostRegisterHotkeyFn>,
     /// Report an explicitly staged feature.
     pub report_unsupported: Option<HostReportUnsupportedFn>,
+    /// Register a deprecated name for a setting owned by this plugin.
+    pub register_legacy_setting_alias: Option<HostRegisterLegacySettingAliasFn>,
 }
 
 /// Plugin initialization callback.

@@ -839,6 +839,23 @@ impl<'a> PluginRegistrar<'a> {
         }
     }
 
+    /// Register one deprecated name for a setting declared by this plugin.
+    pub fn register_legacy_setting_alias(&mut self, legacy: &str, canonical: &str) {
+        let Some(register) = self.callbacks.register_legacy_setting_alias else {
+            self.record_status(AbiStatus::INVALID);
+            return;
+        };
+        // SAFETY: The host copies both borrowed strings before the callback returns.
+        let status = unsafe {
+            register(
+                self.handle,
+                AbiStr::from_borrowed(legacy),
+                AbiStr::from_borrowed(canonical),
+            )
+        };
+        self.record_status(status);
+    }
+
     /// Register a keyboard shortcut.
     ///
     /// Plugin hotkeys are checked after the main application bindings.

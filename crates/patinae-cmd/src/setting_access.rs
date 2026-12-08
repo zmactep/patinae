@@ -35,15 +35,18 @@ pub enum ResolvedSetting {
 }
 
 impl ResolvedSetting {
-    /// Resolve a setting by command name.
+    /// Resolve a canonical or deprecated setting name.
     #[must_use]
     pub fn lookup(name: &str, dynamic_settings: Option<&DynamicSettingRegistry>) -> Option<Self> {
+        let settings = dynamic_settings.unwrap_or(DynamicSettingRegistry::builtins());
+        let name = settings
+            .legacy_aliases()
+            .get(name)
+            .map_or(name, String::as_str);
         if let Some(desc) = registry::lookup_by_name(name) {
             return Some(Self::BuiltIn(desc));
         }
-        dynamic_settings
-            .and_then(|registry| registry.lookup(name).cloned())
-            .map(Self::Dynamic)
+        settings.lookup(name).cloned().map(Self::Dynamic)
     }
 
     /// Return the setting source.

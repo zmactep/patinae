@@ -180,6 +180,28 @@ impl CommandExecutor {
         self.plugin_registration_mut(owner).settings.push(name);
     }
 
+    /// Register a deprecated name for a setting installed by this plugin instance.
+    ///
+    /// # Errors
+    /// Returns an error for a foreign or missing target, or a conflicting legacy alias.
+    pub fn register_owned_legacy_setting_alias(
+        &mut self,
+        owner: crate::PluginInstanceId,
+        legacy: &str,
+        canonical: &str,
+    ) -> Result<(), String> {
+        if !self
+            .plugin_registration_mut(owner)
+            .settings
+            .iter()
+            .any(|name| name == canonical)
+        {
+            return Err(format!("Plugin did not register setting '{canonical}'"));
+        }
+        self.dynamic_settings
+            .register_legacy_alias(legacy, canonical)
+    }
+
     /// Record a loaded plugin and its optional task executor.
     pub fn record_owned_plugin(
         &mut self,

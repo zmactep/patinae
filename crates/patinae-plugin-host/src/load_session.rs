@@ -244,11 +244,21 @@ fn configured_library_registers_a_cpu_command_without_a_window() {
     assert_eq!(host.plugin_count(), 1);
     let command = std::env::var("PATINAE_TEST_COMMAND").unwrap();
     let expected = std::env::var("PATINAE_TEST_OUTPUT").unwrap();
-    let output = kernel
+    let check_command = |kernel: &mut AppKernel| {
+        let output = kernel
+            .execute_command(&command, false, None, (1, 1))
+            .unwrap();
+        assert!(output
+            .messages
+            .iter()
+            .any(|message| message.text == expected));
+    };
+    check_command(&mut kernel);
+    let path = host.loaded_libraries().next().unwrap().0.to_owned();
+    assert!(host.unload_library(&path, &mut kernel.executor, &kernel.tasks));
+    assert!(kernel
         .execute_command(&command, false, None, (1, 1))
-        .unwrap();
-    assert!(output
-        .messages
-        .iter()
-        .any(|message| message.text == expected));
+        .is_err());
+    host.load_library(&path, &mut kernel.executor).unwrap();
+    check_command(&mut kernel);
 }

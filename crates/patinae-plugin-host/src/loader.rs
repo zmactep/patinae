@@ -12,8 +12,8 @@ use wgpu::util::DeviceExt;
 
 use patinae_cmd::{
     ArgHint, CmdError, CmdResult, Command, CommandAction, CommandContext, CommandExecutor,
-    CommandRuntimeRequirements, DynamicSettingRegistry, FormatHandler, LoadedPluginCapability,
-    ParsedCommand, PluginReaderFn, PluginWriterFn, ScriptHandler,
+    CommandRuntimeRequirements, FormatHandler, LoadedPluginCapability, ParsedCommand,
+    PluginReaderFn, PluginWriterFn, ScriptHandler,
 };
 use patinae_framework::component::SharedContext;
 use patinae_framework::message::{AppMessage, MessageBus};
@@ -342,6 +342,7 @@ static HOST_CALLBACKS: HostCallbacks = HostCallbacks {
     register_format_handler: Some(host_register_format_handler),
     register_hotkey: Some(host_register_hotkey),
     report_unsupported: Some(host_report_unsupported),
+    register_legacy_setting_alias: Some(host_register_legacy_setting_alias),
 };
 
 static HOST_COMMAND_RUNTIME_CALLBACKS: HostCommandRuntimeCallbacks = HostCommandRuntimeCallbacks {
@@ -656,6 +657,15 @@ fn install_registration_assets(
             executor.record_plugin_setting(registration_owner, name);
         }
     }
+    for (legacy, canonical) in registration.legacy_setting_aliases.drain(..) {
+        if let Err(error) =
+            executor.register_owned_legacy_setting_alias(registration_owner, &legacy, &canonical)
+        {
+            log::warn!(
+                "Failed to register legacy setting alias '{legacy}' for '{canonical}': {error}"
+            );
+        }
+    }
 }
 
 pub fn validate_declaration_versions(abi_version: u32, sdk_version: &str) -> Result<(), String> {
@@ -723,6 +733,7 @@ struct RegistrationSink {
     format_handlers: Vec<RegisteredFormatHandler>,
     hotkeys: Vec<RegisteredHotkey>,
     settings: Vec<(DynamicSettingDescriptor, SharedSettingStore)>,
+    legacy_setting_aliases: Vec<(String, String)>,
     diagnostics: Vec<String>,
 }
 
@@ -839,6 +850,21 @@ unsafe extern "C" fn host_register_setting(
         // duration of this callback. The host copies all borrowed fields here.
         let descriptor = unsafe { &*descriptor };
         sink.settings.push(setting_from_abi(descriptor)?);
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn host_register_legacy_setting_alias(
+    handle: HostRegistrarHandle,
+    legacy: AbiStr,
+    canonical: AbiStr,
+) -> AbiStatus {
+    callback_status(|| {
+        let sink = sink_mut(handle)?;
+        sink.legacy_setting_aliases.push((
+            copy_str(legacy, "legacy_setting_alias.legacy")?,
+            copy_str(canonical, "legacy_setting_alias.canonical")?,
+        ));
         Ok(())
     })
 }
@@ -5643,7 +5669,7 @@ fn build_command_input_from_context<V: ViewerLike + ?Sized>(
         quiet: ctx.quiet,
         viewport_width,
         viewport_height,
-        dynamic_settings: dynamic_settings_to_wire(ctx.dynamic_settings()),
+        dynamic_settings: wire::WireDynamicSettings::from_registry(ctx.dynamic_settings()),
         displayed_geometry,
         displayed_geometry_spool,
     })
@@ -5880,7 +5906,7 @@ pub(crate) fn shared_input_from_context(
             .iter()
             .map(|name| (*name).to_string())
             .collect(),
-        dynamic_settings: dynamic_settings_to_wire(ctx.dynamic_settings),
+        dynamic_settings: wire::WireDynamicSettings::from_registry(ctx.dynamic_settings),
     })
 }
 
@@ -5969,30 +5995,6 @@ where
 {
     let bytes = wire::encode(value)?;
     wire::decode(&bytes)
-}
-
-fn dynamic_settings_to_wire(
-    dynamic_settings: Option<&DynamicSettingRegistry>,
-) -> Vec<wire::WireDynamicSetting> {
-    let Some(dynamic_settings) = dynamic_settings else {
-        return Vec::new();
-    };
-    dynamic_settings
-        .names()
-        .iter()
-        .filter_map(|name| {
-            let entry = dynamic_settings.lookup(name)?;
-            let value = entry
-                .store
-                .read()
-                .ok()
-                .and_then(|store| store.get(name).cloned());
-            Some(wire::WireDynamicSetting {
-                descriptor: (&entry.descriptor).into(),
-                value,
-            })
-        })
-        .collect()
 }
 
 fn poll_input_from_context(ctx: &PollContext<'_>) -> Result<WirePollInput, String> {

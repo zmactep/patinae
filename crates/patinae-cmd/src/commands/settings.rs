@@ -18,27 +18,65 @@ pub fn register(registry: &mut CommandRegistry) {
     registry.register(SetupCcdCommand);
 }
 
-/// Resolve deprecated setting names to their canonical forms, printing a
-/// deprecation warning to `ctx` when an alias is hit. Returns the canonical
-/// name; callers should use the returned string for descriptor lookup.
-fn resolve_legacy_setting_name<'v, 'r, 'a>(
-    ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
-    name: &'a str,
-) -> std::borrow::Cow<'a, str> {
-    let canonical = match name {
-        "transparency" => "surface_transparency",
-        "antialias" => "ray_antialias",
-        _ => return std::borrow::Cow::Borrowed(name),
-    };
-    ctx.print_warning(&format!(
-        "'{name}' is deprecated, use '{canonical}' instead"
-    ));
-    std::borrow::Cow::Borrowed(canonical)
+/// Resolve the command's setting and report use of a deprecated name.
+fn command_setting<'v>(
+    ctx: &mut CommandContext<'v, '_, dyn ViewerLike + 'v>,
+    args: &ParsedCommand,
+) -> CmdResult<ResolvedSetting> {
+    let name = args
+        .str_arg(0, "name")
+        .ok_or_else(|| CmdError::missing_argument("name".to_string()))?;
+    let setting = ctx
+        .resolve_setting(name)
+        .ok_or_else(|| CmdError::invalid_arg("name", format!("Unknown setting: {name}")))?;
+    let canonical = setting.name();
+    if name != canonical {
+        ctx.print_warning(&format!(
+            "'{name}' is deprecated, use '{canonical}' instead"
+        ));
+    }
+    Ok(setting)
 }
 
-/// Format a setting source as an unknown-setting error.
-fn unknown_setting(name: &str) -> CmdError {
-    CmdError::invalid_arg("name", format!("Unknown setting: {}", name))
+#[test]
+fn built_in_legacy_setting_alias_warns_once_and_shares_the_canonical_value() {
+    let mut executor = crate::CommandExecutor::new();
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: (1, 1),
+        needs_redraw: &mut false,
+    };
+    for (command, warns, value) in [
+        ("set transparency, 0.25", true, 0.25),
+        ("get surface_transparency", false, 0.25),
+        ("set surface_transparency, 0.75", false, 0.75),
+        ("get transparency", true, 0.75),
+        ("unset transparency", true, 0.0),
+        ("unset surface_transparency", false, 0.0),
+    ] {
+        let output = executor
+            .do_with_options(&mut viewer, command, false)
+            .unwrap();
+        let warnings: Vec<_> = output
+            .messages
+            .iter()
+            .filter(|message| message.kind == crate::MessageKind::Warning)
+            .map(|message| message.text.as_str())
+            .collect();
+        let warning = "'transparency' is deprecated, use 'surface_transparency' instead";
+        assert_eq!(
+            warnings,
+            if warns { vec![warning] } else { vec![] },
+            "{command}"
+        );
+        assert_eq!(viewer.settings().surface.transparency, value);
+        if command.starts_with("get ") {
+            assert!(output.messages.iter().any(
+                |message| message.text == format!(" surface_transparency (float) = {value:.6}")
+            ));
+        }
+    }
 }
 
 fn format_object_report(
@@ -419,11 +457,7 @@ impl Command for SetCommand {
         args: &ParsedCommand,
     ) -> CmdResult {
         // === 1. Parse arguments ===
-        let raw_name = args
-            .str_arg(0, "name")
-            .ok_or_else(|| CmdError::missing_argument("name".to_string()))?;
-        let resolved = resolve_legacy_setting_name(ctx, raw_name);
-        let name = resolved.as_ref();
+        let setting = command_setting(ctx, args)?;
 
         let value_str = args
             .get_arg(1)
@@ -432,9 +466,6 @@ impl Command for SetCommand {
 
         let selection = args.str_arg(2, "selection");
 
-        let setting = ctx
-            .resolve_setting(name)
-            .ok_or_else(|| unknown_setting(name))?;
         self.execute_setting(ctx, args, setting, value_str, selection)
     }
 }
@@ -480,15 +511,9 @@ impl Command for GetCommand {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let raw_name = args
-            .str_arg(0, "name")
-            .ok_or_else(|| CmdError::missing_argument("name".to_string()))?;
-        let resolved = resolve_legacy_setting_name(ctx, raw_name);
-        let name = resolved.as_ref();
+        let setting = command_setting(ctx, args)?;
 
-        let setting = ctx
-            .resolve_setting(name)
-            .ok_or_else(|| unknown_setting(name))?;
+        let name = setting.name();
         let selection = args.str_arg(1, "selection");
 
         if let Some(sel) = selection {
@@ -627,15 +652,9 @@ impl Command for UnsetCommand {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let raw_name = args
-            .str_arg(0, "name")
-            .ok_or_else(|| CmdError::missing_argument("name".to_string()))?;
-        let resolved = resolve_legacy_setting_name(ctx, raw_name);
-        let name = resolved.as_ref();
+        let setting = command_setting(ctx, args)?;
 
-        let setting = ctx
-            .resolve_setting(name)
-            .ok_or_else(|| unknown_setting(name))?;
+        let name = setting.name();
         let selection = args.str_arg(1, "selection");
 
         if selection.is_some() && name == "max_recent_picks" {

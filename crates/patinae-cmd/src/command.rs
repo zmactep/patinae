@@ -249,15 +249,36 @@ pub struct DynamicSettingEntry {
 #[derive(Clone)]
 pub struct DynamicSettingRegistry {
     entries: AHashMap<String, DynamicSettingEntry>,
+    /// Deprecated name -> canonical name. Values are unique.
+    legacy_aliases: AHashMap<String, String>,
     /// Insertion-ordered names (for autocomplete).
     names: Vec<String>,
 }
 
 impl DynamicSettingRegistry {
-    /// Create an empty registry.
+    /// Create a registry with the built-in legacy setting aliases.
     pub fn new() -> Self {
+        Self::builtins().clone()
+    }
+
+    /// Registrations available in contexts without plugins.
+    pub fn builtins() -> &'static Self {
+        static BUILTINS: std::sync::LazyLock<DynamicSettingRegistry> =
+            std::sync::LazyLock::new(|| {
+                let mut registry = DynamicSettingRegistry::empty();
+                registry
+                    .register_legacy_alias("transparency", "surface_transparency")
+                    .expect("valid built-in legacy setting alias");
+                registry
+            });
+        &BUILTINS
+    }
+
+    /// Create an empty registry for restoring an explicit set of registrations.
+    pub fn empty() -> Self {
         Self {
             entries: AHashMap::new(),
+            legacy_aliases: AHashMap::new(),
             names: Vec::new(),
         }
     }
@@ -281,8 +302,7 @@ impl DynamicSettingRegistry {
             ));
         }
 
-        // Reject duplicate dynamic settings
-        if self.entries.contains_key(name) {
+        if self.entries.contains_key(name) || self.legacy_aliases.contains_key(name) {
             return Err(format!("Dynamic setting '{}' is already registered", name));
         }
 
@@ -292,13 +312,52 @@ impl DynamicSettingRegistry {
         Ok(())
     }
 
-    /// Remove all entries whose name matches a predicate.
-    pub fn unregister_where(&mut self, predicate: impl Fn(&str) -> bool) {
-        self.entries.retain(|name, _| !predicate(name));
-        self.names.retain(|name| !predicate(name));
+    /// Register a deprecated name for an existing canonical setting.
+    ///
+    /// # Errors
+    /// Returns an error if either name is invalid or already has a legacy alias registration.
+    pub fn register_legacy_alias(&mut self, legacy: &str, canonical: &str) -> Result<(), String> {
+        let is_setting = |name: &str| {
+            patinae_settings::registry::lookup_by_name(name).is_some()
+                || self.entries.contains_key(name)
+        };
+        if !is_setting(canonical) {
+            return Err(format!("Unknown canonical setting '{canonical}'"));
+        }
+        if legacy.is_empty() || is_setting(legacy) || self.legacy_aliases.contains_key(legacy) {
+            return Err(format!(
+                "Legacy setting alias '{legacy}' is empty or already registered"
+            ));
+        }
+        if self.legacy_aliases.values().any(|name| name == canonical) {
+            return Err(format!("Setting '{canonical}' already has a legacy name"));
+        }
+        self.legacy_aliases
+            .insert(legacy.to_owned(), canonical.to_owned());
+        Ok(())
     }
 
-    /// Look up a dynamic setting by name.
+    /// Remove a deprecated name, leaving the canonical setting registered.
+    pub fn unregister_legacy_alias(&mut self, legacy: &str) -> bool {
+        self.legacy_aliases.remove(legacy).is_some()
+    }
+
+    /// Registered deprecated names and their canonical replacements.
+    pub fn legacy_aliases(&self) -> &AHashMap<String, String> {
+        &self.legacy_aliases
+    }
+
+    /// Remove matching dynamic settings along with their deprecated names.
+    pub fn unregister_where(&mut self, predicate: impl Fn(&str) -> bool) {
+        self.entries.retain(|name, _| !predicate(name));
+        self.names.retain(|name| self.entries.contains_key(name));
+        self.legacy_aliases.retain(|_, canonical| {
+            self.entries.contains_key(canonical)
+                || patinae_settings::registry::lookup_by_name(canonical).is_some()
+        });
+    }
+
+    /// Look up a dynamic entry by canonical name. User input goes through [`ResolvedSetting::lookup`].
     pub fn lookup(&self, name: &str) -> Option<&DynamicSettingEntry> {
         self.entries.get(name)
     }
@@ -313,6 +372,65 @@ impl Default for DynamicSettingRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn legacy_setting_alias_collisions_preserve_both_names() {
+    let mut registry = DynamicSettingRegistry::new();
+    let store = SharedSettingStore::default();
+    let descriptor = |name: &str| DynamicSettingDescriptor {
+        name: name.into(),
+        setting_type: patinae_settings::SettingType::Int,
+        default: SettingValue::Int(1),
+        min: None,
+        max: None,
+        value_hints: vec![],
+        side_effects: vec![],
+        object_overridable: false,
+    };
+    registry
+        .register(descriptor("sample"), store.clone())
+        .unwrap();
+    registry
+        .register_legacy_alias("old_sample", "sample")
+        .unwrap();
+    for (old, canonical) in [
+        ("other", "sample"),        // second name for the same target
+        ("old_sample", "ambient"),  // occupied alias
+        ("sample", "ambient"),      // occupied dynamic setting
+        ("ambient", "sample"),      // occupied built-in setting
+        ("transparency", "sample"), // occupied built-in alias
+        ("other", "old_sample"),    // alias chain
+        ("other", "missing"),       // missing target
+    ] {
+        assert!(registry.register_legacy_alias(old, canonical).is_err());
+    }
+    for name in ["sample", "old_sample", "transparency"] {
+        assert!(registry
+            .register(descriptor(name), SharedSettingStore::default())
+            .is_err());
+    }
+    assert!(Arc::ptr_eq(
+        &registry.lookup("sample").unwrap().store,
+        &store
+    ));
+    assert_eq!(registry.names(), &["sample"]);
+    assert_eq!(
+        ResolvedSetting::lookup("old_sample", Some(&registry))
+            .unwrap()
+            .name(),
+        "sample"
+    );
+    assert!(registry.unregister_legacy_alias("old_sample"));
+    registry.register_legacy_alias("other", "sample").unwrap();
+    registry.unregister_where(|_| true);
+    assert!(ResolvedSetting::lookup("other", Some(&registry)).is_none());
+    assert_eq!(
+        ResolvedSetting::lookup("transparency", Some(&registry))
+            .unwrap()
+            .name(),
+        "surface_transparency"
+    );
 }
 
 // Re-export ViewerLike from patinae-scene

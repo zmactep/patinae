@@ -101,6 +101,48 @@ impl Default for PluginHost {
     }
 }
 
+#[test]
+fn rejected_plugin_setting_cannot_register_a_legacy_alias_or_remove_the_existing_setting() {
+    use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue};
+
+    let mut kernel = patinae_framework::kernel::AppKernel::new();
+    let existing = DynamicSettingDescriptor {
+        name: "abi_enabled".into(),
+        setting_type: SettingType::Int,
+        default: SettingValue::Int(17),
+        min: None,
+        max: None,
+        value_hints: vec![],
+        side_effects: vec![],
+        object_overridable: false,
+    };
+    kernel
+        .executor
+        .dynamic_settings_mut()
+        .register(existing, Default::default())
+        .unwrap();
+
+    let mut host = PluginHost::new();
+    crate::loader::load_declaration_for_test(
+        &mut host,
+        &mut kernel.executor,
+        tests::test_declaration(Some(tests::register_fixture)),
+    )
+    .unwrap();
+    let missing = kernel
+        .execute_command("get abi_old", false, None, (1, 1))
+        .unwrap_err();
+    assert!(missing.to_string().contains("Unknown setting: abi_old"));
+
+    let path = std::path::Path::new("/fixture/collision");
+    host.plugins[0].path = Some(path.into());
+    assert!(host.unload_library(path, &mut kernel.executor, &kernel.tasks));
+    let output = kernel
+        .execute_command("get abi_enabled", false, None, (1, 1))
+        .unwrap();
+    assert_eq!(output.messages[0].text, " abi_enabled (int) = 17");
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
@@ -1087,7 +1129,7 @@ pub(crate) mod tests {
         }
     }
 
-    unsafe extern "C" fn register_fixture(
+    pub(super) unsafe extern "C" fn register_fixture(
         handle: HostRegistrarHandle,
         callbacks: *const HostCallbacks,
     ) -> AbiStatus {
@@ -1176,6 +1218,20 @@ pub(crate) mod tests {
         let Some(register_setting) = callbacks.register_setting else {
             return AbiStatus::INVALID;
         };
+        let Some(register_legacy_alias) = callbacks.register_legacy_setting_alias else {
+            return AbiStatus::INVALID;
+        };
+        // SAFETY: Both strings are static and the registrar is live for this call.
+        let status = unsafe {
+            register_legacy_alias(
+                handle,
+                AbiStr::from_static("abi_old"),
+                AbiStr::from_static("abi_enabled"),
+            )
+        };
+        if !status.is_ok() {
+            return status;
+        }
         let setting = AbiSettingDescriptor {
             name: AbiStr::from_static("abi_enabled"),
             setting_type: SETTING_TYPE_BOOL,
@@ -1400,6 +1456,16 @@ pub(crate) mod tests {
         let reader = kernel.executor.format_handlers()["reader_only"].clone();
         let first_owner = host.plugins[0].registration_owner;
         let second_owner = host.plugins[1].registration_owner;
+        let get_old = |kernel: &mut patinae_framework::kernel::AppKernel| {
+            kernel.execute_command_captured("get abi_old", false, None, (1, 1))
+        };
+        let loaded = get_old(&mut kernel);
+        loaded.result.unwrap();
+        assert!(loaded
+            .output
+            .messages
+            .iter()
+            .any(|m| m.text == "'abi_old' is deprecated, use 'abi_enabled' instead"));
         host.command_owners.insert(10, (first_owner, 100));
         host.command_owners.insert(20, (second_owner, 200));
         let generation = host.panel_ui_generation();
@@ -1430,6 +1496,24 @@ pub(crate) mod tests {
             &mut kernel.executor,
             &kernel.tasks
         ));
+        let unloaded = get_old(&mut kernel);
+        assert!(unloaded
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown setting: abi_old"));
+        assert!(!unloaded
+            .output
+            .messages
+            .iter()
+            .any(|m| m.kind == patinae_cmd::MessageKind::Warning));
+        load_declaration_for_test(
+            &mut host,
+            &mut kernel.executor,
+            test_declaration(Some(register_fixture)),
+        )
+        .unwrap();
+        get_old(&mut kernel).result.unwrap();
     }
 
     #[test]

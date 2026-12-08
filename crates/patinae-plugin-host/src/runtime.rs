@@ -1,7 +1,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::actions::apply_local_viewer_action;
-use patinae_cmd::{CommandExecutor, DynamicCommand, DynamicSettingRegistry};
+use patinae_cmd::{CommandExecutor, DynamicCommand};
 use patinae_framework::atom_stream::{
     AtomChunk, AtomStreamMode, AtomStreamPlan, AtomStreamRequest, AtomStreamScope,
     ATOM_STREAM_CHUNK_TARGET_BYTES, DEFAULT_ATOM_STREAM_CHUNK_ROWS, MAX_ATOM_STREAM_CHUNK_ROWS,
@@ -483,32 +483,8 @@ fn poll_shared_input_from_context(ctx: &SharedContext<'_>) -> WirePollSharedInpu
             .iter()
             .map(|name| (*name).to_string())
             .collect(),
-        dynamic_settings: dynamic_settings_to_wire(ctx.dynamic_settings),
+        dynamic_settings: wire::WireDynamicSettings::from_registry(ctx.dynamic_settings),
     }
-}
-
-fn dynamic_settings_to_wire(
-    dynamic_settings: Option<&DynamicSettingRegistry>,
-) -> Vec<wire::WireDynamicSetting> {
-    let Some(dynamic_settings) = dynamic_settings else {
-        return Vec::new();
-    };
-    dynamic_settings
-        .names()
-        .iter()
-        .filter_map(|name| {
-            let entry = dynamic_settings.lookup(name)?;
-            let value = entry
-                .store
-                .read()
-                .ok()
-                .and_then(|store| store.get(name).cloned());
-            Some(wire::WireDynamicSetting {
-                descriptor: (&entry.descriptor).into(),
-                value,
-            })
-        })
-        .collect()
 }
 
 fn viewport_image_summary(image: &ViewportImage) -> WireViewportImageSummary {

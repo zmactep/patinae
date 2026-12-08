@@ -71,4 +71,7 @@ patinae_plugin! {
     panels: [panel::RtPanel::new()],
     settings: [RaySettings],
     background_registration: true,
+    register: |reg| {
+        reg.register_legacy_setting_alias("antialias", "ray_antialias");
+    },
 }

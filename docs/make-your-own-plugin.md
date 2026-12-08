@@ -312,6 +312,9 @@ patinae_plugin! {
     description: "Example settings plugin",
     commands: [HelloCommand],
     settings: [HelloSettings],
+    register: |reg| {
+        reg.register_legacy_setting_alias("hello_mode", "hello_style");
+    },
 }
 ```
 
@@ -323,6 +326,11 @@ set hello_enabled, off
 set hello_scale, 1.5
 get hello_style
 ```
+
+If a plugin renames a setting, it can register one deprecated name for the
+canonical setting it owns. In this example, `set`, `get`, and `unset` accept
+`hello_mode` and print `'hello_mode' is deprecated, use 'hello_style' instead`.
+Unloading the plugin removes both names.
 
 Read the current values in command code through typed context helpers:
 
