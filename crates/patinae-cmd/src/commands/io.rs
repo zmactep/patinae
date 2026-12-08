@@ -2236,7 +2236,7 @@ mod prs_tests {
     }
 
     fn write_legacy_prs(path: &Path) {
-        let data = rmp_serde::to_vec(&Session::new()).unwrap();
+        let data = rmp_serde::to_vec_named(&Session::new()).unwrap();
         let file = File::create(path).unwrap();
         let mut encoder = GzEncoder::new(file, Compression::default());
         encoder.write_all(&data).unwrap();

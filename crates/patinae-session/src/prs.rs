@@ -11,13 +11,15 @@ use patinae_scene::Session;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
+mod early;
 mod legacy_colors;
+mod positional;
 mod value_de;
 
 /// Current native PRS document format version.
 ///
-/// Version 8 stores tagged colors on atoms, with global representation defaults.
-pub const PRS_FORMAT_VERSION: u32 = 8;
+/// Version 9 identifies extensible records by their string field names.
+pub const PRS_FORMAT_VERSION: u32 = 9;
 
 /// Format version assigned to legacy raw [`Session`] files.
 pub const PRS_LEGACY_FORMAT_VERSION: u32 = 1;
@@ -41,6 +43,8 @@ pub struct PrsDocument {
     pub producer_version: Option<String>,
     /// Scene session payload.
     pub session: Session,
+    #[serde(skip)]
+    skipped_fields: bool,
 }
 
 impl std::fmt::Debug for PrsDocument {
@@ -65,6 +69,7 @@ impl PrsDocument {
             prs_format_version: PRS_LEGACY_FORMAT_VERSION,
             producer: None,
             producer_version: None,
+            skipped_fields: false,
             session,
         }
     }
@@ -144,13 +149,29 @@ pub fn load_prs_document(path: &Path) -> Result<PrsDocument, PrsError> {
 /// current PRS document or legacy raw session.
 pub fn decode_prs_document(bytes: impl AsRef<[u8]>) -> Result<PrsDocument, PrsError> {
     let staged = stage_prs_payload(bytes.as_ref())?;
-    match PrsDocument::deserialize(value_de::Deserializer(&staged)) {
-        Ok(document) => Ok(document),
-        Err(envelope_error) => match Session::deserialize(value_de::Deserializer(&staged)) {
-            Ok(session) => Ok(PrsDocument::legacy(session)),
-            Err(_) => Err(PrsError::Deserialize(envelope_error)),
-        },
+    let reader = value_de::Deserializer::prs(&staged.root, &staged.context);
+    let mut document = if staged.version.is_some() {
+        PrsDocument::deserialize(reader)?
+    } else {
+        PrsDocument::legacy(Session::deserialize(reader)?)
+    };
+    document.skipped_fields = staged.context.skipped.get();
+    Ok(document)
+}
+
+/// Decode an uncompressed raw session snapshot, including historical positional layouts.
+///
+/// # Errors
+/// Returns an error for a PRS envelope or invalid session data.
+pub fn decode_session_snapshot(bytes: &[u8]) -> Result<Session, PrsError> {
+    let staged = stage_prs_payload(bytes)?;
+    if staged.version.is_some() {
+        return Err(invalid("expected a raw session snapshot"));
     }
+    Ok(Session::deserialize(value_de::Deserializer::prs(
+        &staged.root,
+        &staged.context,
+    ))?)
 }
 
 const REGISTRY_MOLECULES_INDEX: usize = 0;
@@ -159,7 +180,13 @@ const REGISTRY_LABELS_INDEX: usize = 10;
 const MOLECULE_DATA_INDEX: usize = 0;
 const INVALID_ATOM_INDEX: u64 = u32::MAX as u64;
 
-fn stage_prs_payload(bytes: &[u8]) -> Result<Value, PrsError> {
+struct StagedPayload {
+    root: Value,
+    version: Option<u64>,
+    context: value_de::ReadContext,
+}
+
+fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
     let mut cursor = Cursor::new(bytes);
     let mut root = rmpv::decode::read_value(&mut cursor)
         .map_err(|error| PrsError::InvalidData(format!("invalid MessagePack: {error}")))?;
@@ -170,47 +197,32 @@ fn stage_prs_payload(bytes: &[u8]) -> Result<Value, PrsError> {
         )));
     }
 
-    migrate_positional_compatibility(&mut root)?;
-    legacy_colors::migrate(&mut root)?;
-    migrate_line_settings_layout(&mut root)?;
+    let (version, _) = session_value(&root)?;
+    if let Some(version) = version.filter(|v| !(1..=u64::from(PRS_FORMAT_VERSION)).contains(v)) {
+        return Err(invalid(format!("unsupported PRS format version {version}")));
+    }
+    let mut context = value_de::ReadContext {
+        named_only: version == Some(9),
+        ..Default::default()
+    };
+    if !context.named_only {
+        context.epoch = early::migrate(&mut root)?;
+        if let Some(settings) =
+            optional_struct_field_mut(session_value_mut(&mut root)?, "settings", 6)
+        {
+            migrate_positional_settings_layout(settings)?;
+        }
+        legacy_colors::migrate(&mut root)?;
+    }
     let (format_version, session) = session_value(&root)?;
     let registry = struct_field(session, "registry", 0, "Session")?;
     validate_registry(registry, format_version)?;
 
-    Ok(root)
-}
-
-fn migrate_line_settings_layout(root: &mut Value) -> Result<(), PrsError> {
-    let session = session_value_mut(root)?;
-    let line = optional_struct_field_mut(session, "settings", 6)
-        // After the root settings migration, LineSettings is at position 14.
-        .and_then(|settings| optional_struct_field_mut(settings, "line", 14));
-    if let Some(Value::Array(fields)) = line {
-        // Before line_width, the sole field was color. Run after legacy color
-        // migration, which still relies on that historical color position.
-        if fields.len() == 1 {
-            fields.insert(
-                0,
-                Value::F32(patinae_settings::groups::LineSettings::default().width),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn migrate_positional_compatibility(root: &mut Value) -> Result<(), PrsError> {
-    let session = session_value_mut(root)?;
-    let Value::Array(session_fields) = session else {
-        return Ok(());
-    };
-    let settings = session_fields
-        .get_mut(6)
-        .ok_or_else(|| invalid("positional Session has no settings field"))?;
-    migrate_positional_settings_layout(settings)?;
-    let registry = session_fields
-        .get_mut(0)
-        .ok_or_else(|| invalid("positional Session has no registry field"))?;
-    migrate_positional_override_layouts(registry)
+    Ok(StagedPayload {
+        root,
+        version,
+        context,
+    })
 }
 
 fn migrate_positional_settings_layout(settings: &mut Value) -> Result<(), PrsError> {
@@ -218,7 +230,7 @@ fn migrate_positional_settings_layout(settings: &mut Value) -> Result<(), PrsErr
         return Ok(());
     };
     if fields.len() == 17 {
-        fields.insert(7, default_measurement_settings_value()?);
+        fields.insert(7, Value::Map(Vec::new()));
         return Ok(());
     }
     if fields.len() != 18 {
@@ -235,85 +247,30 @@ fn migrate_positional_settings_layout(settings: &mut Value) -> Result<(), PrsErr
     let old_measurement = fields
         .pop()
         .ok_or_else(|| invalid("old positional Settings omit measurement"))?;
-    let old_measurement = value_array(&old_measurement, "legacy MeasurementSettings")?;
-    if old_measurement.len() != 17 {
+    let Value::Array(mut values) = old_measurement else {
+        return Err(invalid("expected positional MeasurementSettings"));
+    };
+    if values.len() != 17 {
         return Err(invalid(format!(
             "legacy MeasurementSettings has {} fields; expected 17",
-            old_measurement.len()
+            values.len()
         )));
     }
-    let Value::Array(mut current) = default_measurement_settings_value()? else {
-        return Err(invalid("MeasurementSettings defaults are not positional"));
-    };
-    current[0] = old_measurement[0].clone();
-    current[1] = old_measurement[1].clone();
-    current[2] = old_measurement[2].clone();
-    current[3..=15].clone_from_slice(&old_measurement[4..=16]);
-    fields.insert(7, Value::Array(current));
-    Ok(())
-}
-
-fn default_measurement_settings_value() -> Result<Value, PrsError> {
-    let bytes = rmp_serde::to_vec(&patinae_settings::groups::MeasurementSettings::default())
-        .map_err(PrsError::Serialize)?;
-    let mut cursor = Cursor::new(bytes);
-    rmpv::decode::read_value(&mut cursor)
-        .map_err(|error| invalid(format!("invalid measurement defaults: {error}")))
-}
-
-fn migrate_positional_override_layouts(registry: &mut Value) -> Result<(), PrsError> {
-    let Value::Array(fields) = registry else {
-        return Ok(());
-    };
-    if let Some(molecules) = fields.get_mut(0) {
-        migrate_positional_snapshot_overrides(molecules, 3, "molecule")?;
-    }
-    if let Some(maps) = fields.get_mut(2) {
-        migrate_positional_snapshot_overrides(maps, 8, "map")?;
-    }
-    Ok(())
-}
-
-fn migrate_positional_snapshot_overrides(
-    owners: &mut Value,
-    overrides_index: usize,
-    label: &str,
-) -> Result<(), PrsError> {
-    let Value::Array(owners) = owners else {
-        return Err(invalid(format!(
-            "positional {label} owners are not an array"
-        )));
-    };
-    for (index, owner) in owners.iter_mut().enumerate() {
-        let Value::Array(pair) = owner else {
-            return Err(invalid(format!(
-                "invalid {label} owner pair at index {index}"
-            )));
-        };
-        let Some(Value::Array(snapshot)) = pair.get_mut(1) else {
-            return Err(invalid(format!(
-                "invalid positional {label} snapshot at index {index}"
-            )));
-        };
-        let Some(overrides) = snapshot.get_mut(overrides_index) else {
-            return Err(invalid(format!(
-                "positional {label} snapshot {index} has no overrides field"
-            )));
-        };
-        let Value::Array(overrides) = overrides else {
-            continue;
-        };
-        if overrides.len() == 11 {
-            overrides.pop();
-        }
-    }
+    // This layout stored an obsolete field in slot 3, before
+    // label_size was introduced. The remaining fields form the v8 prefix.
+    values.remove(3);
+    fields.insert(7, Value::Array(values));
     Ok(())
 }
 
 fn session_value(root: &Value) -> Result<(Option<u64>, &Value), PrsError> {
     match root {
         Value::Map(fields) => {
-            if let Some(session) = map_value(fields, "session") {
+            if map_value(fields, "prs_format_version").is_some()
+                || map_value(fields, "session").is_some()
+            {
+                let session = map_value(fields, "session")
+                    .ok_or_else(|| invalid("PRS document has no Session payload"))?;
                 let format_version = map_value(fields, "prs_format_version")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| invalid("PRS document has no integer format version"))?;
@@ -387,12 +344,14 @@ fn session_value_mut(root: &mut Value) -> Result<&mut Value, PrsError> {
 
 fn validate_registry(registry: &Value, format_version: Option<u64>) -> Result<(), PrsError> {
     let field_count = struct_field_count(registry, "ObjectRegistrySnapshot")?;
+    let named_format = matches!(format_version, None | Some(9));
     let valid_arity = match format_version {
+        Some(9) => registry.is_map(),
         Some(3..=8) => field_count == 11,
         Some(2) => matches!(field_count, 8 | 9),
         Some(1) => (7..=9).contains(&field_count),
         Some(version) => return Err(invalid(format!("unsupported PRS format version {version}"))),
-        None => (7..=11).contains(&field_count),
+        None => registry.is_map() || (7..=11).contains(&field_count),
     };
     if !valid_arity {
         return Err(invalid(format!(
@@ -400,6 +359,7 @@ fn validate_registry(registry: &Value, format_version: Option<u64>) -> Result<()
         )));
     }
     validate_named_fields(
+        named_format,
         registry,
         &[
             "molecules",
@@ -431,20 +391,20 @@ fn validate_registry(registry: &Value, format_version: Option<u64>) -> Result<()
         REGISTRY_MOLECULES_INDEX,
         "ObjectRegistrySnapshot",
     )?;
-    validate_molecules(molecules)?;
+    validate_molecules(molecules, named_format)?;
 
     if let Some(measurements) =
         optional_struct_field(registry, "measurements", REGISTRY_MEASUREMENTS_INDEX)
     {
-        validate_measurements(measurements)?;
+        validate_measurements(measurements, named_format)?;
     }
     if let Some(labels) = optional_struct_field(registry, "labels", REGISTRY_LABELS_INDEX) {
-        validate_labels(labels)?;
+        validate_labels(labels, named_format)?;
     }
     Ok(())
 }
 
-fn validate_molecules(molecules: &Value) -> Result<(), PrsError> {
+fn validate_molecules(molecules: &Value, named_format: bool) -> Result<(), PrsError> {
     for (index, owner) in value_array(molecules, "registry molecules")?
         .iter()
         .enumerate()
@@ -457,6 +417,7 @@ fn validate_molecules(molecules: &Value) -> Result<(), PrsError> {
         }
         validate_struct_arity(&pair[1], &[5], "MoleculeObjectSnapshot")?;
         validate_named_fields(
+            named_format,
             &pair[1],
             &[
                 "molecule",
@@ -482,6 +443,7 @@ fn validate_molecules(molecules: &Value) -> Result<(), PrsError> {
         )?;
         validate_struct_arity(molecule, &[10, 11, 12], "ObjectMolecule")?;
         validate_named_fields(
+            named_format,
             molecule,
             &[
                 "atoms",
@@ -521,7 +483,7 @@ fn validate_molecules(molecules: &Value) -> Result<(), PrsError> {
     Ok(())
 }
 
-fn validate_measurements(measurements: &Value) -> Result<(), PrsError> {
+fn validate_measurements(measurements: &Value, named_format: bool) -> Result<(), PrsError> {
     for (owner_index, owner) in value_array(measurements, "measurement owners")?
         .iter()
         .enumerate()
@@ -530,6 +492,7 @@ fn validate_measurements(measurements: &Value) -> Result<(), PrsError> {
         let snapshot = &pair[1];
         validate_struct_arity(snapshot, &[5, 6], "MeasurementObjectSnapshot")?;
         validate_named_fields(
+            named_format,
             snapshot,
             &[
                 "kind",
@@ -549,6 +512,7 @@ fn validate_measurements(measurements: &Value) -> Result<(), PrsError> {
         {
             validate_struct_arity(entity, &[1, 2, 3], "MeasurementEntity")?;
             validate_named_fields(
+                named_format,
                 entity,
                 &["anchors", "presentation", "label_offset"],
                 &["anchors"],
@@ -562,6 +526,7 @@ fn validate_measurements(measurements: &Value) -> Result<(), PrsError> {
                 validate_anchor(
                     anchor,
                     &format!("measurement {owner_index}/{entity_index}/{anchor_index}"),
+                    named_format,
                 )?;
             }
         }
@@ -569,12 +534,13 @@ fn validate_measurements(measurements: &Value) -> Result<(), PrsError> {
     Ok(())
 }
 
-fn validate_labels(labels: &Value) -> Result<(), PrsError> {
+fn validate_labels(labels: &Value, named_format: bool) -> Result<(), PrsError> {
     for (owner_index, owner) in value_array(labels, "label owners")?.iter().enumerate() {
         let pair = owner_pair(owner, "label", owner_index)?;
         let snapshot = &pair[1];
         validate_struct_arity(snapshot, &[4], "LabelObjectSnapshot")?;
         validate_named_fields(
+            named_format,
             snapshot,
             &["state", "entities", "presentation", "revisions"],
             &["state", "entities"],
@@ -584,21 +550,27 @@ fn validate_labels(labels: &Value) -> Result<(), PrsError> {
         for (entity_index, entity) in value_array(entities, "label entities")?.iter().enumerate() {
             validate_struct_arity(entity, &[3, 4], "LabelEntity")?;
             validate_named_fields(
+                named_format,
                 entity,
                 &["anchor", "text", "presentation", "label_offset"],
                 &["anchor", "text"],
                 "LabelEntity",
             )?;
             let anchor = struct_field(entity, "anchor", 0, "LabelEntity")?;
-            validate_anchor(anchor, &format!("label {owner_index}/{entity_index}"))?;
+            validate_anchor(
+                anchor,
+                &format!("label {owner_index}/{entity_index}"),
+                named_format,
+            )?;
         }
     }
     Ok(())
 }
 
-fn validate_anchor(anchor: &Value, label: &str) -> Result<(), PrsError> {
+fn validate_anchor(anchor: &Value, label: &str, named_format: bool) -> Result<(), PrsError> {
     validate_struct_arity(anchor, &[2, 3, 4], "AtomAnchor")?;
     validate_named_fields(
+        named_format,
         anchor,
         &["object_name", "atom_index", "orphaned", "instance"],
         &["object_name", "atom_index"],
@@ -632,8 +604,10 @@ fn validate_instance_state(state: &Value, atom_count: usize) -> Result<(), PrsEr
     let Some(table) = optional_struct_field(state, "instances", 6).filter(|v| !v.is_nil()) else {
         return Ok(());
     };
-    let table = patinae_mol::InstanceTable::deserialize(value_de::Deserializer(table))
-        .map_err(|e| invalid(format!("invalid instance table: {e}")))?;
+    let context = value_de::ReadContext::default();
+    let table =
+        patinae_mol::InstanceTable::deserialize(value_de::Deserializer::prs(table, &context))
+            .map_err(|e| invalid(format!("invalid instance table: {e}")))?;
     table
         .validate(atom_count)
         .map_err(|e| invalid(format!("invalid instance table: {e}")))
@@ -662,11 +636,16 @@ fn validate_struct_arity(value: &Value, accepted: &[usize], label: &str) -> Resu
 }
 
 fn validate_named_fields(
+    named_format: bool,
     value: &Value,
     allowed: &[&str],
     required: &[&str],
     label: &str,
 ) -> Result<(), PrsError> {
+    if named_format {
+        // Required fields and duplicates are checked by the named record reader.
+        return Ok(());
+    }
     let Value::Map(fields) = value else {
         return Ok(());
     };
@@ -764,6 +743,11 @@ fn log_prs_document_warnings(document: &PrsDocument) {
 
 fn prs_document_warning_messages(document: &PrsDocument) -> Vec<String> {
     let mut warnings = Vec::new();
+    if document.skipped_fields {
+        warnings.push(
+            "Skipped unrecognized PRS fields. Saving this session will omit those fields.".into(),
+        );
+    }
 
     if document.prs_format_version == PRS_LEGACY_FORMAT_VERSION
         && document.producer.is_none()
@@ -840,6 +824,194 @@ fn read_prs_bytes(path: &Path) -> Result<Vec<u8>, PrsError> {
 }
 
 #[cfg(test)]
+fn saved_tree(session: &Session) -> Value {
+    let mut compressed = Vec::new();
+    write_prs(session, &mut compressed).unwrap();
+    rmpv::decode::read_value(&mut GzDecoder::new(compressed.as_slice())).unwrap()
+}
+
+#[cfg(test)]
+fn named_entries_at<'a>(mut value: &'a mut Value, path: &[&str]) -> &'a mut Vec<(Value, Value)> {
+    for key in path {
+        value = tests::test_map_field_mut(value, key);
+    }
+    let Value::Map(entries) = value else {
+        panic!("expected named record at {path:?}")
+    };
+    entries
+}
+
+#[test]
+fn v9_reordered_fields_defaults_unknown_overrides_and_resave() {
+    use patinae_scene::Object;
+    fn reverse_keys(value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(reverse_keys),
+            Value::Map(entries) => {
+                entries.reverse();
+                entries
+                    .iter_mut()
+                    .for_each(|(_, value)| reverse_keys(value));
+            }
+            _ => {}
+        }
+    }
+
+    let mut session = tests::cartoon_session_with_restore();
+    session.settings.ui.transparent_panels = true;
+    session.settings.ui.orthoscopic = false;
+    session
+        .registry
+        .get_molecule_mut("mol")
+        .unwrap()
+        .get_or_create_overrides()
+        .cartoon
+        .power = Some(2.75);
+    let mut tree = saved_tree(&session);
+    reverse_keys(&mut tree);
+    let decode = |tree: &Value| decode_prs_document(tests::encode_test_value(tree)).unwrap();
+    assert!(decode(&tree).warning_messages().is_empty());
+    let ui = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+    assert!(!ui.iter().any(|(key, _)| key.as_str() == Some("antialias")));
+    ui.retain(|(key, _)| key.as_str() != Some("selection_width"));
+    ui.push(("antialias".into(), 4.into()));
+    named_entries_at(&mut tree, &["session", "registry"]).push(("future".into(), Value::Nil));
+    let registry = tests::test_map_field_mut(session_value_mut(&mut tree).unwrap(), "registry");
+    let Value::Array(owners) = tests::test_map_field_mut(registry, "molecules") else {
+        unreachable!()
+    };
+    let Value::Array(first) = &mut owners[0] else {
+        unreachable!()
+    };
+    named_entries_at(&mut first[1], &[]).push(("future_snapshot".into(), Value::Nil));
+    named_entries_at(&mut first[1], &["molecule"])
+        .push(("future_molecular_data".into(), Value::Nil));
+    let cartoon = named_entries_at(&mut first[1], &["overrides", "cartoon"]);
+    cartoon.retain(|(key, _)| key.as_str() != Some("sampling"));
+    cartoon.push(("retired_option".into(), 2.into()));
+
+    let document = decode(&tree);
+    let ui = &document.session.settings.ui;
+    assert!(ui.transparent_panels);
+    assert!(!ui.orthoscopic);
+    assert_eq!(
+        ui.selection_width,
+        Session::new().settings.ui.selection_width
+    );
+    let overrides = document
+        .session
+        .registry
+        .get_molecule("mol")
+        .unwrap()
+        .overrides()
+        .unwrap();
+    assert_eq!(overrides.cartoon.power, Some(2.75));
+    assert_eq!(overrides.cartoon.sampling, None);
+    assert_eq!(document.warning_messages().len(), 1);
+    assert!(document.warning_messages()[0].contains("omit"));
+    let clean = saved_tree(&document.session);
+    assert!(decode(&clean).warning_messages().is_empty());
+}
+
+#[test]
+fn v9_reports_malformed_known_records_and_rejects_positional_ui() {
+    let base = saved_tree(&tests::cartoon_session_with_restore());
+    for (field, bad) in [
+        ("selection_width", Value::from("bad")),
+        ("transparent_panels", Value::from(1)),
+    ] {
+        let mut tree = base.clone();
+        let fields = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+        fields
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some(field))
+            .unwrap()
+            .1 = bad;
+        let err = decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("settings") && err.contains("ui") && err.contains(field),
+            "{err}"
+        );
+    }
+    for key in ["selection_width", "future_field"] {
+        let mut tree = base.clone();
+        let fields = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+        fields.extend([(key.into(), 7.into()), (key.into(), 8.into())]);
+        let err = decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate") && err.contains(key), "{err}");
+    }
+    let mut tree = base.clone();
+    named_entries_at(&mut tree, &["session", "registry"])
+        .retain(|(key, _)| key.as_str() != Some("render_order"));
+    assert!(decode_prs_document(tests::encode_test_value(&tree))
+        .unwrap_err()
+        .to_string()
+        .contains("render_order"));
+
+    let mut tree = base;
+    let settings = tests::test_map_field_mut(session_value_mut(&mut tree).unwrap(), "settings");
+    let ui = tests::test_map_field_mut(settings, "ui");
+    // All three trailing values are booleans. A positional reader can silently
+    // assign them to the wrong options after the declaration order changes.
+    *ui = Value::Array(vec![
+        "Dark".into(),
+        "Residues".into(),
+        0.5.into(),
+        4.into(),
+        3.5.into(),
+        true.into(),
+        false.into(),
+        false.into(),
+    ]);
+    let err = decode_prs_document(tests::encode_test_value(&tree))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ui") && err.contains("named record"), "{err}");
+    *tests::test_map_field_mut(&mut tree, "prs_format_version") = 8.into();
+    let legacy = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert!(legacy.session.settings.ui.transparent_panels);
+    assert!(!legacy.session.settings.ui.opaque_background);
+    assert!(!legacy.session.settings.ui.orthoscopic);
+    assert_eq!(legacy.session.settings.ui.selection_width, 3.5);
+}
+
+#[test]
+fn raw_named_snapshot_and_legacy_document_share_field_compatibility() {
+    let mut tree = saved_tree(&Session::new());
+    *tests::test_map_field_mut(&mut tree, "prs_format_version") = 8.into();
+    named_entries_at(&mut tree, &["session", "settings", "ui"])
+        .push(("antialias".into(), 4.into()));
+    let legacy = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert!(legacy.warning_messages().is_empty());
+    let raw = session_value_mut(&mut tree).unwrap();
+    named_entries_at(raw, &["registry"]).push(("future".into(), Value::Nil));
+    let bytes = tests::encode_test_value(raw);
+    assert!(decode_session_snapshot(&bytes).is_ok());
+    assert!(decode_prs_document(&bytes)
+        .unwrap()
+        .warning_messages()
+        .iter()
+        .any(|w| w.contains("omit")));
+}
+
+#[test]
+fn raw_snapshot_rejects_envelopes_including_v1_without_producer() {
+    let current = saved_tree(&Session::new());
+    let (_, session) = session_value(&current).unwrap();
+    let legacy = Value::Map(vec![
+        ("prs_format_version".into(), 1.into()),
+        ("session".into(), session.clone()),
+    ]);
+    for tree in [legacy, current] {
+        assert!(decode_session_snapshot(&tests::encode_test_value(&tree)).is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use lin_alg::f32::{Mat4, Vec3};
@@ -877,7 +1049,7 @@ mod tests {
         fn binary_decode(bytes: &[u8]) -> Result<PrsDocument, PrsError> {
             let staged = stage_prs_payload(bytes)?;
             let mut encoded = Vec::new();
-            rmpv::encode::write_value(&mut encoded, &staged).unwrap();
+            rmpv::encode::write_value(&mut encoded, &staged.root).unwrap();
             match rmp_serde::from_slice::<PrsDocument>(&encoded) {
                 Ok(document) => Ok(document),
                 Err(error) => rmp_serde::from_slice::<Session>(&encoded)
@@ -925,6 +1097,22 @@ mod tests {
             let original = fs::read(&path).unwrap();
             let bytes = read_prs_bytes(&path).unwrap();
             match (binary_decode(&bytes), decode_prs_document(&bytes)) {
+                (Err(_), Ok(actual)) if name == "1bna_new.prs" => {
+                    let mol = actual
+                        .session
+                        .registry
+                        .get_molecule("1BNA")
+                        .unwrap()
+                        .molecule();
+                    assert_eq!((mol.atom_count(), mol.bond_count()), (566, 544));
+                    let current = saved_tree(&actual.session);
+                    let bytes = encode_test_value(&current);
+                    assert_eq!(
+                        snapshot(&decode_prs_document(&bytes).unwrap()),
+                        snapshot(&binary_decode(&bytes).unwrap())
+                    );
+                    accepted += 1;
+                }
                 (Ok(expected), Ok(actual)) => {
                     assert_eq!(snapshot(&actual), snapshot(&expected), "{name}");
                     assert_eq!(
@@ -964,11 +1152,10 @@ mod tests {
             }
             assert_eq!(fs::read(path).unwrap(), original);
         }
-        // The pre-existing migrations reject the other five local files too.
-        // This test guards parity with that baseline, not new format migrations.
+        // The raw v0.3.3 and versioned v3 samples are both supported.
         assert_eq!(
-            accepted, 1,
-            "the supported legacy v3 fixture must remain readable"
+            accepted, 2,
+            "the supported legacy fixtures must remain readable"
         );
     }
 
@@ -980,7 +1167,7 @@ mod tests {
         (dir, path)
     }
 
-    fn cartoon_session_with_restore() -> Session {
+    pub(super) fn cartoon_session_with_restore() -> Session {
         let mut session = Session::new();
         let mut mol = ObjectMolecule::new("mol");
         mol.add_atom(Atom::new("CA", Element::Carbon));
@@ -1670,7 +1857,7 @@ mod tests {
     fn legacy_raw_session_loads_as_format_v1_without_producer_metadata() {
         let session = Session::new();
         let (dir, path) = temp_prs_path("legacy_empty");
-        let data = rmp_serde::to_vec(&session).unwrap();
+        let data = rmp_serde::to_vec_named(&session).unwrap();
         write_prs_bytes(&path, &data).unwrap();
 
         let document = load_prs_document(&path).unwrap();
@@ -1766,7 +1953,13 @@ mod tests {
             assert!(object.overrides().is_none());
             assert_eq!(
                 loaded.prs_format_version,
-                if raw_session { 1 } else { PRS_FORMAT_VERSION }
+                if raw_session {
+                    1
+                } else if named {
+                    PRS_FORMAT_VERSION
+                } else {
+                    8
+                }
             );
 
             // Re-saving a migrated session must not change its color or width.
@@ -1893,26 +2086,21 @@ mod tests {
     fn legacy_named_and_positional_documents_default_recent_fields() {
         for named in [true, false] {
             let session = Session::new();
-            let document = PrsDocumentRef {
-                prs_format_version: PRS_FORMAT_VERSION,
-                producer: PRS_PRODUCER,
-                producer_version: PRS_PRODUCER_VERSION,
-                session: &session,
-            };
-            let bytes = if named {
-                rmp_serde::to_vec_named(&document).unwrap()
+            let mut value = if named {
+                named_test_document(&session)
             } else {
-                rmp_serde::to_vec(&document).unwrap()
+                positional_test_document(&session)
             };
-            let mut cursor = Cursor::new(bytes);
-            let mut value = rmpv::decode::read_value(&mut cursor).unwrap();
             strip_recent_fields(&mut value);
             let mut legacy_bytes = Vec::new();
             rmpv::encode::write_value(&mut legacy_bytes, &value).unwrap();
 
             let decoded = decode_prs_document(legacy_bytes).unwrap();
 
-            assert_eq!(decoded.prs_format_version, PRS_FORMAT_VERSION);
+            assert_eq!(
+                decoded.prs_format_version,
+                if named { PRS_FORMAT_VERSION } else { 8 }
+            );
             assert!(decoded.session.recent_atoms.is_empty());
             assert_eq!(decoded.session.settings.behavior.max_recent_picks, -1);
         }
@@ -2112,6 +2300,7 @@ mod tests {
     fn current_v3_rejects_unknown_registry_and_invalid_annotation_data() {
         let session = cartoon_session_with_restore();
         let mut unknown_registry = named_test_document(&session);
+        *test_map_field_mut(&mut unknown_registry, "prs_format_version") = Value::from(3);
         let Value::Map(fields) = test_registry_value_mut(&mut unknown_registry) else {
             panic!("registry must be named");
         };
@@ -2195,17 +2384,26 @@ mod tests {
 
     fn positional_test_document(session: &Session) -> Value {
         let bytes = rmp_serde::to_vec(&PrsDocumentRef {
-            prs_format_version: PRS_FORMAT_VERSION,
+            prs_format_version: 8,
             producer: PRS_PRODUCER,
             producer_version: PRS_PRODUCER_VERSION,
             session,
         })
         .unwrap();
         let mut cursor = Cursor::new(bytes);
-        rmpv::decode::read_value(&mut cursor).unwrap()
+        let mut document = rmpv::decode::read_value(&mut cursor).unwrap();
+        insert_v8_ui_slot(&mut document);
+        document
     }
 
-    fn encode_test_value(value: &Value) -> Vec<u8> {
+    fn insert_v8_ui_slot(document: &mut Value) {
+        let session = session_value_mut(document).unwrap().as_array_mut_for_test();
+        session[6].as_array_mut_for_test()[1]
+            .as_array_mut_for_test()
+            .insert(3, Value::from(4));
+    }
+
+    pub(super) fn encode_test_value(value: &Value) -> Vec<u8> {
         let mut bytes = Vec::new();
         rmpv::encode::write_value(&mut bytes, value).unwrap();
         bytes
@@ -2228,7 +2426,7 @@ mod tests {
         entity[0].as_array_mut_for_test()
     }
 
-    fn test_map_field_mut<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
+    pub(super) fn test_map_field_mut<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
         let Value::Map(fields) = value else {
             panic!("value must be a map");
         };
@@ -2268,6 +2466,7 @@ mod tests {
             prs_format_version: PRS_FORMAT_VERSION,
             producer: Some(PRS_PRODUCER.to_string()),
             producer_version: Some("999.0.0".to_string()),
+            skipped_fields: false,
             session: Session::new(),
         };
 
@@ -2516,7 +2715,9 @@ mod tests {
         };
         let data = rmp_serde::to_vec(&document).unwrap();
 
-        let decoded = decode_prs_document(data).unwrap();
+        let mut value = rmpv::decode::read_value(&mut &data[..]).unwrap();
+        insert_v8_ui_slot(&mut value);
+        let decoded = decode_prs_document(encode_test_value(&value)).unwrap();
 
         assert_eq!(decoded.prs_format_version, 2);
         assert!(decoded.session.registry.is_empty());

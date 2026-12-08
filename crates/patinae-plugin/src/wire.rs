@@ -34,7 +34,7 @@ use patinae_settings::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// Runtime wire version for MessagePack DTOs.
-pub const RUNTIME_WIRE_VERSION: u32 = 22;
+pub const RUNTIME_WIRE_VERSION: u32 = 23;
 
 /// Maximum MessagePack payload copied across the runtime ABI.
 pub const MAX_WIRE_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
@@ -1211,7 +1211,10 @@ pub fn encode_session(session: &Session) -> Result<Vec<u8>, String> {
 ///
 /// Returns a string if the payload is too large or malformed.
 pub fn decode_session(bytes: &[u8]) -> Result<Session, String> {
-    decode(bytes)
+    if bytes.len() > MAX_WIRE_PAYLOAD_LEN {
+        return Err("wire payload exceeds ABI limit".into());
+    }
+    patinae_session::prs::decode_session_snapshot(bytes).map_err(|error| error.to_string())
 }
 
 /// Build a dynamic setting registry from wire entries.
@@ -1372,7 +1375,7 @@ mod tests {
             decoded.recent_atoms.paths().collect::<Vec<_>>(),
             paths.iter().map(String::as_str).collect::<Vec<_>>()
         );
-        assert_eq!(RUNTIME_WIRE_VERSION, 22);
+        assert_eq!(RUNTIME_WIRE_VERSION, 23);
     }
 
     #[test]
@@ -1392,7 +1395,7 @@ mod tests {
             session.clear_color,
             session.clear_color_set,
         );
-        let bytes = rmp_serde::to_vec(&legacy).unwrap();
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
 
         let decoded = decode_session(&bytes).unwrap();
 

@@ -3,6 +3,8 @@
 //! PRS staging already owns and validates this tree. Borrowing it keeps the
 //! MessagePack parsing code independent of the number of session schema types.
 
+use std::cell::Cell;
+
 use rmp_serde::decode::Error;
 use rmpv::Value;
 use serde::de::Error as _;
@@ -10,7 +12,87 @@ use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use serde::Deserializer as _;
 
 #[derive(Clone, Copy)]
-pub(super) struct Deserializer<'de>(pub(super) &'de Value);
+pub(super) struct Deserializer<'de>(&'de Value, Option<&'de ReadContext>);
+
+#[derive(Default)]
+pub(super) struct ReadContext {
+    pub(super) named_only: bool,
+    pub(super) epoch: Option<super::early::Epoch>,
+    pub(super) skipped: Cell<bool>,
+}
+
+impl<'de> Deserializer<'de> {
+    pub(super) fn prs(value: &'de Value, context: &'de ReadContext) -> Self {
+        Self(value, Some(context))
+    }
+
+    #[cfg(test)]
+    pub(super) fn plain(value: &'de Value) -> Self {
+        Self(value, None)
+    }
+
+    fn record<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        historical: impl FnOnce(usize) -> Option<&'static [&'static str]>,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        let Some(context) = self.1 else {
+            return self.deserialize_seq(visitor);
+        };
+        let entries = match self.0 {
+            Value::Map(pairs) => {
+                // In the usual writer order the keys are unique by construction.
+                if !pairs
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .eq(fields.iter().copied().map(Some))
+                {
+                    let mut seen = std::collections::HashSet::with_capacity(pairs.len());
+                    for (key, _) in pairs {
+                        let key = key.as_str().ok_or_else(|| {
+                            Error::custom(format!("{name}: expected a string key"))
+                        })?;
+                        if !seen.insert(key) {
+                            return Err(Error::custom(format!("{name}: duplicate field {key}")));
+                        }
+                    }
+                }
+                RecordEntries::Named(pairs.iter())
+            }
+            Value::Array(values) if !context.named_only => {
+                let historical = historical(values.len()).ok_or_else(|| {
+                    Error::custom(format!(
+                        "unsupported {name} positional layout ({} fields)",
+                        values.len()
+                    ))
+                })?;
+                if values.len() > historical.len() {
+                    return Err(Error::custom(format!(
+                        "{name}: unsupported positional field count {}",
+                        values.len()
+                    )));
+                }
+                RecordEntries::Positional(historical.iter().zip(values))
+            }
+            _ => return Err(Error::custom(format!("{name}: expected a named record"))),
+        };
+        let mut access = RecordAccess {
+            entries,
+            fields,
+            name,
+            context,
+            pending: None,
+            index: 0,
+        };
+        visitor.visit_map(&mut access)
+    }
+
+    fn child(self, value: &'de Value) -> Self {
+        Self(value, self.1)
+    }
+}
 
 impl<'de> IntoDeserializer<'de, Error> for Deserializer<'de> {
     type Deserializer = Self;
@@ -48,16 +130,30 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
             },
             Value::Binary(value) => visitor.visit_borrowed_bytes(value),
             Value::Array(values) => {
-                let mut seq = de::value::SeqDeserializer::new(values.iter().map(Deserializer));
-                let value = visitor.visit_seq(&mut seq)?;
-                seq.end()?;
+                let mut elements = values.iter();
+                let mut seq = de::value::SeqDeserializer::new(
+                    elements.by_ref().map(|value| self.child(value)),
+                );
+                let result = visitor.visit_seq(&mut seq);
+                let value = match result {
+                    Ok(value) => {
+                        seq.end()?;
+                        value
+                    }
+                    Err(error) => {
+                        return Err(Error::custom(format!(
+                            "[{}]: {error}",
+                            values.len().saturating_sub(elements.len() + 1)
+                        )))
+                    }
+                };
                 Ok(value)
             }
             Value::Map(values) => {
                 let mut map = de::value::MapDeserializer::new(
                     values
                         .iter()
-                        .map(|(key, value)| (Deserializer(key), Deserializer(value))),
+                        .map(|(key, value)| (self.child(key), self.child(value))),
                 );
                 let value = visitor.visit_map(&mut map)?;
                 map.end()?;
@@ -103,19 +199,21 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         match self.0 {
             Value::Map(values) => match values.as_slice() {
                 [(key, value)] => visitor.visit_enum(EnumAccess {
-                    key: Deserializer(key),
-                    value: Some(Deserializer(value)),
+                    name,
+                    key: self.child(key),
+                    value: Some(self.child(value)),
                 }),
                 _ => Err(Error::custom("expected a single-entry enum map")),
             },
             _ => visitor.visit_enum(EnumAccess {
+                name,
                 key: self,
                 value: None,
             }),
@@ -150,11 +248,16 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
 
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
+        name: &'static str,
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        self.deserialize_seq(visitor)
+        self.record(
+            name,
+            fields,
+            |len| super::positional::fields(name, len, self.1.and_then(|c| c.epoch)),
+            visitor,
+        )
     }
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -256,7 +359,69 @@ impl<'de> Deserializer<'de> {
     }
 }
 
+// A positional record presents frozen names to the same Serde visitor as a
+// named record. Values (including coordinates) remain borrowed from staging.
+enum RecordEntries<'a> {
+    Named(std::slice::Iter<'a, (Value, Value)>),
+    Positional(
+        std::iter::Zip<std::slice::Iter<'static, &'static str>, std::slice::Iter<'a, Value>>,
+    ),
+}
+
+struct RecordAccess<'de> {
+    name: &'static str,
+    entries: RecordEntries<'de>,
+    index: usize,
+    fields: &'static [&'static str],
+    context: &'de ReadContext,
+    pending: Option<(&'de str, &'de Value)>,
+}
+
+impl<'de> de::MapAccess<'de> for RecordAccess<'de> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        loop {
+            let pair = match &mut self.entries {
+                RecordEntries::Named(iter) => iter
+                    .next()
+                    .map(|(k, v)| (k.as_str().expect("validated record key"), v)),
+                RecordEntries::Positional(iter) => iter.next().map(|(k, v)| (*k, v)),
+            };
+            let Some((key, value)) = pair else {
+                return Ok(None);
+            };
+            let index = self.index;
+            self.index += 1;
+            if self.fields.get(index) == Some(&key) || self.fields.contains(&key) {
+                self.pending = Some((key, value));
+                return seed
+                    .deserialize(de::value::BorrowedStrDeserializer::new(key))
+                    .map(Some);
+            }
+            if matches!(self.entries, RecordEntries::Named(_))
+                && (self.context.named_only || !super::early::known_setting(self.name, key))
+            {
+                self.context.skipped.set(true);
+            }
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        let (key, value) = self
+            .pending
+            .take()
+            .ok_or_else(|| Error::custom("expected record key"))?;
+        seed.deserialize(Deserializer::prs(value, self.context))
+            .map_err(|error| Error::custom(format!("{key}: {error}")))
+    }
+}
+
 struct EnumAccess<'de> {
+    name: &'static str,
     key: Deserializer<'de>,
     value: Option<Deserializer<'de>>,
 }
@@ -275,7 +440,7 @@ impl<'de> de::VariantAccess<'de> for EnumAccess<'de> {
 
     fn unit_variant(self) -> Result<(), Error> {
         match self.value {
-            None | Some(Deserializer(Value::Nil)) => Ok(()),
+            None | Some(Deserializer(Value::Nil, _)) => Ok(()),
             Some(_) => Err(Error::custom("expected nil for unit variant")),
         }
     }
@@ -298,7 +463,15 @@ impl<'de> de::VariantAccess<'de> for EnumAccess<'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        self.tuple_variant(fields.len(), visitor)
+        let payload = self
+            .value
+            .ok_or_else(|| Error::custom("expected variant payload"))?;
+        payload.record(
+            self.name,
+            fields,
+            |_| super::positional::variant_fields(self.name, self.key.0.as_str()),
+            visitor,
+        )
     }
 }
 
@@ -354,7 +527,7 @@ mod tests {
         let mut bytes = Vec::new();
         rmpv::encode::write_value(&mut bytes, value).unwrap();
         let expected = rmp_serde::from_slice::<T>(&bytes);
-        let actual = T::deserialize(Deserializer(value));
+        let actual = T::deserialize(Deserializer::plain(value));
         match (expected, actual) {
             (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "input: {value:?}"),
             (Err(_), Err(_)) => {}
@@ -456,12 +629,12 @@ mod tests {
             compare::<u128>(&tree);
         }
         let value = Value::Binary(vec![0, 128, 255]);
-        let decoded = <&[u8]>::deserialize(Deserializer(&value)).unwrap();
+        let decoded = <&[u8]>::deserialize(Deserializer::plain(&value)).unwrap();
         assert_eq!(decoded, &[0, 128, 255]);
         let invalid_utf8 = rmpv::decode::read_value(&mut [0xa1, 0xff].as_slice()).unwrap();
         compare::<String>(&invalid_utf8);
         assert_eq!(
-            <&[u8]>::deserialize(Deserializer(&invalid_utf8)).unwrap(),
+            <&[u8]>::deserialize(Deserializer::plain(&invalid_utf8)).unwrap(),
             &[255]
         );
     }
@@ -481,7 +654,7 @@ mod tests {
         let mut bytes = Vec::new();
         rmpv::encode::write_value(&mut bytes, &value).unwrap();
         assert_eq!(
-            Ext::deserialize(Deserializer(&value)).unwrap(),
+            Ext::deserialize(Deserializer::plain(&value)).unwrap(),
             rmp_serde::from_slice::<Ext>(&bytes).unwrap()
         );
 

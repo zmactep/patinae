@@ -257,9 +257,10 @@ fn remove_field(value: &mut Value, name: &str, index: usize, old_len: usize) -> 
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, PrsError> {
-    let mut bytes = Vec::new();
-    rmpv::encode::write_value(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
-    Ok(rmp_serde::from_slice(&bytes)?)
+    let context = super::value_de::ReadContext::default();
+    Ok(T::deserialize(super::value_de::Deserializer::prs(
+        value, &context,
+    ))?)
 }
 
 fn atom_color(value: &Value) -> Result<ColorValue, PrsError> {

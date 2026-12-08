@@ -7,6 +7,7 @@ use crate::ColorValue;
 
 /// Top-level shading container. Global-only (not object-overridable).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ShadingSettings {
     pub mode: ShadingMode,
     pub common: CommonShadingSettings,

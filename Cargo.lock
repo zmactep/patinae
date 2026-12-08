@@ -4020,6 +4020,7 @@ dependencies = [
  "patinae-render",
  "patinae-scene",
  "patinae-select",
+ "patinae-session",
  "patinae-settings",
  "rmp-serde",
  "serde",
@@ -4398,13 +4399,9 @@ name = "prs-upgrade"
 version = "0.5.4"
 dependencies = [
  "anyhow",
- "flate2",
  "patinae-scene",
  "patinae-session",
- "patinae-settings",
- "rmp-serde",
- "rmpv",
- "serde",
+ "tempfile",
 ]
 
 [[package]]

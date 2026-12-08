@@ -13,7 +13,6 @@ pub enum RecentPickLimit {
 
 define_settings_group! {
     /// Behavioral and algorithmic defaults.
-    #[serde(default)]
     group_global BehaviorSettings {
         ignore_case: bool = true,
             name = "ignore_case";

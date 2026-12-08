@@ -15,6 +15,7 @@ patinae-scene = { workspace = true, features = ["render-bridge"] }
 patinae-mol = { workspace = true }
 patinae-render = { workspace = true }
 patinae-select = { workspace = true }
+patinae-session.workspace = true
 patinae-settings = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }

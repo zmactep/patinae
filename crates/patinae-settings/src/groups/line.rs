@@ -5,7 +5,6 @@ use crate::ColorValue;
 
 define_settings_group! {
     /// Line representation parameters.
-    #[serde(default)]
     group LineSettings / LineOverrides {
         // Screen-space width in physical pixels; the default uses native one-pixel lines.
         width: f32 = 1.0,
