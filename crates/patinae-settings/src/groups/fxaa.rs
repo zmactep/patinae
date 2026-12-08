@@ -1,14 +1,11 @@
 //! Fast approximate anti-aliasing (global-only).
 //!
-//! Single full-screen postprocess (Lottes 2009 / FXAA 3.11) that smooths
-//! impostor-representation
-//! silhouettes. Default-enabled because it is cheap (~0.3 ms at 1080p
-//! on M-series Apple GPUs) and noticeably improves edge quality.
+//! A single full-screen pass smooths edges detected in scene color or alpha coverage.
 
 use crate::define_settings_group;
 
 define_settings_group! {
-    /// Fast approximate anti-aliasing (FXAA 3.11).
+    /// Fast approximate anti-aliasing.
     group_global FxaaSettings {
         enabled: bool = true,
             name = "fxaa_enabled",
