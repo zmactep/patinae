@@ -693,6 +693,7 @@ mod tests {
                 named_palette: &self.session.named_palette,
                 movie: &self.session.movie,
                 settings: &self.session.settings,
+                dynamic_values: &self.session.registry.dynamic_settings,
                 clear_color: self.session.clear_color,
                 gpu_device: None,
                 gpu_queue: None,

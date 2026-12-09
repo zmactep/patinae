@@ -232,6 +232,7 @@ pub(crate) mod tests {
         let session = Session::new();
         WirePollInput {
             shared: WirePollSharedInput {
+                dynamic_values: Default::default(),
                 wire_version: RUNTIME_WIRE_VERSION,
                 scene_generation: 0,
                 object_names: vec![],

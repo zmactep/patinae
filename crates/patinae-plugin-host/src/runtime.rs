@@ -41,7 +41,7 @@ fn reborrow_renderer<'a>(
 impl PluginHost {
     pub fn broadcast(&mut self, msg: &AppMessage, bus: &mut MessageBus) {
         for plugin in &mut self.plugins {
-            if plugin.faulted {
+            if !plugin.library.activity.is_active() {
                 continue;
             }
             if let Some(handler) = &mut plugin.message_handler {
@@ -52,7 +52,7 @@ impl PluginHost {
                         plugin.metadata.name,
                         panic_payload_to_string(&panic_info),
                     );
-                    plugin.faulted = true;
+                    plugin.library.activity.disable();
                 }
             }
         }
@@ -255,7 +255,7 @@ impl PluginHost {
 
             poll_handler(plugin, &mut ctx);
             if ctx.executor_failure.is_some() {
-                plugin.faulted = true;
+                plugin.library.activity.disable();
             }
             for mut registration in plugin_reg_queue {
                 registration.executor = plugin.metadata.name.clone();
@@ -318,7 +318,7 @@ impl PluginHost {
 
     pub fn handle_hotkey(&mut self, binding: KeyBinding, bus: &mut MessageBus) -> bool {
         for plugin in &mut self.plugins {
-            if plugin.faulted {
+            if !plugin.library.activity.is_active() {
                 continue;
             }
             if let Some(action) = plugin.hotkeys.get(&binding) {
@@ -462,6 +462,10 @@ fn poll_shared_input_from_context(ctx: &SharedContext<'_>) -> WirePollSharedInpu
     let mut selection_names = ctx.selections.names();
     selection_names.sort_unstable();
     WirePollSharedInput {
+        dynamic_values: ctx
+            .dynamic_settings
+            .map(|r| r.active_values(ctx.dynamic_values))
+            .unwrap_or_default(),
         wire_version: RUNTIME_WIRE_VERSION,
         scene_generation: ctx.scene_generation,
         object_names: ctx.registry.names().map(ToOwned::to_owned).collect(),
@@ -729,7 +733,7 @@ fn run_triggered_hotkeys(
     ctx: &mut PollContext<'_>,
 ) {
     for binding in triggered {
-        if plugin.faulted {
+        if !plugin.library.activity.is_active() {
             continue;
         }
         if let Some(PluginKeyAction::Callback(cb)) = plugin.hotkeys.get_mut(binding) {
@@ -740,14 +744,14 @@ fn run_triggered_hotkeys(
                     plugin.metadata.name,
                     panic_payload_to_string(&panic_info),
                 );
-                plugin.faulted = true;
+                plugin.library.activity.disable();
             }
         }
     }
 }
 
 fn poll_handler(plugin: &mut LoadedPlugin, ctx: &mut PollContext<'_>) {
-    if plugin.faulted {
+    if !plugin.library.activity.is_active() {
         return;
     }
     if let Some(handler) = &mut plugin.message_handler {
@@ -759,7 +763,7 @@ fn poll_handler(plugin: &mut LoadedPlugin, ctx: &mut PollContext<'_>) {
                     plugin.metadata.name,
                     panic_payload_to_string(&panic_info),
                 );
-                plugin.faulted = true;
+                plugin.library.activity.disable();
             }
         }
     }
@@ -1494,6 +1498,7 @@ mod command_results {
         };
         let mut ctx = CommandContext::new(&mut viewer);
         let output = WireCommandOutput {
+            setting_objects: Default::default(),
             task_requests: Vec::new(),
             wire_version: RUNTIME_WIRE_VERSION - 1,
             result: Ok(()),
@@ -1503,8 +1508,13 @@ mod command_results {
             viewport_image: None,
             viewport_image_changed: false,
         };
-        let error =
-            apply_command_output(&mut ctx, output, CommandRuntimeRequirements::NONE).unwrap_err();
+        let error = apply_command_output(
+            &mut ctx,
+            output,
+            CommandRuntimeRequirements::NONE,
+            "fixture",
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("wire version mismatch"));
         assert!(ctx.take_output().is_empty());
         assert!(ctx.take_actions().is_empty());

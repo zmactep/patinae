@@ -1,16 +1,9 @@
-//! Dynamic settings — runtime-registered settings for plugins and extensions.
-//!
-//! Unlike the typed settings groups (which are compile-time structs), dynamic
-//! settings are registered at runtime and stored in a shared key-value store.
-//! The host dispatches `set`/`get`/`unset` commands to the store via
-//! [`SharedSettingStore`] (an `Arc<RwLock<DynamicSettingStore>>`).
-//!
-//! Values live on the plugin side. The host only holds an Arc reference
-//! for command dispatch.
+//! Runtime setting descriptors and the explicit values saved with a session.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use ahash::AHashMap;
+use serde::{Deserialize, Serialize};
 
 use crate::setting::{SettingType, SettingValue};
 use crate::side_effects::SideEffectCategory;
@@ -45,6 +38,40 @@ pub struct DynamicSettingDescriptor {
 }
 
 impl DynamicSettingDescriptor {
+    /// Validate an explicit session value against the current registration.
+    pub fn validate_value(&self, value: &SettingValue, object: Option<&str>) -> Result<(), String> {
+        if object.is_some() && !self.object_overridable {
+            return Err("object overrides are disabled".into());
+        }
+        if value.setting_type() != self.setting_type {
+            return Err(format!(
+                "expected {}, found {}",
+                self.setting_type,
+                value.setting_type()
+            ));
+        }
+        if matches!(value, SettingValue::Float3(v) if v.iter().any(|component| !component.is_finite()))
+        {
+            return Err("vector components must be finite".into());
+        }
+        if let Some(number) = value.as_float() {
+            if !number.is_finite() {
+                return Err("value must be finite".into());
+            }
+            if let Some(min) = self.min {
+                if number < min {
+                    return Err(format!("value {number} is outside the minimum {min}"));
+                }
+            }
+            if let Some(max) = self.max {
+                if number > max {
+                    return Err(format!("value {number} is outside the maximum {max}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this setting has named value variants.
     pub fn has_value_hints(&self) -> bool {
         !self.value_hints.is_empty()
@@ -79,15 +106,14 @@ impl DynamicSettingDescriptor {
 
 /// Key-value store for dynamic setting values (global + per-object).
 ///
-/// Owned by the plugin, shared with the host via [`SharedSettingStore`].
-/// The host writes values when `set` commands target dynamic settings;
-/// the plugin reads them during `poll()`.
-#[derive(Debug, Clone, Default)]
+/// Contains only explicit settings from one registered owner.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DynamicSettingStore {
     /// Global values: setting name → value.
-    global: AHashMap<String, SettingValue>,
+    global: BTreeMap<String, SettingValue>,
     /// Per-object overrides: object name → (setting name → value).
-    per_object: AHashMap<String, AHashMap<String, SettingValue>>,
+    per_object: BTreeMap<String, BTreeMap<String, SettingValue>>,
 }
 
 impl DynamicSettingStore {
@@ -151,10 +177,114 @@ impl DynamicSettingStore {
     }
 }
 
+/// Session values keyed by the stable name of the registering extension.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BTreeMap<String, DynamicSettingStore>")]
+pub struct DynamicSettingValues(BTreeMap<String, DynamicSettingStore>);
+
+impl From<BTreeMap<String, DynamicSettingStore>> for DynamicSettingValues {
+    fn from(mut owners: BTreeMap<String, DynamicSettingStore>) -> Self {
+        owners.retain(|_, store| {
+            store.per_object.retain(|_, values| !values.is_empty());
+            !store.global.is_empty() || !store.per_object.is_empty()
+        });
+        Self(owners)
+    }
+}
+
+impl DynamicSettingValues {
+    /// Whether this session has any explicit extension settings.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Find a saved value, including values whose owner is currently unavailable.
+    pub fn get(&self, owner: &str, name: &str, object: Option<&str>) -> Option<&SettingValue> {
+        let store = self.0.get(owner)?;
+        match object {
+            Some(object) => store.get_object(object, name),
+            None => store.get(name),
+        }
+    }
+
+    /// Set an explicit value, or remove it to inherit the current default.
+    pub fn assign(
+        &mut self,
+        owner: &str,
+        name: &str,
+        object: Option<&str>,
+        value: Option<SettingValue>,
+    ) {
+        if let Some(value) = value {
+            let store = self.0.entry(owner.to_owned()).or_default();
+            match object {
+                Some(object) => store.set_object(object, name, value),
+                None => store.set(name, value),
+            }
+        } else if let Some(store) = self.0.get_mut(owner) {
+            match object {
+                Some(object) => store.remove_object(object, name),
+                None => store.remove(name),
+            };
+            if store.global.is_empty() && store.per_object.is_empty() {
+                self.0.remove(owner);
+            }
+        }
+    }
+
+    /// Reconcile object overrides after renaming, replacing or deleting an object.
+    pub fn move_object(&mut self, old: &str, new: Option<&str>) {
+        self.0.retain(|_, store| {
+            if let Some(values) = store.per_object.remove(old) {
+                if let Some(new) = new {
+                    store.per_object.insert(new.to_owned(), values);
+                }
+            }
+            !store.global.is_empty() || !store.per_object.is_empty()
+        });
+    }
+
+    /// Remove all object overrides while retaining global values.
+    pub fn clear_objects(&mut self) {
+        self.retain_objects(|_| false);
+    }
+
+    /// Keep overrides only for objects present in the authoritative scene.
+    pub fn retain_objects(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|_, store| {
+            store.per_object.retain(|name, _| keep(name));
+            !store.global.is_empty() || !store.per_object.is_empty()
+        });
+    }
+
+    /// Visit every explicit value, including settings from inactive owners.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, Option<&str>, &SettingValue)> {
+        self.0.iter().flat_map(|(owner, store)| {
+            let globals = store
+                .iter()
+                .map(|(name, value)| (owner.as_str(), name, None, value));
+            let objects = store.per_object.iter().flat_map(move |(object, values)| {
+                values.iter().map(move |(name, value)| {
+                    (owner.as_str(), name.as_str(), Some(object.as_str()), value)
+                })
+            });
+            globals.chain(objects)
+        })
+    }
+
+    /// Accept changes to one owner's values from a detached plugin command.
+    pub fn replace_owner_from(&mut self, owner: &str, other: &mut Self) {
+        if let Some(store) = other.0.remove(owner) {
+            self.0.insert(owner.to_owned(), store);
+        } else {
+            self.0.remove(owner);
+        }
+    }
+}
+
 /// Thread-safe shared handle to a [`DynamicSettingStore`].
 ///
-/// The plugin creates this and gives a clone to the host during registration.
-/// Both sides share the same underlying store.
+/// SDK clients may use this handle for their own local snapshots.
 pub type SharedSettingStore = Arc<RwLock<DynamicSettingStore>>;
 
 // =============================================================================

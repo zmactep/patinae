@@ -385,10 +385,9 @@ impl SetCommand {
 
         // Dynamic object override
         if let Some(sel) = selection {
-            if setting.is_object_overridable()
-                && setting
-                    .set_object_value(sel, value.clone())
-                    .map_err(CmdError::execution)?
+            if setting
+                .set_object_value(ctx.viewer, sel, value.clone())
+                .map_err(CmdError::execution)?
             {
                 apply_side_effects_from_slice(ctx, setting.side_effects(), &name, &value);
                 ctx.viewer.request_redraw();
@@ -589,7 +588,13 @@ impl Command for GetCommand {
 
         if let Some(sel) = selection {
             if setting.is_object_overridable() {
-                if let Some(value) = setting.object_value(sel).map_err(CmdError::execution)? {
+                if setting.dynamic_descriptor().is_some() && !ctx.viewer.objects().contains(sel) {
+                    return Err(CmdError::object_not_found(sel.to_owned()));
+                }
+                if let Some(value) = setting
+                    .object_value(&ctx.viewer.session().registry.dynamic_settings, sel)
+                    .map_err(CmdError::execution)?
+                {
                     ctx.print(&format!(
                         " {}",
                         format_object_report(&setting, &value, sel, ctx.viewer.named_palette())
@@ -707,10 +712,9 @@ impl Command for UnsetCommand {
         }
 
         if let Some(sel) = selection {
-            if setting.is_object_overridable()
-                && setting
-                    .unset_object_value(sel)
-                    .map_err(CmdError::execution)?
+            if setting
+                .unset_object_value(ctx.viewer, sel)
+                .map_err(CmdError::execution)?
             {
                 ctx.viewer.request_redraw();
                 if !ctx.quiet {

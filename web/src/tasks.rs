@@ -521,6 +521,7 @@ async fn execute_work(state: Weak<RefCell<WebState>>, mut work: Work) {
                         needs_redraw,
                         width,
                         height,
+                        executor,
                         ..
                     } = &mut *host;
                     let mut adapter = patinae_scene::SessionAdapter {
@@ -529,7 +530,13 @@ async fn execute_work(state: Weak<RefCell<WebState>>, mut work: Work) {
                         render_context: None,
                         default_size: (*width, *height),
                     };
-                    let outcome = descriptor.apply_bytes(&mut adapter, &bytes, options, &config);
+                    let outcome = descriptor.apply_bytes(
+                        &mut adapter,
+                        &bytes,
+                        options,
+                        Some(executor.dynamic_settings()),
+                        &config,
+                    );
                     host.pending_warnings
                         .extend(outcome.diagnostics.iter().map(|d| d.message.clone()));
                     outcome

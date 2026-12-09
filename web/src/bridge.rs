@@ -1384,9 +1384,8 @@ impl WebState {
             data,
             name,
             format,
-            options.bond_tolerance,
-            options.auto_dss,
-            options.dss_algorithm,
+            options,
+            Some(self.executor.dynamic_settings()),
         )
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
         self.pending_warnings.extend(warnings);

@@ -177,7 +177,7 @@ fn render_settings(ctx: &CommandContext<'_, '_, dyn ViewerLike + '_>) -> String 
     names.extend(
         ctx.dynamic_settings()
             .into_iter()
-            .flat_map(|settings| settings.names().iter().map(String::as_str)),
+            .flat_map(|settings| settings.names().map(String::as_str)),
     );
 
     format!(
@@ -306,12 +306,10 @@ fn normalized_extension(extension: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
 
     use patinae_scene::{Session, SessionAdapter};
-    use patinae_settings::{
-        setting_names, DynamicSettingDescriptor, DynamicSettingStore, SettingType, SettingValue,
-    };
+    use patinae_settings::{setting_names, DynamicSettingDescriptor, SettingType, SettingValue};
 
     use crate::{
         CmdError, CommandExecutor, CommandOutput, FormatHandler, LoadedPluginCapability,
@@ -489,10 +487,7 @@ mod tests {
             };
             executor
                 .dynamic_settings_mut()
-                .register(
-                    descriptor,
-                    Arc::new(RwLock::new(DynamicSettingStore::new())),
-                )
+                .register("test", descriptor)
                 .expect("test setting should register");
         }
 

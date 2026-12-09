@@ -75,7 +75,9 @@ pub use side_effects::SideEffectCategory;
 pub use store::{GlobalSettings, SerializedSetting, UniqueId, UniqueSettings};
 
 // New typed settings system re-exports
-pub use dynamic::{DynamicSettingDescriptor, DynamicSettingStore, SharedSettingStore};
+pub use dynamic::{
+    DynamicSettingDescriptor, DynamicSettingStore, DynamicSettingValues, SharedSettingStore,
+};
 pub use groups::Settings;
 pub use macros::{FieldDescriptor, Merge, SettingDescriptor, SettingKind};
 pub use overrides::{ObjectOverrides, ResolvedSettings};

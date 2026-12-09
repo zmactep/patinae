@@ -29,6 +29,8 @@ pub struct SharedContext<'a> {
     pub named_palette: &'a NamedPalette,
     pub movie: &'a Movie,
     pub settings: &'a Settings,
+    /// Explicit extension values in the same scene snapshot.
+    pub dynamic_values: &'a patinae_settings::DynamicSettingValues,
     pub clear_color: [f32; 3],
 
     // GPU (optional — available when a wgpu surface is initialised)
@@ -75,6 +77,7 @@ impl<'a> SharedContext<'a> {
             named_palette: &session.named_palette,
             movie: &session.movie,
             settings: &session.settings,
+            dynamic_values: &session.registry.dynamic_settings,
             clear_color: session.clear_color,
             gpu_device,
             gpu_queue,
@@ -112,7 +115,7 @@ impl<'a> SharedContext<'a> {
     #[must_use]
     pub fn setting_value(&self, name: &str) -> Option<SettingValue> {
         self.resolve_setting(name)
-            .map(|setting| setting.global_value_from_settings(self.settings))
+            .map(|setting| setting.global_value_from_settings(self.settings, self.dynamic_values))
     }
 
     /// Read a setting as a boolean.

@@ -22,6 +22,17 @@ use crate::error::{CmdError, CmdResult};
 use super::objects::extract_molecule;
 use super::selecting::evaluate_selection;
 
+fn prs_warnings(
+    document: &patinae_session::PrsDocument,
+    registry: Option<&crate::DynamicSettingRegistry>,
+) -> Vec<String> {
+    let mut warnings = document.warning_messages();
+    if let Some(registry) = registry {
+        warnings.extend(registry.session_warnings(&document.session.registry.dynamic_settings));
+    }
+    warnings
+}
+
 /// Decode downloaded or supplied bytes and apply them through the common viewer.
 ///
 /// Parsing finishes before scene mutation. Returned warnings belong to the
@@ -34,10 +45,14 @@ pub fn apply_loaded_data(
     data: &[u8],
     name: &str,
     format: &str,
-    bond_tolerance: f32,
-    auto_dss: bool,
-    dss_algorithm: patinae_settings::DssAlgorithm,
+    options: crate::loading::LoadOptions,
+    registry: Option<&crate::DynamicSettingRegistry>,
 ) -> Result<Vec<String>, CmdError> {
+    let crate::loading::LoadOptions {
+        bond_tolerance,
+        auto_dss,
+        dss_algorithm,
+    } = options;
     use std::io::{Cursor, Read};
     let decompressed;
     let data = if data.starts_with(&[0x1f, 0x8b]) {
@@ -54,7 +69,7 @@ pub fn apply_loaded_data(
     if format == "prs" {
         let document = patinae_session::decode_prs_document(data)
             .map_err(|error| CmdError::file_format(error.to_string()))?;
-        let warnings = document.warning_messages();
+        let warnings = prs_warnings(&document, registry);
         viewer.replace_session(document.session);
         viewer.update_movie_state_count();
         viewer.request_redraw();
@@ -355,7 +370,7 @@ impl Command for LoadCommand {
                 use patinae_session::load_prs_document;
                 let document =
                     load_prs_document(&path).map_err(|e| CmdError::file_format(e.to_string()))?;
-                for warning in document.warning_messages() {
+                for warning in prs_warnings(&document, ctx.dynamic_settings()) {
                     ctx.print_warning(&warning);
                 }
                 let session = document.session;
@@ -658,7 +673,7 @@ mod load_tests {
         dir
     }
 
-    fn single_atom_molecule(name: &str, x: f32) -> ObjectMolecule {
+    pub(super) fn single_atom_molecule(name: &str, x: f32) -> ObjectMolecule {
         let mut mol = ObjectMolecule::new(name);
         mol.add_atom(Atom::new("C", Element::Carbon));
         mol.add_coord_set(CoordSet::from_vec3(&[Vec3::new(x, 0.0, 0.0)]));
@@ -2213,6 +2228,147 @@ impl Command for LsCommand {
 
         Ok(())
     }
+}
+
+#[test]
+fn dynamic_settings_survive_prs_without_the_registering_owner() {
+    use crate::{CommandExecutor, MessageKind};
+    use patinae_scene::{GroupObject, Session, SessionAdapter};
+    use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dynamic.prs");
+    let save = format!("save {}", path.display());
+    let load = format!("load {}", path.display());
+    let mut scene = Session::new();
+    scene.insert_object(Box::new(GroupObject::new("first")));
+    let mut redraw = false;
+    let mut viewer = SessionAdapter {
+        session: &mut scene,
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut redraw,
+    };
+    let mut executor = CommandExecutor::new();
+    let descriptor = DynamicSettingDescriptor {
+        name: "sample_count".into(),
+        setting_type: SettingType::Int,
+        default: SettingValue::Int(2),
+        min: Some(1.0),
+        max: None,
+        value_hints: vec![],
+        side_effects: vec![],
+        object_overridable: true,
+    };
+    let run = |executor: &mut CommandExecutor, viewer: &mut SessionAdapter<'_>, cmd: &str| {
+        executor
+            .do_with_options(viewer, cmd, false)
+            .unwrap()
+            .messages
+    };
+    executor
+        .dynamic_settings_mut()
+        .register("first-owner", descriptor.clone())
+        .unwrap();
+    executor
+        .dynamic_settings_mut()
+        .register_legacy_alias("old_count", "sample_count")
+        .unwrap();
+    assert!(executor
+        .dynamic_settings_mut()
+        .register("other-owner", descriptor.clone())
+        .is_err());
+    assert!(viewer.session.registry.dynamic_settings.is_empty());
+    run(&mut executor, &mut viewer, "set old_count, 2");
+    run(&mut executor, &mut viewer, "set sample_count, 7, first");
+    run(&mut executor, &mut viewer, &save);
+
+    executor.dynamic_settings_mut().unregister_where(|_| true);
+    run(&mut executor, &mut viewer, "reinitialize everything");
+    run(&mut executor, &mut viewer, &load);
+    assert!(executor
+        .do_with_options(&mut viewer, "get sample_count", false)
+        .is_err());
+    run(&mut executor, &mut viewer, "set_name first, renamed");
+    run(&mut executor, &mut viewer, &save);
+    run(&mut executor, &mut viewer, "reinitialize everything");
+    run(&mut executor, &mut viewer, &load);
+    let mut updated = descriptor;
+    updated.default = SettingValue::Int(4);
+    executor
+        .dynamic_settings_mut()
+        .register("other-owner", updated.clone())
+        .unwrap();
+    assert!(
+        run(&mut executor, &mut viewer, "get sample_count, renamed")[0]
+            .text
+            .contains("= 4")
+    );
+    executor.dynamic_settings_mut().unregister_where(|_| true);
+    executor
+        .dynamic_settings_mut()
+        .register("first-owner", updated.clone())
+        .unwrap();
+    assert!(run(&mut executor, &mut viewer, "get sample_count")[0]
+        .text
+        .contains("= 2"));
+    assert!(
+        run(&mut executor, &mut viewer, "get sample_count, renamed")[0]
+            .text
+            .contains("= 7")
+    );
+
+    // A disabled installation also releases access to its saved values.
+    let activity = crate::PluginActivity::default();
+    executor.dynamic_settings_mut().unregister_where(|_| true);
+    executor
+        .dynamic_settings_mut()
+        .register_with_activity("first-owner", updated.clone(), Some(activity.clone()))
+        .unwrap();
+    activity.disable();
+    assert!(executor
+        .do_with_options(&mut viewer, "get sample_count", false)
+        .is_err());
+    updated.min = Some(3.0);
+    executor.dynamic_settings_mut().unregister_where(|_| true);
+    executor
+        .dynamic_settings_mut()
+        .register("first-owner", updated)
+        .unwrap();
+    let warnings = run(&mut executor, &mut viewer, &load);
+    assert!(warnings.iter().any(
+        |message| message.kind == MessageKind::Warning && message.text.contains("sample_count")
+    ));
+    assert!(run(&mut executor, &mut viewer, "get sample_count")[0]
+        .text
+        .contains("= 4"));
+    let mol = load_tests::single_atom_molecule("old", 0.0);
+    viewer
+        .session
+        .registry
+        .add(patinae_scene::MoleculeObject::new(mol));
+    run(&mut executor, &mut viewer, "set sample_count, 7, old");
+    run(&mut executor, &mut viewer, "remove old");
+    run(&mut executor, &mut viewer, &save);
+    let removed = patinae_session::load_prs(&path).unwrap();
+    assert!(!removed.registry.contains("old"));
+    assert!(removed
+        .registry
+        .dynamic_settings
+        .get("first-owner", "sample_count", Some("old"))
+        .is_none());
+    run(&mut executor, &mut viewer, "group old, renamed");
+    assert!(run(&mut executor, &mut viewer, "get sample_count, old")[0]
+        .text
+        .contains("= 4"));
+    run(&mut executor, &mut viewer, "delete renamed");
+    run(&mut executor, &mut viewer, "unset sample_count");
+    run(&mut executor, &mut viewer, &save);
+    assert!(patinae_session::load_prs(&path)
+        .unwrap()
+        .registry
+        .dynamic_settings
+        .is_empty());
 }
 
 #[cfg(test)]

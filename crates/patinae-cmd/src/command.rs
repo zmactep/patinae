@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use patinae_mol::ObjectMolecule;
-use patinae_settings::{DssAlgorithm, DynamicSettingDescriptor, SettingValue, SharedSettingStore};
+use patinae_settings::{DssAlgorithm, DynamicSettingDescriptor, SettingValue};
 use serde::{Deserialize, Serialize};
 
 use crate::history::CommandHistory;
@@ -228,15 +228,29 @@ pub enum AsyncCommandAcceptance {
 // Dynamic setting registry
 // =============================================================================
 
-/// An entry in the dynamic setting registry: descriptor + shared store.
-///
-/// Cloning is cheap — the store is behind `Arc<RwLock>`.
+/// Shares the host's disabling of a failed plugin with its setting registrations.
+#[derive(Clone, Default)]
+pub struct PluginActivity(Arc<std::sync::atomic::AtomicBool>);
+
+impl PluginActivity {
+    pub fn is_active(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn disable(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// An active registration that addresses session values by owner and canonical name.
 #[derive(Clone)]
 pub struct DynamicSettingEntry {
     /// Metadata (type, default, constraints, side effects).
     pub descriptor: DynamicSettingDescriptor,
-    /// Shared store holding the actual values (owned by the plugin).
-    pub store: SharedSettingStore,
+    /// Stable extension name, independent of the loaded instance and its version.
+    pub owner: String,
+    activity: Option<PluginActivity>,
+    registered_at: u64,
 }
 
 /// Registry for dynamically registered settings (from plugins).
@@ -245,10 +259,10 @@ pub struct DynamicSettingEntry {
 /// how `script_handlers` and `format_handlers` are stored.
 /// The `set`/`get` commands fall through to this after checking the built-in
 /// static registry.
-/// Cloning is cheap — each entry's store is behind `Arc<RwLock>`.
 #[derive(Clone)]
 pub struct DynamicSettingRegistry {
     entries: AHashMap<String, DynamicSettingEntry>,
+    registration_revision: u64,
     /// Deprecated name -> canonical name. Values are unique.
     legacy_aliases: AHashMap<String, String>,
     /// Insertion-ordered names (for autocomplete).
@@ -278,20 +292,34 @@ impl DynamicSettingRegistry {
     pub fn empty() -> Self {
         Self {
             entries: AHashMap::new(),
+            registration_revision: 0,
             legacy_aliases: AHashMap::new(),
             names: Vec::new(),
         }
     }
 
-    /// Register a dynamic setting with its shared store.
+    /// Register a dynamic setting for its persistent owner.
     ///
     /// Returns an error if the name collides with a built-in setting or an
     /// already-registered dynamic setting.
     pub fn register(
         &mut self,
+        owner: &str,
         descriptor: DynamicSettingDescriptor,
-        store: SharedSettingStore,
     ) -> Result<(), String> {
+        self.register_with_activity(owner, descriptor, None)
+    }
+
+    /// Register a descriptor whose visibility follows a loaded plugin's activity.
+    pub fn register_with_activity(
+        &mut self,
+        owner: &str,
+        descriptor: DynamicSettingDescriptor,
+        activity: Option<PluginActivity>,
+    ) -> Result<(), String> {
+        if owner.is_empty() {
+            return Err("Dynamic setting owner must not be empty".into());
+        }
         let name = &descriptor.name;
 
         // Reject collision with built-in settings
@@ -306,9 +334,17 @@ impl DynamicSettingRegistry {
             return Err(format!("Dynamic setting '{}' is already registered", name));
         }
 
+        self.registration_revision += 1;
         self.names.push(name.clone());
-        self.entries
-            .insert(name.clone(), DynamicSettingEntry { descriptor, store });
+        self.entries.insert(
+            name.clone(),
+            DynamicSettingEntry {
+                descriptor,
+                owner: owner.to_owned(),
+                activity,
+                registered_at: self.registration_revision,
+            },
+        );
         Ok(())
     }
 
@@ -359,12 +395,64 @@ impl DynamicSettingRegistry {
 
     /// Look up a dynamic entry by canonical name. User input goes through [`ResolvedSetting::lookup`].
     pub fn lookup(&self, name: &str) -> Option<&DynamicSettingEntry> {
-        self.entries.get(name)
+        self.entries.get(name).filter(|entry| {
+            entry
+                .activity
+                .as_ref()
+                .is_none_or(PluginActivity::is_active)
+        })
     }
 
-    /// All registered dynamic setting names (insertion order).
-    pub fn names(&self) -> &[String] {
-        &self.names
+    /// Report incompatible saved values only for their currently registered owner.
+    pub fn session_warnings(&self, values: &patinae_settings::DynamicSettingValues) -> Vec<String> {
+        self.session_warnings_since(values, 0)
+    }
+
+    /// Last successful setting registration in this executor.
+    pub fn registration_revision(&self) -> u64 {
+        self.registration_revision
+    }
+
+    /// Check only registrations that became available since a host update began.
+    pub fn session_warnings_since(
+        &self,
+        values: &patinae_settings::DynamicSettingValues,
+        revision: u64,
+    ) -> Vec<String> {
+        values
+            .iter()
+            .filter_map(|(owner, name, object, value)| {
+                let entry = self
+                    .lookup(name)
+                    .filter(|entry| entry.owner == owner && entry.registered_at > revision)?;
+                let reason = entry.descriptor.validate_value(value, object).err()?;
+                let scope = object
+                    .map(|object| format!(" on object '{object}'"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "Ignoring saved setting '{name}' from '{owner}'{scope}: {reason}."
+                ))
+            })
+            .collect()
+    }
+
+    /// Project explicit values for active registrations into a lightweight plugin snapshot.
+    pub fn active_values(
+        &self,
+        values: &patinae_settings::DynamicSettingValues,
+    ) -> patinae_settings::DynamicSettingValues {
+        let mut active = patinae_settings::DynamicSettingValues::default();
+        for (owner, name, object, value) in values.iter() {
+            if self.lookup(name).is_some_and(|entry| entry.owner == owner) {
+                active.assign(owner, name, object, Some(value.clone()));
+            }
+        }
+        active
+    }
+
+    /// Currently available dynamic setting names (insertion order).
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.names.iter().filter(|name| self.lookup(name).is_some())
     }
 }
 
@@ -377,7 +465,6 @@ impl Default for DynamicSettingRegistry {
 #[test]
 fn legacy_setting_alias_collisions_preserve_both_names() {
     let mut registry = DynamicSettingRegistry::new();
-    let store = SharedSettingStore::default();
     let descriptor = |name: &str| DynamicSettingDescriptor {
         name: name.into(),
         setting_type: patinae_settings::SettingType::Int,
@@ -388,9 +475,7 @@ fn legacy_setting_alias_collisions_preserve_both_names() {
         side_effects: vec![],
         object_overridable: false,
     };
-    registry
-        .register(descriptor("sample"), store.clone())
-        .unwrap();
+    registry.register("test", descriptor("sample")).unwrap();
     registry
         .register_legacy_alias("old_sample", "sample")
         .unwrap();
@@ -406,15 +491,10 @@ fn legacy_setting_alias_collisions_preserve_both_names() {
         assert!(registry.register_legacy_alias(old, canonical).is_err());
     }
     for name in ["sample", "old_sample", "transparency"] {
-        assert!(registry
-            .register(descriptor(name), SharedSettingStore::default())
-            .is_err());
+        assert!(registry.register("test", descriptor(name)).is_err());
     }
-    assert!(Arc::ptr_eq(
-        &registry.lookup("sample").unwrap().store,
-        &store
-    ));
-    assert_eq!(registry.names(), &["sample"]);
+    assert_eq!(registry.lookup("sample").unwrap().owner, "test");
+    assert_eq!(registry.names().collect::<Vec<_>>(), ["sample"]);
     assert_eq!(
         ResolvedSetting::lookup("old_sample", Some(&registry))
             .unwrap()
@@ -830,7 +910,7 @@ impl<'v, 'r, V: ViewerLike + ?Sized> CommandContext<'v, 'r, V> {
     ///
     /// Ordinary command implementations should use [`Self::resolve_setting`],
     /// [`Self::setting_value`], or the typed `setting_*` helpers. This accessor
-    /// exists for host serialization of plugin setting descriptors and stores.
+    /// exists for host serialization of plugin setting registrations.
     pub fn dynamic_settings(&self) -> Option<&DynamicSettingRegistry> {
         self.dynamic_settings
     }
@@ -1527,10 +1607,10 @@ impl CommandRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
 
     use patinae_scene::{Session, SessionAdapter};
-    use patinae_settings::{registry, DynamicSettingStore, SettingType};
+    use patinae_settings::{registry, SettingType};
 
     #[test]
     fn output_format_defaults_to_text_and_serializes_markdown() {
@@ -1628,9 +1708,11 @@ mod tests {
     #[test]
     fn typed_setting_getters_read_builtin_dynamic_and_defaults() {
         let mut registry = DynamicSettingRegistry::new();
+        let mut session = Session::new();
 
         register_test_setting(
             &mut registry,
+            &mut session,
             "plugin_enabled",
             SettingType::Bool,
             SettingValue::Bool(true),
@@ -1638,6 +1720,7 @@ mod tests {
         );
         register_test_setting(
             &mut registry,
+            &mut session,
             "plugin_style",
             SettingType::Int,
             SettingValue::Int(7),
@@ -1645,13 +1728,13 @@ mod tests {
         );
         register_test_setting(
             &mut registry,
+            &mut session,
             "plugin_scale",
             SettingType::Float,
             SettingValue::Float(1.5),
             Some(SettingValue::Float(2.5)),
         );
 
-        let mut session = Session::new();
         registry::lookup_by_name("ambient")
             .unwrap()
             .set(&mut session.settings, SettingValue::Float(0.33))
@@ -1675,6 +1758,7 @@ mod tests {
 
     fn register_test_setting(
         registry: &mut DynamicSettingRegistry,
+        session: &mut Session,
         name: &str,
         setting_type: SettingType,
         default: SettingValue,
@@ -1690,12 +1774,10 @@ mod tests {
             side_effects: Vec::new(),
             object_overridable: false,
         };
-        let mut store = DynamicSettingStore::new();
-        if let Some(value) = current {
-            store.set(name, value);
-        }
-        registry
-            .register(descriptor, Arc::new(RwLock::new(store)))
-            .unwrap();
+        session
+            .registry
+            .dynamic_settings
+            .assign("test", name, None, current);
+        registry.register("test", descriptor).unwrap();
     }
 }

@@ -5,7 +5,6 @@
 //! pointer-length byte views and opaque handles.
 
 use std::io::Read;
-use std::sync::{Arc, RwLock};
 
 use patinae_cmd::{
     CommandAction, DynamicSettingRegistry, OutputMessage, ParsedCommand, TaskInvocation,
@@ -29,12 +28,11 @@ use patinae_scene::{
     ViewportImage,
 };
 use patinae_settings::{
-    DynamicSettingDescriptor, DynamicSettingStore, SettingType, SettingValue, SideEffectCategory,
+    DynamicSettingDescriptor, DynamicSettingValues, SettingType, SettingValue, SideEffectCategory,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-/// Runtime wire version for MessagePack DTOs.
-pub const RUNTIME_WIRE_VERSION: u32 = 23;
+pub use crate::ffi::RUNTIME_WIRE_VERSION;
 
 /// Maximum MessagePack payload copied across the runtime ABI.
 pub const MAX_WIRE_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
@@ -55,10 +53,10 @@ pub use displayed_geometry::{
 };
 pub use trace_geometry::{trace_geometry_chunk_from_wire, trace_geometry_chunk_to_wire};
 
-/// Snapshot of dynamic values and the context's registered legacy setting aliases.
+/// Snapshot of dynamic registrations and legacy setting aliases.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WireDynamicSettings {
-    /// Canonical dynamic descriptors and their values.
+    /// Canonical dynamic descriptors and their stable owners.
     pub entries: Vec<WireDynamicSetting>,
     /// Registered deprecated names mapped to their canonical settings.
     pub legacy_aliases: std::collections::BTreeMap<String, String>,
@@ -70,17 +68,11 @@ impl WireDynamicSettings {
         let registry = registry.unwrap_or(DynamicSettingRegistry::builtins());
         let entries = registry
             .names()
-            .iter()
             .filter_map(|name| {
                 let entry = registry.lookup(name)?;
-                let value = entry
-                    .store
-                    .read()
-                    .ok()
-                    .and_then(|store| store.get(name).cloned());
                 Some(WireDynamicSetting {
                     descriptor: (&entry.descriptor).into(),
-                    value,
+                    owner: entry.owner.clone(),
                 })
             })
             .collect();
@@ -89,6 +81,10 @@ impl WireDynamicSettings {
             legacy_aliases: registry
                 .legacy_aliases()
                 .iter()
+                .filter(|(_, name)| {
+                    registry.lookup(name).is_some()
+                        || patinae_settings::registry::lookup_by_name(name).is_some()
+                })
                 .map(|(old, name)| (old.clone(), name.clone()))
                 .collect(),
         }
@@ -100,8 +96,8 @@ impl WireDynamicSettings {
 pub struct WireDynamicSetting {
     /// Setting descriptor metadata.
     pub descriptor: WireDynamicSettingDescriptor,
-    /// Explicit global value, if one has been set.
-    pub value: Option<SettingValue>,
+    /// Stable extension name used to resolve session values.
+    pub owner: String,
 }
 
 /// Serialized dynamic setting descriptor.
@@ -143,6 +139,8 @@ pub struct WireViewportImageSummary {
 pub struct WirePollSharedInput {
     /// Must equal [`RUNTIME_WIRE_VERSION`].
     pub wire_version: u32,
+    /// Explicit values visible to registered extensions in this session.
+    pub dynamic_values: DynamicSettingValues,
     /// Scene generation counter.
     pub scene_generation: u64,
     /// Loaded object names.
@@ -905,6 +903,8 @@ pub struct WireTraceGeometryOpened {
 /// Command execution output.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WireCommandOutput {
+    /// Original to current names for objects with settings that survived the command.
+    pub setting_objects: std::collections::BTreeMap<String, String>,
     /// Work descriptions admitted by the receiving host.
     pub task_requests: Vec<patinae_cmd::AsyncCommandRequest>,
     /// Command work was queued rather than completed.
@@ -1228,11 +1228,7 @@ pub fn dynamic_registry_from_wire(
     let mut registry = DynamicSettingRegistry::empty();
     for entry in &snapshot.entries {
         let descriptor: DynamicSettingDescriptor = entry.descriptor.clone().into();
-        let mut store = DynamicSettingStore::new();
-        if let Some(value) = &entry.value {
-            store.set(&descriptor.name, value.clone());
-        }
-        registry.register(descriptor, Arc::new(RwLock::new(store)))?;
+        registry.register(&entry.owner, descriptor)?;
     }
     for (legacy, canonical) in &snapshot.legacy_aliases {
         registry.register_legacy_alias(legacy, canonical)?;
@@ -1375,7 +1371,7 @@ mod tests {
             decoded.recent_atoms.paths().collect::<Vec<_>>(),
             paths.iter().map(String::as_str).collect::<Vec<_>>()
         );
-        assert_eq!(RUNTIME_WIRE_VERSION, 23);
+        assert_eq!(RUNTIME_WIRE_VERSION, 24);
     }
 
     #[test]

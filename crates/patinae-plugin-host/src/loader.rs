@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 use wgpu::util::DeviceExt;
@@ -76,17 +76,14 @@ use patinae_scene::{
     RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor, RenderArtifactRepKind,
     RenderArtifactSnapshotDescriptor, Session, ViewerLike,
 };
-use patinae_settings::{
-    DynamicSettingDescriptor, DynamicSettingStore, SettingType, SettingValue, SharedSettingStore,
-    SideEffectCategory,
-};
+use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue, SideEffectCategory};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::actions::apply_atom_property_change_batch;
 use crate::host::PluginHost;
 use crate::panic::panic_payload_to_string;
 use crate::paths::{scan_plugin_dirs, PluginDiscovery};
-use crate::plugin::{LibraryHandle, LoadedPanel, LoadedPlugin};
+use crate::plugin::{LibraryHandle, LoadedLibrary, LoadedPanel, LoadedPlugin};
 
 mod startup;
 pub use startup::{BackgroundPluginLoader, PluginLoadEvent, PreparedPlugin};
@@ -472,13 +469,30 @@ fn finish_registration(
     let plugin_name = format!("{} v{}", metadata.name, metadata.version);
     let plugin_id = format!("{}@{}", metadata.name, metadata.version);
     let gpu_cache = Arc::new(Mutex::new(GpuPluginCache::new(plugin_id)));
-    let library = Arc::new(library_handle);
 
     let registration_owner = executor.allocate_plugin_owner();
     let has_executor = registration
         .message_handler
         .as_ref()
         .is_some_and(|handler| handler.vtable.needs_poll != 0);
+    let activity = patinae_cmd::PluginActivity::default();
+    if let Err(error) = register_plugin_settings(
+        executor,
+        &mut registration,
+        registration_owner,
+        &metadata.name,
+        &activity,
+    ) {
+        executor.unregister_plugin(registration_owner);
+        return Err(format!(
+            "Plugin '{name}' registration failed: {error}",
+            name = metadata.name
+        ));
+    }
+    let library = Arc::new(LoadedLibrary {
+        _handle: library_handle,
+        activity,
+    });
     install_registration_assets(
         executor,
         &mut registration,
@@ -530,13 +544,12 @@ fn finish_registration(
     host.plugins.push(LoadedPlugin {
         registration_owner,
         path,
-        _library: library,
+        library,
         metadata,
         message_handler,
         panels,
         hotkeys,
         atom_streams: Default::default(),
-        faulted: false,
         queues: Default::default(),
     });
     let retained_metadata = &host
@@ -614,12 +627,34 @@ fn register_plugin(
     }
 }
 
+fn register_plugin_settings(
+    executor: &mut CommandExecutor,
+    registration: &mut RegistrationSink,
+    owner: patinae_cmd::PluginInstanceId,
+    name: &str,
+    activity: &patinae_cmd::PluginActivity,
+) -> Result<(), String> {
+    for descriptor in registration.settings.drain(..) {
+        let setting = descriptor.name.clone();
+        executor.dynamic_settings_mut().register_with_activity(
+            name,
+            descriptor,
+            Some(activity.clone()),
+        )?;
+        executor.record_plugin_setting(owner, setting);
+    }
+    for (legacy, canonical) in registration.legacy_setting_aliases.drain(..) {
+        executor.register_owned_legacy_setting_alias(owner, &legacy, &canonical)?;
+    }
+    Ok(())
+}
+
 fn install_registration_assets(
     executor: &mut CommandExecutor,
     registration: &mut RegistrationSink,
-    library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
     gpu_cache: SharedGpuPluginCache,
-    task_owner: &str,
+    owner_name: &str,
     registration_owner: patinae_cmd::PluginInstanceId,
 ) {
     for command in std::mem::take(&mut registration.commands) {
@@ -629,7 +664,7 @@ fn install_registration_assets(
                 command,
                 library.clone(),
                 gpu_cache.clone(),
-                task_owner.to_string(),
+                owner_name.to_string(),
             )),
         );
     }
@@ -638,7 +673,7 @@ fn install_registration_assets(
         executor.register_owned_script(
             registration_owner,
             script.extension.clone(),
-            AbiScriptHandlerProxy::into_handler(script, library.clone(), task_owner.to_string()),
+            AbiScriptHandlerProxy::into_handler(script, library.clone(), owner_name.to_string()),
         );
     }
 
@@ -647,24 +682,6 @@ fn install_registration_assets(
             registration_owner,
             AbiFormatHandlerProxy::into_handler(format, library.clone()),
         );
-    }
-
-    for (descriptor, store) in std::mem::take(&mut registration.settings) {
-        let name = descriptor.name.clone();
-        if let Err(e) = executor.dynamic_settings_mut().register(descriptor, store) {
-            log::warn!("Failed to register plugin setting: {}", e);
-        } else {
-            executor.record_plugin_setting(registration_owner, name);
-        }
-    }
-    for (legacy, canonical) in registration.legacy_setting_aliases.drain(..) {
-        if let Err(error) =
-            executor.register_owned_legacy_setting_alias(registration_owner, &legacy, &canonical)
-        {
-            log::warn!(
-                "Failed to register legacy setting alias '{legacy}' for '{canonical}': {error}"
-            );
-        }
     }
 }
 
@@ -677,7 +694,7 @@ pub fn validate_declaration_versions(abi_version: u32, sdk_version: &str) -> Res
     }
     if sdk_version != SDK_VERSION {
         return Err(format!(
-            "SDK version mismatch: plugin has {}, host expects {}",
+            "SDK version mismatch: plugin has {}, host expects {}. Rebuild the plugin with the matching SDK.",
             sdk_version, SDK_VERSION
         ));
     }
@@ -732,7 +749,7 @@ struct RegistrationSink {
     script_handlers: Vec<RegisteredScriptHandler>,
     format_handlers: Vec<RegisteredFormatHandler>,
     hotkeys: Vec<RegisteredHotkey>,
-    settings: Vec<(DynamicSettingDescriptor, SharedSettingStore)>,
+    settings: Vec<DynamicSettingDescriptor>,
     legacy_setting_aliases: Vec<(String, String)>,
     diagnostics: Vec<String>,
 }
@@ -1114,35 +1131,45 @@ unsafe extern "C" fn host_runtime_bytes_sink(
     AbiStatus::OK
 }
 
-fn invoke_runtime<I, O>(
-    phase: &str,
-    input: &I,
-    call: impl FnOnce(AbiU8Slice, AbiBytesSinkFn, *mut c_void) -> AbiStatus,
-) -> Result<O, String>
-where
-    I: Serialize,
-    O: DeserializeOwned,
-{
-    let input_bytes = wire::encode(input)?;
-    ensure_runtime_payload_within_limit(phase, input_bytes.len(), "runtime input")?;
-    let input_slice = AbiU8Slice {
-        ptr: input_bytes.as_ptr(),
-        len: input_bytes.len(),
-    };
-    let mut output = RuntimeBytes::default();
-    let output_ptr = (&mut output as *mut RuntimeBytes).cast::<c_void>();
-    let status = catch_unwind(AssertUnwindSafe(|| {
-        call(input_slice, host_runtime_bytes_sink, output_ptr)
-    }))
-    .map_err(|panic_info| {
-        format!(
-            "plugin {phase} panicked across host boundary: {}",
-            panic_payload_to_string(&panic_info)
-        )
-    })?;
-    status_to_result(phase, status)?;
-    wire::decode(&output.bytes)
-        .map_err(|error| format!("plugin {phase} returned malformed MessagePack: {error}"))
+impl LoadedLibrary {
+    fn invoke<I, O>(
+        &self,
+        phase: &str,
+        input: &I,
+        call: impl FnOnce(AbiU8Slice, AbiBytesSinkFn, *mut c_void) -> AbiStatus,
+    ) -> Result<O, String>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        if !self.activity.is_active() {
+            return Err(format!("plugin {phase} unavailable: plugin is disabled"));
+        }
+        let input_bytes = wire::encode(input)?;
+        ensure_runtime_payload_within_limit(phase, input_bytes.len(), "runtime input")?;
+        let input_slice = AbiU8Slice {
+            ptr: input_bytes.as_ptr(),
+            len: input_bytes.len(),
+        };
+        let mut output = RuntimeBytes::default();
+        let output_ptr = (&mut output as *mut RuntimeBytes).cast::<c_void>();
+        let status = catch_unwind(AssertUnwindSafe(|| {
+            call(input_slice, host_runtime_bytes_sink, output_ptr)
+        }))
+        .map_err(|panic_info| {
+            self.activity.disable();
+            format!(
+                "plugin {phase} panicked across host boundary: {}",
+                panic_payload_to_string(&panic_info)
+            )
+        })?;
+        if status.code == ABI_STATUS_PANIC {
+            self.activity.disable();
+        }
+        status_to_result(phase, status)?;
+        wire::decode(&output.bytes)
+            .map_err(|error| format!("plugin {phase} returned malformed MessagePack: {error}"))
+    }
 }
 
 unsafe extern "C" fn host_command_runtime_request(
@@ -1403,7 +1430,7 @@ impl RegisteredHotkey {
         })
     }
 
-    fn into_action(self, library: Arc<LibraryHandle>) -> PluginKeyAction {
+    fn into_action(self, library: Arc<LoadedLibrary>) -> PluginKeyAction {
         match self.action {
             Some(action) => plugin_key_action_from_wire(action),
             None => {
@@ -1422,21 +1449,21 @@ impl RegisteredHotkey {
 struct AbiCommandProxy {
     task_owner: String,
     command: RegisteredCommand,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
     gpu_cache: SharedGpuPluginCache,
 }
 
 impl AbiCommandProxy {
     fn new(
         command: RegisteredCommand,
-        library: Arc<LibraryHandle>,
+        library: Arc<LoadedLibrary>,
         gpu_cache: SharedGpuPluginCache,
         task_owner: String,
     ) -> Self {
         Self {
             task_owner,
             command,
-            _library: library,
+            library,
             gpu_cache,
         }
     }
@@ -1481,20 +1508,21 @@ impl Command for AbiCommandProxy {
                 requirements,
                 self.gpu_cache.clone(),
             );
-            invoke_runtime("command execute", &input.input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and the
-                // library is kept alive by this proxy while the callback runs.
-                unsafe {
-                    execute(
-                        self.command.handle,
-                        slice,
-                        &HOST_COMMAND_RUNTIME_CALLBACKS,
-                        runtime_state.handle(),
-                        sink,
-                        user_data,
-                    )
-                }
-            })
+            self.library
+                .invoke("command execute", &input.input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and the
+                    // library is kept alive by this proxy while the callback runs.
+                    unsafe {
+                        execute(
+                            self.command.handle,
+                            slice,
+                            &HOST_COMMAND_RUNTIME_CALLBACKS,
+                            runtime_state.handle(),
+                            sink,
+                            user_data,
+                        )
+                    }
+                })
         }
         .map_err(CmdError::execution)?;
         for request in &mut output.task_requests {
@@ -1502,7 +1530,7 @@ impl Command for AbiCommandProxy {
                 request.executor = self.task_owner.clone();
             }
         }
-        apply_command_output(ctx, output, requirements)
+        apply_command_output(ctx, output, requirements, &self.task_owner)
     }
 
     fn description(&self) -> &str {
@@ -1664,15 +1692,12 @@ fn abi_commands_prepare_the_gpu_only_for_declared_gpu_requirements() {
 
 struct AbiPanelProxy {
     panel: RegisteredPanel,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
 }
 
 impl AbiPanelProxy {
-    fn new(panel: RegisteredPanel, library: Arc<LibraryHandle>) -> Self {
-        Self {
-            panel,
-            _library: library,
-        }
+    fn new(panel: RegisteredPanel, library: Arc<LoadedLibrary>) -> Self {
+        Self { panel, library }
     }
 }
 
@@ -1724,11 +1749,12 @@ impl AbiPanelProxy {
             .snapshot
             .ok_or("plugin panel snapshot callback was null")?;
         let output: WirePanelSnapshotOutput =
-            invoke_runtime("panel snapshot", &snapshot, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.panel.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("panel snapshot", &snapshot, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.panel.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         Ok(output.snapshot)
     }
@@ -1748,11 +1774,12 @@ impl AbiPanelProxy {
             .handle_event
             .ok_or("plugin panel event callback was null")?;
         let output: WirePanelEventOutput =
-            invoke_runtime("panel event", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.panel.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("panel event", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.panel.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         Ok(output.actions)
     }
@@ -1767,15 +1794,15 @@ impl Drop for AbiPanelProxy {
 struct AbiMessageHandlerProxy {
     handle: PluginMessageHandlerHandle,
     vtable: AbiMessageHandlerVTable,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
 }
 
 impl AbiMessageHandlerProxy {
-    fn new(handler: RegisteredMessageHandler, library: Arc<LibraryHandle>) -> Self {
+    fn new(handler: RegisteredMessageHandler, library: Arc<LoadedLibrary>) -> Self {
         Self {
             handle: handler.handle,
             vtable: handler.vtable,
-            _library: library,
+            library,
         }
     }
 }
@@ -1813,11 +1840,12 @@ impl AbiMessageHandlerProxy {
             .on_message
             .ok_or("plugin message callback was null")?;
         let output: WireMessageOutput =
-            invoke_runtime("message handler", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("message handler", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         send_bus_messages(output.messages, bus);
         Ok(())
@@ -1827,11 +1855,12 @@ impl AbiMessageHandlerProxy {
         let input = poll_input_from_context(ctx)?;
         let callback = self.vtable.poll.ok_or("plugin poll callback was null")?;
         let output: WirePollOutput =
-            invoke_runtime("message poll", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("message poll", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         apply_poll_output(ctx, output)
     }
 }
@@ -1846,20 +1875,20 @@ struct AbiScriptHandlerProxy {
     extension: String,
     handle: PluginScriptHandlerHandle,
     vtable: AbiScriptHandlerVTable,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
 }
 
 impl AbiScriptHandlerProxy {
     fn into_handler(
         script: RegisteredScriptHandler,
-        library: Arc<LibraryHandle>,
+        library: Arc<LoadedLibrary>,
         task_owner: String,
     ) -> ScriptHandler {
         let proxy = Arc::new(Self {
             extension: script.extension,
             handle: script.handle,
             vtable: script.vtable,
-            _library: library,
+            library,
         });
         Arc::new(move |path: &str| {
             let mut request = proxy.run(path)?;
@@ -1877,11 +1906,12 @@ impl AbiScriptHandlerProxy {
         };
         let callback = self.vtable.run.ok_or("plugin script callback was null")?;
         let output: WireScriptOutput =
-            invoke_runtime("script handler", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("script handler", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         output
             .result
@@ -1905,11 +1935,11 @@ struct AbiFormatHandlerProxy {
     name: String,
     handle: PluginFormatHandlerHandle,
     vtable: AbiFormatHandlerVTable,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
 }
 
 impl AbiFormatHandlerProxy {
-    fn into_handler(format: RegisteredFormatHandler, library: Arc<LibraryHandle>) -> FormatHandler {
+    fn into_handler(format: RegisteredFormatHandler, library: Arc<LoadedLibrary>) -> FormatHandler {
         let name = format.name;
         let extensions = format.extensions;
         let vtable = format.vtable;
@@ -1917,7 +1947,7 @@ impl AbiFormatHandlerProxy {
             name: name.clone(),
             handle: format.handle,
             vtable,
-            _library: library,
+            library,
         });
         let reader: Option<PluginReaderFn> = if vtable.read.is_some() {
             let proxy = proxy.clone();
@@ -1958,11 +1988,12 @@ impl AbiFormatHandlerProxy {
             .read
             .ok_or("plugin format reader callback was null")?;
         let output: WireFormatReadOutput =
-            invoke_runtime("format reader", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("format reader", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         output
             .result
@@ -1984,11 +2015,12 @@ impl AbiFormatHandlerProxy {
             .write
             .ok_or("plugin format writer callback was null")?;
         let output: WireFormatWriteOutput =
-            invoke_runtime("format writer", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("format writer", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         validate_runtime_wire_version(output.wire_version)?;
         let bytes = output
             .result
@@ -2014,19 +2046,19 @@ impl Drop for AbiFormatHandlerProxy {
 struct AbiHotkeyProxy {
     handle: PluginHotkeyHandle,
     vtable: AbiHotkeyVTable,
-    _library: Arc<LibraryHandle>,
+    library: Arc<LoadedLibrary>,
 }
 
 impl AbiHotkeyProxy {
     fn new(
         handle: PluginHotkeyHandle,
         vtable: AbiHotkeyVTable,
-        library: Arc<LibraryHandle>,
+        library: Arc<LoadedLibrary>,
     ) -> Self {
         Self {
             handle,
             vtable,
-            _library: library,
+            library,
         }
     }
 
@@ -2037,11 +2069,12 @@ impl AbiHotkeyProxy {
             .invoke
             .ok_or("plugin hotkey callback was null")?;
         let output: WirePollOutput =
-            invoke_runtime("hotkey callback", &input, |slice, sink, user_data| {
-                // SAFETY: The descriptor was validated during registration and
-                // this proxy keeps the library alive while the callback runs.
-                unsafe { callback(self.handle, slice, sink, user_data) }
-            })?;
+            self.library
+                .invoke("hotkey callback", &input, |slice, sink, user_data| {
+                    // SAFETY: The descriptor was validated during registration and
+                    // this proxy keeps the library alive while the callback runs.
+                    unsafe { callback(self.handle, slice, sink, user_data) }
+                })?;
         apply_poll_output(ctx, output)
     }
 }
@@ -5663,7 +5696,7 @@ fn build_command_input_from_context<V: ViewerLike + ?Sized>(
         command_displayed_geometry_input(ctx, runtime_requirements, geometry_mode)?;
     Ok(WireCommandInput {
         wire_version: RUNTIME_WIRE_VERSION,
-        session: command_session_bytes(ctx.viewer, runtime_requirements)?,
+        session: command_session_bytes(ctx.viewer, runtime_requirements, ctx.dynamic_settings())?,
         viewport_image: ctx.viewer.viewport_image_ref().cloned(),
         parsed: args.clone(),
         quiet: ctx.quiet,
@@ -5846,6 +5879,7 @@ pub(crate) fn apply_command_output<V: ViewerLike + ?Sized>(
     ctx: &mut CommandContext<'_, '_, V>,
     output: WireCommandOutput,
     runtime_requirements: CommandRuntimeRequirements,
+    owner: &str,
 ) -> CmdResult {
     validate_runtime_wire_version(output.wire_version).map_err(CmdError::execution)?;
     for request in output.task_requests {
@@ -5855,7 +5889,13 @@ pub(crate) fn apply_command_output<V: ViewerLike + ?Sized>(
         && output.result.is_ok()
         && !output.session.is_empty()
     {
-        let session = wire::decode_session(&output.session).map_err(CmdError::execution)?;
+        let mut session = wire::decode_session(&output.session).map_err(CmdError::execution)?;
+        preserve_other_setting_owners(
+            ctx.viewer.session(),
+            &mut session,
+            owner,
+            &output.setting_objects,
+        );
         ctx.viewer.replace_session(session);
     }
     if output.viewport_image_changed {
@@ -5868,6 +5908,38 @@ pub(crate) fn apply_command_output<V: ViewerLike + ?Sized>(
         apply_command_action(ctx, action);
     }
     output.result.map_err(CmdError::execution)
+}
+
+/// Detached commands can replace their own settings. Keep the host's values for
+/// other extensions and follow surviving objects across a plugin-side rename.
+fn preserve_other_setting_owners(
+    previous: &Session,
+    returned: &mut Session,
+    owner: &str,
+    setting_objects: &std::collections::BTreeMap<String, String>,
+) {
+    let mut values = patinae_settings::DynamicSettingValues::default();
+    for (saved_owner, name, object, value) in previous.registry.dynamic_settings.iter() {
+        if saved_owner == owner {
+            continue;
+        }
+        let object = match object {
+            Some(original) => {
+                let Some(target) = setting_objects
+                    .get(original)
+                    .filter(|target| returned.registry.contains(target))
+                else {
+                    continue;
+                };
+                Some(target.as_str())
+            }
+            None => None,
+        };
+        values.assign(saved_owner, name, object, Some(value.clone()));
+    }
+    values.replace_owner_from(owner, &mut returned.registry.dynamic_settings);
+    values.retain_objects(|object| returned.registry.contains(object));
+    returned.registry.dynamic_settings = values;
 }
 
 fn apply_output_message<V: ViewerLike + ?Sized>(
@@ -5926,6 +5998,7 @@ fn session_from_shared_context(
     session.named_palette = clone_wire(ctx.named_palette)?;
     session.movie = clone_wire(ctx.movie)?;
     session.settings = ctx.settings.clone();
+    session.registry.dynamic_settings = ctx.dynamic_values.clone();
     session.clear_color = ctx.clear_color;
     session.viewport_image = ctx.viewport_image.cloned();
     ensure_full_session_payload_within_limit("panel snapshot", &session)?;
@@ -5935,6 +6008,7 @@ fn session_from_shared_context(
 fn command_session_bytes<V: ViewerLike + ?Sized>(
     viewer: &V,
     runtime_requirements: CommandRuntimeRequirements,
+    registry: Option<&patinae_cmd::DynamicSettingRegistry>,
 ) -> Result<Vec<u8>, String> {
     if runtime_requirements.contains(CommandRuntimeRequirements::FULL_SESSION) {
         let bytes = wire::encode_session(viewer.session())?;
@@ -5942,15 +6016,21 @@ fn command_session_bytes<V: ViewerLike + ?Sized>(
         return Ok(bytes);
     }
 
-    let session = lightweight_session_from_viewer(viewer)?;
+    let session = lightweight_session_from_viewer(viewer, registry)?;
     wire::encode_session(&session)
 }
 
-fn lightweight_session_from_viewer<V: ViewerLike + ?Sized>(viewer: &V) -> Result<Session, String> {
+fn lightweight_session_from_viewer<V: ViewerLike + ?Sized>(
+    viewer: &V,
+    registry: Option<&patinae_cmd::DynamicSettingRegistry>,
+) -> Result<Session, String> {
     let source = viewer.session();
     let mut session = Session::new();
     session.camera = viewer.camera().clone();
     session.settings = viewer.settings().clone();
+    session.registry.dynamic_settings = registry
+        .map(|r| r.active_values(&source.registry.dynamic_settings))
+        .unwrap_or_default();
     session.named_palette = clone_wire(&source.named_palette)?;
     session.movie = clone_wire(&source.movie)?;
     session.clear_color = source.clear_color;
@@ -5963,6 +6043,10 @@ fn lightweight_session_from_shared_context(ctx: &SharedContext<'_>) -> Result<Se
     let mut session = Session::new();
     session.camera = ctx.camera.clone();
     session.settings = ctx.settings.clone();
+    session.registry.dynamic_settings = ctx
+        .dynamic_settings
+        .map(|r| r.active_values(ctx.dynamic_values))
+        .unwrap_or_default();
     session.named_palette = clone_wire(ctx.named_palette)?;
     session.movie = clone_wire(ctx.movie)?;
     session.clear_color = ctx.clear_color;
@@ -6237,9 +6321,7 @@ fn panel_descriptor_from_abi(descriptor: &AbiPanelDescriptor) -> Result<PanelDes
     })
 }
 
-fn setting_from_abi(
-    descriptor: &AbiSettingDescriptor,
-) -> Result<(DynamicSettingDescriptor, SharedSettingStore), String> {
+fn setting_from_abi(descriptor: &AbiSettingDescriptor) -> Result<DynamicSettingDescriptor, String> {
     let name = copy_str(descriptor.name, "setting.name")?;
     let default = setting_value_from_abi(descriptor.default_value, "setting.default")?;
     let side_effects = copy_u8_slice(descriptor.side_effects, "setting.side_effects")?
@@ -6247,19 +6329,16 @@ fn setting_from_abi(
         .map(side_effect_from_abi)
         .collect::<Result<Vec<_>, _>>()?;
     let value_hints = copy_hint_slice(descriptor.value_hints, "setting.value_hints")?;
-    let setting = DynamicSettingDescriptor {
-        name: name.clone(),
+    Ok(DynamicSettingDescriptor {
+        name,
         setting_type: setting_type_from_abi(descriptor.setting_type)?,
-        default: default.clone(),
+        default,
         min: (descriptor.has_min != 0).then_some(descriptor.min),
         max: (descriptor.has_max != 0).then_some(descriptor.max),
         value_hints,
         side_effects,
         object_overridable: descriptor.object_overridable != 0,
-    };
-    let mut store = DynamicSettingStore::new();
-    store.set(&name, default);
-    Ok((setting, Arc::new(RwLock::new(store))))
+    })
 }
 
 fn setting_hint_from_abi(
@@ -6389,6 +6468,22 @@ mod loader_tests {
                 }
                 "mutable" => {
                     ctx.viewer.session_mut();
+                }
+                "rename" => {
+                    ctx.viewer.objects_mut().rename("obj", "renamed").unwrap();
+                    let values = &mut ctx.viewer.session_mut().registry.dynamic_settings;
+                    values.assign("session-fixture", "count", None, None);
+                    values.assign("another-owner", "count", Some("renamed"), None);
+                    values.assign(
+                        "session-fixture",
+                        "count",
+                        Some("missing"),
+                        Some(SettingValue::Int(9)),
+                    );
+                }
+                "replace_object" => {
+                    ctx.viewer
+                        .insert_object(Box::new(patinae_scene::GroupObject::new("renamed")));
                 }
                 "clear" => ctx.viewer.replace_session(Session::new()),
                 _ => return Err(CmdError::execution("unknown fixture operation")),
@@ -6695,14 +6790,76 @@ mod loader_tests {
     #[test]
     fn mutable_access_and_explicit_empty_session_request_replacement() {
         let mut fixture = SessionFixture::new();
+        fixture.session.registry.dynamic_settings.assign(
+            "another-owner",
+            "count",
+            None,
+            Some(SettingValue::Int(4)),
+        );
+        fixture.session.registry.dynamic_settings.assign(
+            "another-owner",
+            "count",
+            Some("obj"),
+            Some(SettingValue::Int(6)),
+        );
+        fixture.session.registry.dynamic_settings.assign(
+            "session-fixture",
+            "count",
+            None,
+            Some(SettingValue::Int(8)),
+        );
+        fixture.session.registry.dynamic_settings.assign(
+            "session-fixture",
+            "count",
+            Some("obj"),
+            Some(SettingValue::Int(5)),
+        );
         let incarnation = fixture.session.recent_atoms.incarnation();
         assert!(fixture.execute("session_fixture mutable").result.is_ok());
         assert_ne!(fixture.session.recent_atoms.incarnation(), incarnation);
         assert!(fixture.needs_redraw);
+        assert!(fixture.execute("session_fixture rename").result.is_ok());
+        let values = &fixture.session.registry.dynamic_settings;
+        assert_eq!(
+            values.get("another-owner", "count", Some("renamed")),
+            Some(&SettingValue::Int(6))
+        );
+        assert!(values.get("session-fixture", "count", None).is_none());
+        assert_eq!(
+            values.get("session-fixture", "count", Some("renamed")),
+            Some(&SettingValue::Int(5))
+        );
+        assert!(values
+            .get("session-fixture", "count", Some("missing"))
+            .is_none());
+        assert!(fixture
+            .execute("session_fixture replace_object")
+            .result
+            .is_ok());
+        assert!(fixture
+            .session
+            .registry
+            .dynamic_settings
+            .get("another-owner", "count", Some("renamed"))
+            .is_none());
         fixture.needs_redraw = false;
         assert!(fixture.execute("session_fixture clear").result.is_ok());
         assert!(fixture.session.registry.is_empty());
         assert!(fixture.session.viewport_image.is_none());
+        assert_eq!(
+            fixture
+                .session
+                .registry
+                .dynamic_settings
+                .get("another-owner", "count", None),
+            Some(&SettingValue::Int(4))
+        );
+        assert!(fixture
+            .session
+            .registry
+            .dynamic_settings
+            .get("another-owner", "count", Some("renamed"))
+            .is_none());
         assert!(fixture.needs_redraw);
     }
 
@@ -6746,6 +6903,7 @@ mod loader_tests {
                         && !session.is_empty();
                     let malformed = session == [0xc1];
                     let output = WireCommandOutput {
+                        setting_objects: Default::default(),
                         task_requests: Vec::new(),
                         wire_version: RUNTIME_WIRE_VERSION,
                         result: result.clone(),
@@ -6758,7 +6916,8 @@ mod loader_tests {
                     let applied = {
                         let mut viewer = fixture.viewer();
                         let mut ctx = CommandContext::new(&mut viewer);
-                        let applied = apply_command_output(&mut ctx, output, requirements);
+                        let applied =
+                            apply_command_output(&mut ctx, output, requirements, "fixture");
                         if result.is_err() {
                             assert_eq!(ctx.take_output()[0].text, "diagnostic");
                             assert!(applied

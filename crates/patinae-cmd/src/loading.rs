@@ -80,20 +80,13 @@ impl LoadedData {
         viewer: &mut dyn ViewerLike,
         bytes: &[u8],
         options: LoadOptions,
+        registry: Option<&crate::DynamicSettingRegistry>,
         config: &TaskConfig,
     ) -> TaskOutcome {
         let name = self.object_name.clone();
         let format = self.format.clone();
         self.apply(viewer, config, |viewer| {
-            crate::commands::io::apply_loaded_data(
-                viewer,
-                bytes,
-                &name,
-                &format,
-                options.bond_tolerance,
-                options.auto_dss,
-                options.dss_algorithm,
-            )
+            crate::commands::io::apply_loaded_data(viewer, bytes, &name, &format, options, registry)
         })
     }
 
@@ -194,7 +187,13 @@ mod tests {
                         .unwrap();
                 data.apply_molecule(&mut viewer, molecule, options, &TaskConfig::default())
             } else {
-                data.apply_bytes(&mut viewer, CIF.as_bytes(), options, &TaskConfig::default())
+                data.apply_bytes(
+                    &mut viewer,
+                    CIF.as_bytes(),
+                    options,
+                    None,
+                    &TaskConfig::default(),
+                )
             };
             assert_eq!(outcome.state(), TaskState::Succeeded);
             assert_eq!(
@@ -235,8 +234,13 @@ mod tests {
             needs_redraw: &mut redraw,
         };
         let data = LoadedData::file(&"x".repeat(65536), "cif");
-        let outcome =
-            data.apply_bytes(&mut viewer, CIF.as_bytes(), options, &TaskConfig::default());
+        let outcome = data.apply_bytes(
+            &mut viewer,
+            CIF.as_bytes(),
+            options,
+            None,
+            &TaskConfig::default(),
+        );
         assert_eq!(outcome.state(), TaskState::Failed);
         assert_eq!(outcome.effects, TaskEffects::None);
         assert_eq!(viewer.objects().names().count(), 0);

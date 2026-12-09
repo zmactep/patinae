@@ -799,12 +799,8 @@ mod tests {
 
     #[test]
     fn test_dynamic_settings_complete_as_plugin_items() {
-        use std::sync::{Arc, RwLock};
-
         use patinae_cmd::DynamicSettingRegistry;
-        use patinae_settings::{
-            DynamicSettingDescriptor, DynamicSettingStore, SettingType, SettingValue,
-        };
+        use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue};
 
         let registry = CommandRegistry::with_builtins();
         let setting_names = patinae_settings::setting_names();
@@ -813,10 +809,10 @@ mod tests {
         let object_names = Vec::new();
         let selection_names = Vec::new();
         let mut dynamic_settings = DynamicSettingRegistry::new();
-        let store = Arc::new(RwLock::new(DynamicSettingStore::new()));
 
         dynamic_settings
             .register(
+                "test",
                 DynamicSettingDescriptor {
                     name: "ray_max_passes".to_string(),
                     setting_type: SettingType::Int,
@@ -827,11 +823,11 @@ mod tests {
                     side_effects: Vec::new(),
                     object_overridable: false,
                 },
-                store.clone(),
             )
             .unwrap();
         dynamic_settings
             .register(
+                "test",
                 DynamicSettingDescriptor {
                     name: "rt_use_custom".to_string(),
                     setting_type: SettingType::Bool,
@@ -842,7 +838,6 @@ mod tests {
                     side_effects: Vec::new(),
                     object_overridable: false,
                 },
-                store,
             )
             .unwrap();
 

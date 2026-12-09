@@ -531,6 +531,7 @@ mod tests {
             named_palette: &session.named_palette,
             movie: &session.movie,
             settings: &session.settings,
+            dynamic_values: &session.registry.dynamic_settings,
             clear_color: session.clear_color,
             gpu_device: None,
             gpu_queue: None,

@@ -31,7 +31,7 @@ impl PluginHost {
         viewport_size: (u32, u32),
     ) {
         for plugin in &self.plugins {
-            if plugin.faulted {
+            if !plugin.library.activity.is_active() {
                 let owners: std::collections::HashSet<_> = kernel
                     .tasks
                     .active_snapshots()
@@ -80,7 +80,7 @@ impl PluginHost {
                         let valid_parent = parent_id.is_none_or(|parent| {
                             checked_task_owner(&kernel.tasks, parent, &owner).is_some()
                         });
-                        let result = if plugin.faulted {
+                        let result = if !plugin.library.activity.is_active() {
                             Err(patinae_cmd::tasks::TaskStartError::ExecutorUnavailable)
                         } else if !valid_parent {
                             Err(patinae_cmd::tasks::TaskStartError::InvalidParent)

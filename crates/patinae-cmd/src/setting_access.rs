@@ -24,8 +24,6 @@ pub enum SettingSource {
 /// A command setting resolved by name.
 ///
 /// Built-in settings take precedence over dynamic settings with the same name.
-/// Dynamic settings clone cheaply because their stores are held behind shared
-/// handles.
 #[derive(Clone)]
 pub enum ResolvedSetting {
     /// Built-in setting descriptor.
@@ -254,65 +252,51 @@ impl ResolvedSetting {
         }
     }
 
-    /// Read the global value.
-    ///
-    /// Dynamic settings return an error when their shared store is poisoned.
+    /// Read the effective global value from the active session.
     pub fn global_value<V: ViewerLike + ?Sized>(&self, viewer: &V) -> Result<SettingValue, String> {
-        match self {
-            Self::BuiltIn(desc) => Ok(desc.get(viewer.settings())),
-            Self::Dynamic(entry) => {
-                let store = entry.store.read().map_err(|e| e.to_string())?;
-                Ok(store
-                    .get(self.name())
-                    .cloned()
-                    .unwrap_or_else(|| entry.descriptor.default.clone()))
-            }
-        }
+        Ok(self.global_value_lossy(viewer))
     }
 
-    /// Read the global value for convenience APIs.
-    ///
-    /// If a dynamic setting store is poisoned, this returns the descriptor
-    /// default instead of surfacing an error.
+    /// Read the effective global value for a viewer.
     #[must_use]
     pub fn global_value_lossy<V: ViewerLike + ?Sized>(&self, viewer: &V) -> SettingValue {
-        match self {
-            Self::BuiltIn(desc) => desc.get(viewer.settings()),
-            Self::Dynamic(entry) => {
-                let default = entry.descriptor.default.clone();
-                let Ok(store) = entry.store.read() else {
-                    return default;
-                };
-                store.get(self.name()).cloned().unwrap_or(default)
-            }
-        }
+        self.global_value_from_settings(
+            viewer.settings(),
+            &viewer.session().registry.dynamic_settings,
+        )
     }
 
-    /// Read the global value from a read-only settings snapshot.
-    ///
-    /// If a dynamic setting store is poisoned, this returns the descriptor
-    /// default instead of surfacing an error.
+    /// Read the global value visible in a read-only session snapshot.
     #[must_use]
     pub fn global_value_from_settings(
         &self,
         settings: &patinae_settings::Settings,
+        dynamic: &patinae_settings::DynamicSettingValues,
     ) -> SettingValue {
         match self {
             Self::BuiltIn(desc) => desc.get(settings),
-            Self::Dynamic(entry) => {
-                let default = entry.descriptor.default.clone();
-                let Ok(store) = entry.store.read() else {
-                    return default;
-                };
-                store.get(self.name()).cloned().unwrap_or(default)
-            }
+            Self::Dynamic(entry) => Self::saved_value(dynamic, entry, None)
+                .unwrap_or_else(|| entry.descriptor.default.clone()),
         }
+    }
+
+    fn saved_value(
+        values: &patinae_settings::DynamicSettingValues,
+        entry: &DynamicSettingEntry,
+        object: Option<&str>,
+    ) -> Option<SettingValue> {
+        let value = values.get(&entry.owner, &entry.descriptor.name, object)?;
+        entry
+            .descriptor
+            .validate_value(value, object)
+            .ok()
+            .map(|()| value.clone())
     }
 
     /// Write the global value.
     ///
     /// # Errors
-    /// Returns an error when validation fails or a dynamic store is poisoned.
+    /// Returns an error when validation fails.
     pub fn set_global<V: ViewerLike + ?Sized>(
         &self,
         viewer: &mut V,
@@ -323,11 +307,13 @@ impl ResolvedSetting {
                 .set(viewer.settings_mut(), value)
                 .map_err(|e| e.to_string()),
             Self::Dynamic(entry) => {
-                entry
-                    .store
-                    .write()
-                    .map_err(|e| e.to_string())?
-                    .set(self.name(), value);
+                entry.descriptor.validate_value(&value, None)?;
+                viewer.session_mut().registry.dynamic_settings.assign(
+                    &entry.owner,
+                    self.name(),
+                    None,
+                    Some(value),
+                );
                 Ok(())
             }
         }
@@ -336,7 +322,7 @@ impl ResolvedSetting {
     /// Reset the global value to its descriptor default.
     ///
     /// # Errors
-    /// Returns an error when validation fails or a dynamic store is poisoned.
+    /// Returns an error when validation fails.
     pub fn unset_global<V: ViewerLike + ?Sized>(
         &self,
         viewer: &mut V,
@@ -347,11 +333,12 @@ impl ResolvedSetting {
                 .set(viewer.settings_mut(), default.clone())
                 .map_err(|e| e.to_string())?,
             Self::Dynamic(entry) => {
-                entry
-                    .store
-                    .write()
-                    .map_err(|e| e.to_string())?
-                    .remove(self.name());
+                viewer.session_mut().registry.dynamic_settings.assign(
+                    &entry.owner,
+                    self.name(),
+                    None,
+                    None,
+                );
             }
         }
         Ok(default)
@@ -361,13 +348,14 @@ impl ResolvedSetting {
     ///
     /// Built-in object overrides are stored on molecule objects and are
     /// therefore handled by command code that has a molecule reference.
-    pub fn object_value(&self, object_name: &str) -> Result<Option<SettingValue>, String> {
+    pub fn object_value(
+        &self,
+        values: &patinae_settings::DynamicSettingValues,
+        object_name: &str,
+    ) -> Result<Option<SettingValue>, String> {
         match self {
             Self::BuiltIn(_) => Ok(None),
-            Self::Dynamic(entry) => {
-                let store = entry.store.read().map_err(|e| e.to_string())?;
-                Ok(store.get_object(object_name, self.name()).cloned())
-            }
+            Self::Dynamic(entry) => Ok(Self::saved_value(values, entry, Some(object_name))),
         }
     }
 
@@ -391,14 +379,27 @@ impl ResolvedSetting {
     ///
     /// Returns `false` for built-in settings because their object overrides are
     /// stored on molecule objects.
-    pub fn set_object_value(&self, object_name: &str, value: SettingValue) -> Result<bool, String> {
+    pub fn set_object_value<V: ViewerLike + ?Sized>(
+        &self,
+        viewer: &mut V,
+        object_name: &str,
+        value: SettingValue,
+    ) -> Result<bool, String> {
         match self {
             Self::BuiltIn(_) => Ok(false),
             Self::Dynamic(entry) => {
-                entry.store.write().map_err(|e| e.to_string())?.set_object(
-                    object_name,
+                if !viewer.objects().contains(object_name) {
+                    return Err(format!(
+                        "Cannot override {} on object {object_name}",
+                        self.name()
+                    ));
+                }
+                entry.descriptor.validate_value(&value, Some(object_name))?;
+                viewer.session_mut().registry.dynamic_settings.assign(
+                    &entry.owner,
                     self.name(),
-                    value,
+                    Some(object_name),
+                    Some(value),
                 );
                 Ok(true)
             }
@@ -409,15 +410,34 @@ impl ResolvedSetting {
     ///
     /// Returns `false` for built-in settings because their object overrides are
     /// stored on molecule objects.
-    pub fn unset_object_value(&self, object_name: &str) -> Result<bool, String> {
+    pub fn unset_object_value<V: ViewerLike + ?Sized>(
+        &self,
+        viewer: &mut V,
+        object_name: &str,
+    ) -> Result<bool, String> {
         match self {
             Self::BuiltIn(_) => Ok(false),
             Self::Dynamic(entry) => {
-                entry
-                    .store
-                    .write()
-                    .map_err(|e| e.to_string())?
-                    .remove_object(object_name, self.name());
+                let saved = viewer.session().registry.dynamic_settings.get(
+                    &entry.owner,
+                    self.name(),
+                    Some(object_name),
+                );
+                if saved.is_none()
+                    && (!entry.descriptor.object_overridable
+                        || !viewer.objects().contains(object_name))
+                {
+                    return Err(format!(
+                        "Cannot unset {} on object {object_name}",
+                        self.name()
+                    ));
+                }
+                viewer.session_mut().registry.dynamic_settings.assign(
+                    &entry.owner,
+                    self.name(),
+                    Some(object_name),
+                    None,
+                );
                 Ok(true)
             }
         }
@@ -428,6 +448,9 @@ impl ResolvedSetting {
     /// # Errors
     /// Returns an error message when `value` is outside the descriptor range.
     pub fn validate_range(&self, value: &SettingValue) -> Result<(), String> {
+        if let Self::Dynamic(entry) = self {
+            return entry.descriptor.validate_value(value, None);
+        }
         let (Some(min), Some(max)) = (self.min(), self.max()) else {
             return Ok(());
         };

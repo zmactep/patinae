@@ -214,6 +214,11 @@ fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
         }
         legacy_colors::migrate(&mut root)?;
     }
+    if let Some(values) =
+        optional_struct_field_mut(session_value_mut(&mut root)?, "dynamic_settings", 12)
+    {
+        check_dynamic_settings(values, &context)?;
+    }
     let (format_version, session) = session_value(&root)?;
     let registry = struct_field(session, "registry", 0, "Session")?;
     validate_registry(registry, format_version)?;
@@ -223,6 +228,71 @@ fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
         version,
         context,
     })
+}
+
+// Validate dynamic values independently so an unfamiliar type does not hide the rest of the session.
+fn check_dynamic_settings(
+    values: &mut Value,
+    context: &value_de::ReadContext,
+) -> Result<(), PrsError> {
+    let Value::Map(owners) = values else {
+        return Ok(());
+    };
+    for (owner, store) in owners {
+        let Some(owner) = owner.as_str() else {
+            continue;
+        };
+        let Value::Map(scopes) = store else { continue };
+        for (scope, settings) in scopes {
+            match (scope.as_str(), settings) {
+                (Some("global"), settings) => {
+                    check_setting_entries(settings, owner, None, context)?
+                }
+                (Some("per_object"), Value::Map(objects)) => {
+                    for (object, settings) in objects {
+                        if let Some(object) = object.as_str() {
+                            check_setting_entries(settings, owner, Some(object), context)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_setting_entries(
+    settings: &mut Value,
+    owner: &str,
+    object: Option<&str>,
+    context: &value_de::ReadContext,
+) -> Result<(), PrsError> {
+    let Value::Map(entries) = settings else {
+        return Ok(());
+    };
+    let mut invalid_entry = None;
+    entries.retain(|(name, value)| {
+        let probe = value_de::ReadContext::default();
+        match patinae_settings::SettingValue::deserialize(value_de::Deserializer::prs(
+            value, &probe,
+        )) {
+            Ok(_) => true,
+            Err(_) if probe.unknown_variant.get() => {
+                context.skipped.set(true);
+                false
+            }
+            Err(error) => {
+                let scope =
+                    object.map_or_else(|| "global".to_owned(), |name| format!("per_object.{name}"));
+                invalid_entry = Some(invalid(format!(
+                    "dynamic_settings.{owner}.{scope}.{name}: {error}"
+                )));
+                true
+            }
+        }
+    });
+    invalid_entry.map_or(Ok(()), Err)
 }
 
 fn migrate_positional_settings_layout(settings: &mut Value) -> Result<(), PrsError> {
@@ -839,6 +909,66 @@ fn named_entries_at<'a>(mut value: &'a mut Value, path: &[&str]) -> &'a mut Vec<
         panic!("expected named record at {path:?}")
     };
     entries
+}
+
+#[test]
+fn unknown_dynamic_value_is_skipped_independently_of_other_settings() {
+    use patinae_settings::SettingValue;
+    let mut scene = Session::new();
+    scene.registry.add(patinae_scene::GroupObject::new("obj"));
+    for scope in [None, Some("obj")] {
+        scene.registry.dynamic_settings.assign(
+            "extension",
+            "count",
+            scope,
+            Some(SettingValue::Int(7)),
+        );
+    }
+    let mut tree = saved_tree(&scene);
+    let path = ["session", "dynamic_settings", "extension"];
+    for scope in [vec!["global"], vec!["per_object", "obj"]] {
+        let path: Vec<_> = path.iter().copied().chain(scope).collect();
+        named_entries_at(&mut tree, &path).push((
+            "future".into(),
+            Value::Map(vec![("Int64".into(), 9.into())]),
+        ));
+    }
+    named_entries_at(&mut tree, &["session", "dynamic_settings"]).push((
+        "new-owner".into(),
+        Value::Map(vec![(
+            "global".into(),
+            Value::Map(vec![(
+                "large".into(),
+                Value::Map(vec![(9.into(), 7.into())]),
+            )]),
+        )]),
+    ));
+    let doc = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert_eq!(
+        doc.warning_messages()
+            .iter()
+            .filter(|w| w.contains("omit"))
+            .count(),
+        1
+    );
+    let saved = saved_tree(&doc.session);
+    let restored = decode_prs_document(tests::encode_test_value(&saved)).unwrap();
+    assert!(restored.warning_messages().is_empty());
+    assert_eq!(
+        restored.session.registry.dynamic_settings,
+        scene.registry.dynamic_settings
+    );
+    named_entries_at(
+        &mut tree,
+        &["session", "dynamic_settings", "extension", "global"],
+    )
+    .push((
+        "damaged".into(),
+        Value::Map(vec![(1.into(), "wrong".into())]),
+    ));
+    let error = decode_prs_document(tests::encode_test_value(&tree)).unwrap_err();
+    assert!(error.to_string().contains("extension.global"));
+    assert!(error.to_string().contains("damaged"));
 }
 
 #[test]

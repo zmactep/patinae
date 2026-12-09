@@ -19,6 +19,7 @@ pub(super) struct ReadContext {
     pub(super) named_only: bool,
     pub(super) epoch: Option<super::early::Epoch>,
     pub(super) skipped: Cell<bool>,
+    pub(super) unknown_variant: Cell<bool>,
 }
 
 impl<'de> Deserializer<'de> {
@@ -200,10 +201,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         name: &'static str,
-        _variants: &'static [&'static str],
+        variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        match self.0 {
+        let result = match self.0 {
             Value::Map(values) => match values.as_slice() {
                 [(key, value)] => visitor.visit_enum(EnumAccess {
                     name,
@@ -217,7 +218,21 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
                 key: self,
                 value: None,
             }),
+        };
+        if result.is_err() {
+            let tag = match self.0 {
+                Value::Map(fields) if fields.len() == 1 => &fields[0].0,
+                value => value,
+            };
+            let unknown = tag.as_str().is_some_and(|name| !variants.contains(&name))
+                || tag
+                    .as_u64()
+                    .is_some_and(|index| index >= variants.len() as u64);
+            if let Some(context) = self.1.filter(|_| unknown) {
+                context.unknown_variant.set(true);
+            }
         }
+        result
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {

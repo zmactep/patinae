@@ -16,8 +16,16 @@ pub const HOST_CALLBACKS_VERSION: u32 = 6;
 /// Command runtime callback table version expected by ABI v4 plugins.
 pub const HOST_COMMAND_RUNTIME_CALLBACKS_VERSION: u32 = 1;
 
-/// SDK version checked between host and plugin at load time.
-pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+macro_rules! runtime_wire_version {
+    ($version:literal) => {
+        /// MessagePack protocol used by the runtime callbacks.
+        pub const RUNTIME_WIRE_VERSION: u32 = $version;
+        /// SDK compatibility tag checked before registering a plugin.
+        pub const SDK_VERSION: &str =
+            concat!(env!("CARGO_PKG_VERSION"), "/wire-", stringify!($version));
+    };
+}
+runtime_wire_version!(24);
 
 /// Largest string copied from plugin-owned memory.
 pub const MAX_ABI_STRING_LEN: usize = 64 * 1024;

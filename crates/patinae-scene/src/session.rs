@@ -179,12 +179,16 @@ struct SessionProxy {
     clear_color_set: bool,
     #[serde(default)]
     recent_atoms: RecentAtoms,
+    #[serde(default)]
+    dynamic_settings: patinae_settings::DynamicSettingValues,
 }
 
 impl Serialize for Session {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("Session", 12)?;
+        let has_dynamic_settings = !self.registry.dynamic_settings.is_empty();
+        let mut s =
+            serializer.serialize_struct("Session", 12 + usize::from(has_dynamic_settings))?;
         s.serialize_field("registry", &self.registry)?;
         s.serialize_field("camera", &self.camera)?;
         s.serialize_field("selections", &self.selections)?;
@@ -197,6 +201,9 @@ impl Serialize for Session {
         s.serialize_field("clear_color", &self.clear_color)?;
         s.serialize_field("clear_color_set", &self.clear_color_set)?;
         s.serialize_field("recent_atoms", &self.recent_atoms)?;
+        if has_dynamic_settings {
+            s.serialize_field("dynamic_settings", &self.registry.dynamic_settings)?;
+        }
         s.end()
     }
 }
@@ -240,11 +247,13 @@ impl<'de> Deserialize<'de> for Session {
 
         let mut recent_atoms = proxy.recent_atoms;
         recent_atoms.enforce_limit(proxy.settings.behavior.recent_pick_limit());
+        let mut registry = ObjectRegistry::from_snapshot(proxy.registry);
+        registry.dynamic_settings = proxy.dynamic_settings;
         let mut session = Session {
             appearance: None,
             task_epoch: 0,
             mutation_revision: MutationStamp::default(),
-            registry: ObjectRegistry::from_snapshot(proxy.registry),
+            registry,
             camera: proxy.camera,
             selections: proxy.selections,
             scenes: proxy.scenes,
@@ -360,6 +369,7 @@ impl Session {
         let mut inserted = false;
         for object in objects {
             let name = object.name().to_string();
+
             self.registry.insert_boxed(&name, object);
             inserted = true;
         }
@@ -470,6 +480,7 @@ impl Session {
     /// Returns an error when the registry rejects the rename.
     pub fn rename_object(&mut self, old_name: &str, new_name: &str) -> SceneResult<()> {
         self.registry.rename(old_name, new_name)?;
+
         self.reconcile_recent_atoms_with_model_rename(Some((old_name, new_name)));
         Ok(())
     }
@@ -479,6 +490,7 @@ impl Session {
         if self.registry.remove(name).is_none() {
             return false;
         }
+
         self.reconcile_recent_atoms();
         true
     }
@@ -643,6 +655,7 @@ impl Session {
             .checked_add(1)
             .expect("scene epoch exhausted");
         self.registry.clear();
+
         self.reconcile_recent_atoms();
     }
 

@@ -95,8 +95,19 @@ impl TaskResult for UrlResult {
         };
         let options = LoadOptions::from(&kernel.session.settings);
         let config = kernel.tasks.config().clone();
+        // Only a PRS document can contain saved plugin settings.
+        let registry = self
+            .format
+            .eq_ignore_ascii_case("prs")
+            .then(|| kernel.executor.dynamic_settings().clone());
         let outcome = kernel.mutate_viewer(None, (1, 1), |viewer| {
-            LoadedData::file(&self.name, &self.format).apply_bytes(viewer, &data, options, &config)
+            LoadedData::file(&self.name, &self.format).apply_bytes(
+                viewer,
+                &data,
+                options,
+                registry.as_ref(),
+                &config,
+            )
         });
         for warning in &outcome.diagnostics {
             kernel.present_task_output(id, warning);

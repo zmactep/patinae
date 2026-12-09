@@ -58,7 +58,8 @@ pub use command::{
     Command, CommandAction, CommandContext, CommandRegistry, CommandRuntimeRequirements,
     CommandSource, DynamicSettingEntry, DynamicSettingRegistry, FetchFormatCode, FetchRequest,
     FormatHandler, LoadedPluginCapability, MessageKind, OutputFormat, OutputMessage,
-    PluginReaderFn, PluginTaskRequest, PluginWriterFn, ScriptHandler, TaskInvocation, ViewerLike,
+    PluginActivity, PluginReaderFn, PluginTaskRequest, PluginWriterFn, ScriptHandler,
+    TaskInvocation, ViewerLike,
 };
 #[doc(inline)]
 pub use commands::display::{

@@ -34,16 +34,20 @@ pub(crate) enum LibraryHandle {
     Static,
 }
 
+pub(crate) struct LoadedLibrary {
+    pub(crate) _handle: LibraryHandle,
+    pub(crate) activity: patinae_cmd::PluginActivity,
+}
+
 pub(crate) struct LoadedPlugin {
     pub(crate) registration_owner: patinae_cmd::PluginInstanceId,
     pub(crate) path: Option<std::path::PathBuf>,
-    pub(crate) _library: Arc<LibraryHandle>,
+    pub(crate) library: Arc<LoadedLibrary>,
     pub(crate) metadata: PluginMetadata,
     pub(crate) message_handler: Option<Box<dyn MessageHandler>>,
     pub(crate) panels: Vec<LoadedPanel>,
     pub(crate) hotkeys: KeyBindings<PluginKeyAction>,
     pub(crate) atom_streams: AtomStreams,
-    pub(crate) faulted: bool,
     pub(crate) queues: PluginQueues,
 }
 

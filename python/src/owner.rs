@@ -428,6 +428,7 @@ impl Downloaded {
                 &mut adapter,
                 &bytes,
                 settings,
+                Some(owner.executor.dynamic_settings()),
                 owner.tasks.config(),
             ),
         };

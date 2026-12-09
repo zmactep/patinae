@@ -62,7 +62,7 @@ impl PluginHost {
         self.ensure_single_active_per_placement();
         let mut frames = Vec::new();
         for plugin in &mut self.plugins {
-            if plugin.faulted {
+            if !plugin.library.activity.is_active() {
                 continue;
             }
             let frame_start = frames.len();
@@ -88,7 +88,7 @@ impl PluginHost {
                                     status.descriptor.id,
                                     panic_payload_to_string(&panic_info),
                                 );
-                                plugin.faulted = true;
+                                plugin.library.activity.disable();
                                 panel.cached_snapshot = PanelSnapshot::default();
                                 panel.cached_snapshot_generation = Some(snapshot_generation);
                                 break;
@@ -101,7 +101,7 @@ impl PluginHost {
                 };
                 frames.push(PanelFrame { status, snapshot });
             }
-            if plugin.faulted {
+            if !plugin.library.activity.is_active() {
                 frames.truncate(frame_start);
             }
         }
@@ -112,7 +112,7 @@ impl PluginHost {
     pub fn panel_statuses(&self) -> Vec<PanelStatus> {
         self.plugins
             .iter()
-            .filter(|p| !p.faulted)
+            .filter(|p| p.library.activity.is_active())
             .flat_map(|plugin| {
                 plugin.panels.iter().map(|panel| PanelStatus {
                     descriptor: panel.descriptor.clone(),
@@ -239,7 +239,7 @@ impl PluginHost {
     fn first_visible(&self, placement: PanelPlacement) -> Option<String> {
         self.plugins
             .iter()
-            .filter(|plugin| !plugin.faulted)
+            .filter(|plugin| plugin.library.activity.is_active())
             .flat_map(|plugin| &plugin.panels)
             .find(|panel| panel.visible && panel.descriptor.placement == placement)
             .map(|panel| panel.descriptor.id.clone())
@@ -248,7 +248,7 @@ impl PluginHost {
     fn find_panel(&self, id: &str) -> Option<&LoadedPanel> {
         self.plugins
             .iter()
-            .filter(|plugin| !plugin.faulted)
+            .filter(|plugin| plugin.library.activity.is_active())
             .flat_map(|plugin| &plugin.panels)
             .find(|panel| panel.descriptor.id == id)
     }
@@ -256,7 +256,7 @@ impl PluginHost {
     fn find_panel_mut(&mut self, id: &str) -> Option<&mut LoadedPanel> {
         self.plugins
             .iter_mut()
-            .filter(|plugin| !plugin.faulted)
+            .filter(|plugin| plugin.library.activity.is_active())
             .flat_map(|plugin| &mut plugin.panels)
             .find(|panel| panel.descriptor.id == id)
     }

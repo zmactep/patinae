@@ -7,6 +7,11 @@ impl App {
     pub(super) fn pump_host(&mut self, app: &AppWindow) -> Option<bool> {
         self.poll_renderer_startup(app);
         let viewport_size = Self::viewport_size(app);
+        let settings_revision = self
+            .kernel
+            .executor
+            .dynamic_settings()
+            .registration_revision();
         let startup_changed = match self
             .plugin_runtime
             .plugin_startup
@@ -24,6 +29,17 @@ impl App {
             .plugin_list
             .tick(&mut self.plugin_runtime.plugins, &mut self.kernel);
         if startup_changed || list_changed {
+            for warning in self
+                .kernel
+                .executor
+                .dynamic_settings()
+                .session_warnings_since(
+                    &self.kernel.session.registry.dynamic_settings,
+                    settings_revision,
+                )
+            {
+                self.kernel.bus.print_warning(warning);
+            }
             self.refresh_command_names_cache();
             self.repl.update_completions(
                 &self.kernel,

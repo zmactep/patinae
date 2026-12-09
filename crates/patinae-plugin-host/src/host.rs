@@ -119,24 +119,23 @@ fn rejected_plugin_setting_cannot_register_a_legacy_alias_or_remove_the_existing
     kernel
         .executor
         .dynamic_settings_mut()
-        .register(existing, Default::default())
+        .register("existing-owner", existing)
         .unwrap();
 
     let mut host = PluginHost::new();
-    crate::loader::load_declaration_for_test(
+    let error = crate::loader::load_declaration_for_test(
         &mut host,
         &mut kernel.executor,
         tests::test_declaration(Some(tests::register_fixture)),
     )
-    .unwrap();
+    .unwrap_err();
+    assert!(error.contains("abi_enabled"));
+    assert!(host.plugins.is_empty());
     let missing = kernel
         .execute_command("get abi_old", false, None, (1, 1))
         .unwrap_err();
     assert!(missing.to_string().contains("Unknown setting: abi_old"));
 
-    let path = std::path::Path::new("/fixture/collision");
-    host.plugins[0].path = Some(path.into());
-    assert!(host.unload_library(path, &mut kernel.executor, &kernel.tasks));
     let output = kernel
         .execute_command("get abi_enabled", false, None, (1, 1))
         .unwrap();
@@ -272,7 +271,7 @@ pub(crate) mod tests {
         apply_command_output, command_input_from_context, ensure_runtime_payload_within_limit,
         load_declaration_for_test, shared_input_from_context, validate_declaration,
     };
-    use crate::plugin::{LibraryHandle, LoadedPanel, LoadedPlugin};
+    use crate::plugin::{LibraryHandle, LoadedLibrary, LoadedPanel, LoadedPlugin};
     use crate::{is_plugin_library_path, validate_declaration_versions, PluginHost};
 
     struct StaticPanel {
@@ -356,6 +355,7 @@ pub(crate) mod tests {
                 named_palette: &self.session.named_palette,
                 movie: &self.session.movie,
                 settings: &self.session.settings,
+                dynamic_values: &self.session.registry.dynamic_settings,
                 clear_color: self.session.clear_color,
                 gpu_device: None,
                 gpu_queue: None,
@@ -512,6 +512,7 @@ pub(crate) mod tests {
         session.registry.add(GroupObject::new("keep_group"));
         let replacement = Session::new();
         let output = WireCommandOutput {
+            setting_objects: Default::default(),
             task_requests: Vec::new(),
             wire_version: RUNTIME_WIRE_VERSION,
             result: Ok(()),
@@ -531,7 +532,13 @@ pub(crate) mod tests {
                 needs_redraw: &mut needs_redraw,
             };
             let mut ctx = CommandContext::new(&mut adapter);
-            apply_command_output(&mut ctx, output, CommandRuntimeRequirements::NONE).unwrap();
+            apply_command_output(
+                &mut ctx,
+                output,
+                CommandRuntimeRequirements::NONE,
+                "fixture",
+            )
+            .unwrap();
         }
 
         assert!(session.registry.get("keep_group").is_some());
@@ -568,6 +575,7 @@ pub(crate) mod tests {
         let mut session = Session::new();
         let mut renderer = ClearCountingRenderer { clears: 0 };
         let output = WireCommandOutput {
+            setting_objects: Default::default(),
             task_requests: Vec::new(),
             wire_version: RUNTIME_WIRE_VERSION,
             result: Ok(()),
@@ -587,7 +595,13 @@ pub(crate) mod tests {
                 needs_redraw: &mut needs_redraw,
             };
             let mut ctx = CommandContext::new(&mut adapter);
-            apply_command_output(&mut ctx, output, CommandRuntimeRequirements::NONE).unwrap();
+            apply_command_output(
+                &mut ctx,
+                output,
+                CommandRuntimeRequirements::NONE,
+                "fixture",
+            )
+            .unwrap();
         }
 
         assert_eq!(renderer.clears, 0);
@@ -598,6 +612,7 @@ pub(crate) mod tests {
         let mut session = Session::new();
         let mut renderer = ClearCountingRenderer { clears: 0 };
         let output = WireCommandOutput {
+            setting_objects: Default::default(),
             task_requests: Vec::new(),
             wire_version: RUNTIME_WIRE_VERSION,
             result: Ok(()),
@@ -617,7 +632,13 @@ pub(crate) mod tests {
                 needs_redraw: &mut needs_redraw,
             };
             let mut ctx = CommandContext::new(&mut adapter);
-            apply_command_output(&mut ctx, output, CommandRuntimeRequirements::NONE).unwrap();
+            apply_command_output(
+                &mut ctx,
+                output,
+                CommandRuntimeRequirements::NONE,
+                "fixture",
+            )
+            .unwrap();
         }
 
         assert_eq!(renderer.clears, 1);
@@ -629,13 +650,15 @@ pub(crate) mod tests {
         host.plugins.push(LoadedPlugin {
             registration_owner: executor.allocate_plugin_owner(),
             path: None,
-            _library: Arc::new(LibraryHandle::Static),
+            library: Arc::new(LoadedLibrary {
+                _handle: LibraryHandle::Static,
+                activity: Default::default(),
+            }),
             metadata: PluginMetadata::new("test-plugin", "0.0.0", "test"),
             message_handler: None,
             panels,
             hotkeys: KeyBindings::new(),
             atom_streams: Default::default(),
-            faulted: false,
             queues: Default::default(),
         });
         host.ensure_single_active_per_placement();
@@ -653,13 +676,15 @@ pub(crate) mod tests {
             host.plugins.push(LoadedPlugin {
                 registration_owner: executor.allocate_plugin_owner(),
                 path: None,
-                _library: Arc::new(LibraryHandle::Static),
+                library: Arc::new(LoadedLibrary {
+                    _handle: LibraryHandle::Static,
+                    activity: Default::default(),
+                }),
                 metadata: PluginMetadata::new(format!("test-plugin-{index}"), "0.0.0", "test"),
                 message_handler: Some(handler),
                 panels: Vec::new(),
                 hotkeys: KeyBindings::new(),
                 atom_streams: Default::default(),
-                faulted: false,
                 queues: Default::default(),
             });
         }
@@ -1057,6 +1082,7 @@ pub(crate) mod tests {
             return AbiStatus::INVALID;
         }
         let output = WireCommandOutput {
+            setting_objects: Default::default(),
             task_requests: Vec::new(),
             wire_version: RUNTIME_WIRE_VERSION,
             result: Ok(()),
@@ -1756,7 +1782,7 @@ pub(crate) mod tests {
             PanelDescriptor::right("third", "Third").default_visible(true),
         )]);
         host.plugins.append(&mut third.plugins);
-        host.plugins[0].faulted = true;
+        host.plugins[0].library.activity.disable();
         let fixture = SharedFixture::new();
         host.poll_all(&fixture.shared(), &mut kernel.bus);
         assert_panel(&host, "third", true, true);

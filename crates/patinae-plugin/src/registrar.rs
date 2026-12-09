@@ -779,20 +779,17 @@ impl<'a> PluginRegistrar<'a> {
         self.record_status(status);
     }
 
-    /// Register plugin settings with their shared store.
-    ///
-    /// The plugin creates a [`SharedSettingStore`], populates it with defaults,
-    /// and passes the descriptors + store here. The host will dispatch
-    /// `set`/`get`/`unset` commands to the store when a matching setting
-    /// name is used.
-    ///
-    /// Use the [`define_plugin_settings!`](crate::define_plugin_settings) macro
-    /// to generate descriptors and store initialization from a struct definition.
+    /// Register descriptors supplied with a plugin-local SDK store.
     pub fn register_settings(
         &mut self,
         descriptors: Vec<DynamicSettingDescriptor>,
         _store: SharedSettingStore,
     ) {
+        self.register_setting_descriptors(descriptors);
+    }
+
+    /// Register setting metadata. The host resolves values in the active session.
+    pub fn register_setting_descriptors(&mut self, descriptors: Vec<DynamicSettingDescriptor>) {
         let Some(register_setting) = self.callbacks.register_setting else {
             self.record_status(AbiStatus::INVALID);
             return;
@@ -922,6 +919,7 @@ unsafe extern "C" fn plugin_command_execute(
             command_runtime,
         )?;
         viewer.session.viewport_image = input.viewport_image;
+        viewer.session.registry.track_setting_objects();
         let dynamic_settings = wire::dynamic_registry_from_wire(&input.dynamic_settings)?;
         let (result, output, actions, task_requests) = {
             let viewer_like: &mut dyn ViewerLike = &mut viewer;
@@ -946,7 +944,18 @@ unsafe extern "C" fn plugin_command_execute(
         } else {
             Vec::new()
         };
+        let setting_objects = if session.is_empty() {
+            Default::default()
+        } else {
+            viewer
+                .session
+                .registry
+                .tracked_names()
+                .map(|(original, current)| (original.to_owned(), current.to_owned()))
+                .collect()
+        };
         let output = WireCommandOutput {
+            setting_objects,
             task_requests,
             wire_version: RUNTIME_WIRE_VERSION,
             result,
@@ -2450,6 +2459,7 @@ impl RuntimeShared {
         let mut session = patinae_scene::Session::new();
         session.camera = input.camera;
         session.settings = input.settings;
+        session.registry.dynamic_settings = input.dynamic_values;
         session.clear_color = input.clear_color;
         session.movie.set_frame_count(input.movie.frame_count);
         if input.movie.frame_count > 0 {
@@ -2491,6 +2501,7 @@ impl RuntimeShared {
             named_palette: &self.viewer.session.named_palette,
             movie: &self.viewer.session.movie,
             settings: &self.viewer.session.settings,
+            dynamic_values: &self.viewer.session.registry.dynamic_settings,
             clear_color: self.viewer.session.clear_color,
             gpu_device: None,
             gpu_queue: None,

@@ -457,10 +457,15 @@ impl dyn Object + '_ {
 /// cannot be directly serialized. Use [`ObjectRegistrySnapshot`] for
 /// serialization of the object data.
 pub struct ObjectRegistry {
+    /// Explicit session settings whose object overrides follow registry mutations.
+    pub dynamic_settings: patinae_settings::DynamicSettingValues,
     /// Objects stored by name
     objects: AHashMap<String, Box<dyn Object>>,
     /// Ordered list of object names for rendering
     render_order: Vec<String>,
+    /// Original names of selected objects tracked across a detached edit.
+    /// Session snapshots start a fresh registry with no tracked objects.
+    tracked_origins: AHashMap<String, String>,
     /// Stable renderer id per object name.
     render_ids: AHashMap<String, RenderObjectId>,
     /// Counter for generating unique names
@@ -766,6 +771,8 @@ impl ObjectRegistry {
         }
         self.render_order.retain(|n| n != &name);
         self.render_order.push(name.clone());
+        self.tracked_origins.remove(&name);
+        self.dynamic_settings.move_object(&name, None);
         self.objects.insert(name.clone(), obj);
         self.assign_render_id_if_missing(&name);
         self.generation += 1;
@@ -804,6 +811,8 @@ impl ObjectRegistry {
             objects: AHashMap::new(),
             render_order: Vec::new(),
             render_ids: AHashMap::new(),
+            tracked_origins: AHashMap::new(),
+            dynamic_settings: Default::default(),
             next_id: 1,
             next_render_id: Self::normalize_next_render_id(RenderObjectId::FIRST.get()),
             generation: 0,
@@ -823,6 +832,24 @@ impl ObjectRegistry {
     /// Get the generation counter (incremented on structural changes)
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Track object identities needed to reconcile a detached command result.
+    pub fn track_setting_objects(&mut self) {
+        for (_, _, object, _) in self.dynamic_settings.iter() {
+            if let Some(name) = object.filter(|name| self.objects.contains_key(*name)) {
+                self.tracked_origins
+                    .entry(name.to_owned())
+                    .or_insert_with(|| name.to_owned());
+            }
+        }
+    }
+
+    /// The original and current names of tracked objects that survived this edit.
+    pub fn tracked_names(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.tracked_origins
+            .iter()
+            .map(|(current, original)| (original.as_str(), current.as_str()))
     }
 
     /// Get the stable renderer id for an object.
@@ -1022,6 +1049,8 @@ impl ObjectRegistry {
         self.render_order.retain(|n| n != name);
         let removed = self.objects.remove(name);
         if removed.is_some() {
+            self.tracked_origins.remove(name);
+            self.dynamic_settings.move_object(name, None);
             self.render_ids.remove(name);
             self.generation += 1;
         }
@@ -1710,6 +1739,10 @@ impl ObjectRegistry {
             // Update the internal name field
             obj.set_name(new_name.to_string());
             self.objects.insert(new_name.to_string(), obj);
+            self.dynamic_settings.move_object(old_name, Some(new_name));
+            if let Some(origin) = self.tracked_origins.remove(old_name) {
+                self.tracked_origins.insert(new_name.to_owned(), origin);
+            }
             if let Some(id) = self.render_ids.remove(old_name) {
                 self.render_ids.insert(new_name.to_string(), id);
             }
@@ -1750,6 +1783,8 @@ impl ObjectRegistry {
             self.generation += 1;
         }
         self.objects.clear();
+        self.tracked_origins.clear();
+        self.dynamic_settings.clear_objects();
         self.render_order.clear();
         self.render_ids.clear();
     }

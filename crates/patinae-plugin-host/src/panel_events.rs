@@ -20,7 +20,7 @@ impl PluginHost {
                 log::warn!("Unknown plugin panel event target '{}'", event.panel_id);
                 continue;
             };
-            if self.plugins[plugin_idx].faulted {
+            if !self.plugins[plugin_idx].library.activity.is_active() {
                 continue;
             }
             let plugin_name = self.plugins[plugin_idx].metadata.name.clone();
@@ -41,7 +41,7 @@ impl PluginHost {
                         plugin_name,
                         panic_payload_to_string(&panic_info),
                     );
-                    self.plugins[plugin_idx].faulted = true;
+                    self.plugins[plugin_idx].library.activity.disable();
                 }
             }
         }

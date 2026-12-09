@@ -26,12 +26,12 @@
 ///
 /// - `MySettings` struct with `pub` fields + `Default` impl
 /// - `MySettings::descriptors()` → `Vec<DynamicSettingDescriptor>`
-/// - `MySettings::init_store(&self)` → `SharedSettingStore` (populated with defaults)
+/// - `MySettings::init_store(&self)` → `SharedSettingStore` (populated from the struct fields)
 /// - `MySettings::sync_from_store(&mut self, store: &DynamicSettingStore)` — reads store into typed fields
 ///
 /// Command and panel code should usually read settings through
 /// `CommandContext::setting_*` or `SharedContext::setting_*`. The generated
-/// store helpers are for registration and plugin-owned poll state.
+/// store helpers create plugin-local snapshots.
 ///
 /// Settings are global-only by default. To make a setting object-overridable,
 /// modify the descriptor after calling `descriptors()`:
@@ -91,7 +91,7 @@ macro_rules! define_plugin_settings {
                 ]
             }
 
-            /// Create a shared store populated with default values.
+            /// Create a local store populated from the current struct fields.
             pub fn init_store(&self) -> $crate::registrar::SharedSettingStore {
                 use std::sync::{Arc, RwLock};
                 let mut store = $crate::registrar::DynamicSettingStore::new();
@@ -258,11 +258,7 @@ macro_rules! patinae_plugin {
                             $( $( __registrar.register_panel($panel); )* )?
                             $( $( __registrar.register_hotkey($hk_key, $hk_action); )* )?
                             $( $(
-                                {
-                                    let __s = <$settings_ty>::default();
-                                    let __store = __s.init_store();
-                                    __registrar.register_settings(<$settings_ty>::descriptors(), __store);
-                                }
+                                __registrar.register_setting_descriptors(<$settings_ty>::descriptors());
                             )* )?
                             $( let $reg = &mut __registrar; $body )?
                             __registrar.finish()

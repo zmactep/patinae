@@ -308,6 +308,7 @@ mod tests {
             let library = root.join(format!("fixture.{}", std::env::consts::DLL_EXTENSION));
             let ffi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../patinae-plugin/src/ffi.rs");
             let response = wire::encode(&WireCommandOutput {
+                setting_objects: Default::default(),
                 task_requests: Vec::new(),
                 wire_version: RUNTIME_WIRE_VERSION,
                 result: Ok(()),
@@ -379,7 +380,7 @@ pub static PATINAE_PLUGIN_DECLARATION: PluginDeclaration = PluginDeclaration {{
                 .arg(&source_path)
                 .arg("-o")
                 .arg(&library)
-                .env("CARGO_PKG_VERSION", SDK_VERSION)
+                .env("CARGO_PKG_VERSION", env!("CARGO_PKG_VERSION"))
                 .output()
                 .unwrap();
             assert!(
