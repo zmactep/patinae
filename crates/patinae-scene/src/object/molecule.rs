@@ -3,7 +3,9 @@
 //! Wraps `ObjectMolecule` with render state and cached representations.
 
 use lin_alg::f32::Vec3;
-use patinae_mol::{Atom, AtomIndex, CoordSet, DirtyFlags, ObjectMolecule, RepMask};
+use patinae_mol::{
+    Atom, AtomColorTarget, AtomIndex, CoordSet, DirtyFlags, ObjectMolecule, RepMask,
+};
 use patinae_select::SelectionResult;
 use patinae_settings::ObjectOverrides;
 
@@ -217,7 +219,7 @@ impl MoleculeObject {
         selected: &SelectionResult,
         color: patinae_mol::ColorValue,
     ) -> usize {
-        self.assign_color(selected, color, |colors| &mut colors.base, false)
+        self.set_atom_color(selected, AtomColorTarget::BASE, color)
     }
 
     /// Assign a representation color to selected atoms, preserving other fields.
@@ -227,27 +229,19 @@ impl MoleculeObject {
         name: &str,
         color: patinae_color::ColorValue,
     ) -> Option<usize> {
-        let field = patinae_mol::AtomColors::representation_field(name)?;
-        Some(self.assign_color(selected, color, field, name == "cartoon_nucleic_acid_color"))
+        Some(self.set_atom_color(selected, AtomColorTarget::for_setting(name)?, color))
     }
 
-    fn assign_color(
+    /// Assign a resolved color target and invalidate changed colors.
+    pub fn set_atom_color(
         &mut self,
         selected: &SelectionResult,
+        target: AtomColorTarget,
         color: patinae_color::ColorValue,
-        field: fn(&mut patinae_mol::AtomColors) -> &mut patinae_color::ColorValue,
-        nucleic_only: bool,
     ) -> usize {
         let mut changed = 0;
         let mut assign = |flags: patinae_mol::AtomFlags, colors: &mut patinae_mol::AtomColors| {
-            if nucleic_only && !flags.contains(patinae_mol::AtomFlags::NUCLEIC) {
-                return;
-            }
-            let current = field(colors);
-            if *current != color {
-                *current = color;
-                changed += 1;
-            }
+            changed += usize::from(target.set(flags, colors, color));
         };
         if selected.atom_count() == self.molecule.atom_count() && selected.is_all() {
             for (flags, colors) in self.molecule.atom_colors_mut() {

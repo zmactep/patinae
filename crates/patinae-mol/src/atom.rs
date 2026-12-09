@@ -198,19 +198,85 @@ impl AtomColors {
         }
     }
 
+    /// Access the underlying field without applying an atom selection.
     pub fn representation_field(name: &str) -> Option<fn(&mut Self) -> &mut ColorValue> {
-        match name {
-            "cartoon_color" | "cartoon_nucleic_acid_color" => Some(|colors| &mut colors.cartoon),
-            "ribbon_color" => Some(|colors| &mut colors.ribbon),
-            "stick_color" => Some(|colors| &mut colors.stick),
-            "line_color" => Some(|colors| &mut colors.line),
-            "surface_color" => Some(|colors| &mut colors.surface),
-            "mesh_color" => Some(|colors| &mut colors.mesh),
-            "sphere_color" => Some(|colors| &mut colors.sphere),
-            "dot_color" => Some(|colors| &mut colors.dot),
-            "ellipsoid_color" => Some(|colors| &mut colors.ellipsoid),
-            _ => None,
+        AtomColorTarget::for_setting(name).map(|target| target.field_mut)
+    }
+}
+
+/// A stored color field and the atoms to which it applies.
+#[derive(Clone, Copy)]
+pub struct AtomColorTarget {
+    required_flags: AtomFlags,
+    read: fn(&AtomColors) -> ColorValue,
+    field_mut: fn(&mut AtomColors) -> &mut ColorValue,
+}
+
+macro_rules! color_field {
+    ($field:ident) => {
+        AtomColorTarget {
+            required_flags: AtomFlags::empty(),
+            read: |colors| colors.$field,
+            field_mut: |colors| &mut colors.$field,
         }
+    };
+}
+
+impl AtomColorTarget {
+    const CARTOON: Self = color_field!(cartoon);
+
+    /// Base atom color used by the color command.
+    pub const BASE: Self = color_field!(base);
+    /// Cartoon color restricted to nucleic acid atoms.
+    pub const NUCLEIC_CARTOON: Self = Self {
+        required_flags: AtomFlags::NUCLEIC,
+        ..Self::CARTOON
+    };
+
+    /// Resolve a representation setting to its atom color target.
+    pub fn for_setting(name: &str) -> Option<Self> {
+        Some(match name {
+            "cartoon_color" => Self::CARTOON,
+            "cartoon_nucleic_acid_color" => Self::NUCLEIC_CARTOON,
+            "ribbon_color" => color_field!(ribbon),
+            "stick_color" => color_field!(stick),
+            "line_color" => color_field!(line),
+            "surface_color" => color_field!(surface),
+            "mesh_color" => color_field!(mesh),
+            "sphere_color" => color_field!(sphere),
+            "dot_color" => color_field!(dot),
+            "ellipsoid_color" => color_field!(ellipsoid),
+            _ => return None,
+        })
+    }
+
+    /// Whether this target is restricted to a subset of atoms.
+    pub fn is_restricted(self) -> bool {
+        !self.required_flags.is_empty()
+    }
+
+    /// Whether this target applies to the atom's classification.
+    pub fn applies_to(self, flags: AtomFlags) -> bool {
+        flags.contains(self.required_flags)
+    }
+
+    /// Read the stored assignment if this target applies.
+    pub fn get(self, atom: &Atom) -> Option<ColorValue> {
+        self.applies_to(atom.state.flags)
+            .then(|| (self.read)(&atom.repr.colors))
+    }
+
+    /// Assign a color to a matching atom and report whether it changed.
+    pub fn set(self, flags: AtomFlags, colors: &mut AtomColors, color: ColorValue) -> bool {
+        if !self.applies_to(flags) {
+            return false;
+        }
+        let current = (self.field_mut)(colors);
+        if *current == color {
+            return false;
+        }
+        *current = color;
+        true
     }
 }
 

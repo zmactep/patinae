@@ -4,7 +4,7 @@
 //! The color crate remains independent of molecular data and scene policy.
 
 use patinae_color::{scheme_id, Color, ColorValue, NamedPalette, ThemedPalette};
-use patinae_mol::{Atom, AtomFlags, ObjectMolecule};
+use patinae_mol::{Atom, AtomColorTarget, ObjectMolecule};
 use patinae_settings::Settings;
 
 /// Global defaults for representation colors. Targeted assignments live on atoms.
@@ -165,7 +165,7 @@ impl<'a> ColorResolver<'a> {
         atom: &Atom,
         defaults: &RepColorDefaults,
     ) -> [f32; 4] {
-        let global = if atom.state.flags.contains(AtomFlags::NUCLEIC) {
+        let global = if AtomColorTarget::NUCLEIC_CARTOON.applies_to(atom.state.flags) {
             Self::inherited(defaults.cartoon_nucleic, defaults.cartoon)
         } else {
             defaults.cartoon
@@ -209,7 +209,7 @@ impl<'a> ColorResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use patinae_mol::Element;
+    use patinae_mol::{AtomFlags, Element};
 
     fn test_resolver() -> (NamedPalette, ThemedPalette) {
         (NamedPalette::default(), ThemedPalette::dark())

@@ -65,8 +65,8 @@ mod subchain;
 
 // Re-export main types
 pub use atom::{
-    Atom, AtomBuilder, AtomColors, AtomRepresentation, AtomResidue, AtomState, RepMask,
-    ResidueLabelChain, ResidueLabels,
+    Atom, AtomBuilder, AtomColorTarget, AtomColors, AtomRepresentation, AtomResidue, AtomState,
+    RepMask, ResidueLabelChain, ResidueLabels,
 };
 pub use bond::{Bond, BondOrder, BondStereo, SymOp};
 pub use bonding::DEFAULT_BOND_TOLERANCE;

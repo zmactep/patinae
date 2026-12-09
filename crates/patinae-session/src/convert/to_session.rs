@@ -7,8 +7,9 @@ use lin_alg::f32::{Mat4, Vec3};
 
 use patinae_color::{Color, ColorValue, NamedPalette};
 use patinae_mol::{
-    Atom, AtomColors, AtomIndex, AtomRepresentation, AtomResidue, BondOrder, BondStereo, CoordSet,
-    Element, ObjectMolecule, RepMask, ResidueKey, SecondaryStructure, Symmetry,
+    Atom, AtomColorTarget, AtomColors, AtomIndex, AtomRepresentation, AtomResidue, BondOrder,
+    BondStereo, CoordSet, Element, ObjectMolecule, RepMask, ResidueKey, SecondaryStructure,
+    Symmetry,
 };
 use patinae_scene::{MoleculeObject, Object, SceneView, Session};
 use patinae_settings::{ObjectOverrides, SerializedSetting, SettingValue};
@@ -277,6 +278,11 @@ fn convert_object(
     Ok(())
 }
 
+fn atom_color_setting(id: u16, value: &SettingValue) -> Option<(AtomColorTarget, ColorValue)> {
+    let target = AtomColorTarget::for_setting(patinae_settings::get_setting(id)?.name)?;
+    Some((target, value.as_color()?))
+}
+
 fn convert_molecule(
     name: &str,
     obj: &PseObject,
@@ -332,23 +338,20 @@ fn convert_molecule(
         .map(|atom| atom.unique_id as i32)
         .filter(|&id| id != 0)
         .collect();
-    let mut atom_color_settings: AHashMap<i32, Vec<(&str, ColorValue)>> = AHashMap::new();
+    let mut atom_color_settings: AHashMap<i32, Vec<(AtomColorTarget, ColorValue)>> =
+        AHashMap::new();
     let unique_list: Vec<_> = pse
         .unique_settings
         .iter()
         .filter_map(|us| {
             let value = convert_setting_value(&us.value, color_mapper, named_palette)?;
             if atom_ids.contains(&(us.unique_id as i32)) {
-                if let Some(definition) = patinae_settings::get_setting(us.setting_id) {
-                    if AtomColors::representation_field(definition.name).is_some() {
-                        if let Some(color) = value.as_color() {
-                            atom_color_settings
-                                .entry(us.unique_id as i32)
-                                .or_default()
-                                .push((definition.name, color));
-                            return None;
-                        }
-                    }
+                if let Some(setting) = atom_color_setting(us.setting_id, &value) {
+                    atom_color_settings
+                        .entry(us.unique_id as i32)
+                        .or_default()
+                        .push(setting);
+                    return None;
                 }
             }
             Some((us.unique_id as i32, us.setting_id, value))
@@ -386,61 +389,30 @@ fn convert_molecule(
     }
 
     // Per-object settings overrides
+    let mut object_colors = Vec::new();
     if !obj.settings.is_empty() {
         let overrides = convert_object_overrides(&obj.settings, color_mapper, named_palette);
         *mol_obj.get_or_create_overrides() = overrides;
-        let mut settings = serialize_pse_settings(&obj.settings, color_mapper, named_palette);
-        // A nucleic-specific default wins over the general cartoon default.
-        settings.sort_by_key(|setting| {
-            patinae_settings::get_setting(setting.id)
-                .is_some_and(|definition| definition.name == "cartoon_nucleic_acid_color")
-        });
-        for setting in settings {
-            let Some(definition) = patinae_settings::get_setting(setting.id) else {
-                continue;
-            };
-            let Some(field) = AtomColors::representation_field(definition.name) else {
-                continue;
-            };
-            let Some(color) = setting.value.as_color() else {
-                continue;
-            };
-            if color == ColorValue::INHERIT {
-                continue;
-            }
-            for atom in mol_obj.molecule_mut().atoms_mut() {
-                if definition.name == "cartoon_nucleic_acid_color"
-                    && !atom.state.flags.contains(patinae_mol::AtomFlags::NUCLEIC)
-                {
-                    continue;
-                }
-                *field(&mut atom.repr.colors) = color;
-            }
-        }
+        object_colors = serialize_pse_settings(&obj.settings, color_mapper, named_palette)
+            .into_iter()
+            .filter_map(|setting| atom_color_setting(setting.id, &setting.value))
+            .collect();
     }
 
-    for settings in atom_color_settings.values_mut() {
-        settings.sort_by_key(|(name, _)| *name == "cartoon_nucleic_acid_color");
+    // Within each PSE scope, specific assignments override general ones.
+    for settings in std::iter::once(&mut object_colors).chain(atom_color_settings.values_mut()) {
+        settings.retain(|(_, color)| *color != ColorValue::INHERIT);
+        settings.sort_by_key(|(target, _)| target.is_restricted());
     }
     for atom in mol_obj.molecule_mut().atoms_mut() {
-        if let Some(settings) = atom
+        let atom_colors = atom
             .repr
             .unique_id
             .and_then(|id| atom_color_settings.get(&id))
-        {
-            for &(name, color) in settings {
-                if color == ColorValue::INHERIT {
-                    continue;
-                }
-                if name == "cartoon_nucleic_acid_color"
-                    && !atom.state.flags.contains(patinae_mol::AtomFlags::NUCLEIC)
-                {
-                    continue;
-                }
-                if let Some(field) = AtomColors::representation_field(name) {
-                    *field(&mut atom.repr.colors) = color;
-                }
-            }
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for &(target, color) in object_colors.iter().chain(atom_colors) {
+            target.set(atom.state.flags, &mut atom.repr.colors, color);
         }
     }
     Ok(mol_obj)
@@ -708,54 +680,76 @@ mod tests {
         let Some(PseNameEntry::Object(object)) = pse.names[0].as_mut() else {
             unreachable!()
         };
-        object.settings = vec![
-            PseSetting {
-                id: 236,
-                type_code: 5,
-                value: PseSettingValue::Color(2),
-            },
-            PseSetting {
-                id: 376,
-                type_code: 5,
-                value: PseSettingValue::Color(2),
-            },
-            PseSetting {
-                id: 451,
-                type_code: 5,
-                value: PseSettingValue::Color(3),
-            },
-        ];
+        use patinae_settings::id::{cartoon_color, cartoon_nucleic_acid_color, stick_color};
+        // Store the more specific setting first to exercise PSE precedence.
+        object.settings = [
+            (cartoon_nucleic_acid_color, 3),
+            (cartoon_color, 2),
+            (stick_color, 2),
+        ]
+        .into_iter()
+        .map(|(id, color)| PseSetting {
+            id,
+            type_code: 5,
+            value: PseSettingValue::Color(color),
+        })
+        .collect();
         let PseObjectData::Molecule(molecule) = &mut object.data else {
             unreachable!()
         };
         molecule.atoms[0].unique_id = 42;
-        pse.unique_settings.push(PseUniqueSetting {
-            unique_id: 42,
-            setting_id: 376,
+        for id in [2, 3] {
+            molecule.atoms.push(PseAtom {
+                id,
+                unique_id: if id == 3 { 43 } else { 0 },
+                name: "P".into(),
+                elem: "P".into(),
+                resn: "DA".into(),
+                chain: "B".into(),
+                ..molecule.atoms[0].clone()
+            });
+        }
+        let coords = molecule.coord_sets[0].as_mut().unwrap();
+        coords.n_atom = 3;
+        coords.coords.extend([2.0, 3.0, 4.0, 3.0, 4.0, 5.0]);
+        pse.unique_settings = [
+            (42, stick_color, 4),
+            (42, cartoon_color, -1),
+            (43, cartoon_nucleic_acid_color, 5),
+            (43, cartoon_color, 4),
+        ]
+        .into_iter()
+        .map(|(unique_id, setting_id, color)| PseUniqueSetting {
+            unique_id,
+            setting_id,
             type_code: 5,
-            value: PseSettingValue::Color(4),
-        });
-        pse.unique_settings.push(PseUniqueSetting {
-            unique_id: 42,
-            setting_id: 236,
-            type_code: 5,
-            value: PseSettingValue::Color(-1),
-        });
+            value: PseSettingValue::Color(color),
+        })
+        .collect();
         let session = pse_to_session(&pse).unwrap();
         assert_eq!(session.registry.len(), 1);
         let mol_obj = session.registry.get_molecule("mol1").unwrap();
-        assert_eq!(mol_obj.molecule().atom_count(), 1);
+        assert_eq!(mol_obj.molecule().atom_count(), 3);
         let colors = &mol_obj.molecule().atoms_slice()[0].repr.colors;
         assert_eq!(
             colors.stick,
             session.named_palette.parse_color("_pse_4").unwrap()
         );
-        // The nucleic object setting must not affect this protein atom.
+        let cartoons: Vec<_> = mol_obj
+            .molecule()
+            .atoms()
+            .map(|atom| atom.repr.colors.cartoon)
+            .collect();
         assert_eq!(
-            colors.cartoon,
-            session.named_palette.parse_color("_pse_2").unwrap()
+            cartoons,
+            ["_pse_2", "_pse_3", "_pse_5"]
+                .map(|name| session.named_palette.parse_color(name).unwrap())
         );
-        assert!(mol_obj.molecule().unique_settings.get(42, 376).is_none());
+        assert!(mol_obj
+            .molecule()
+            .unique_settings
+            .get(42, stick_color)
+            .is_none());
         assert_eq!(
             &*mol_obj.molecule().get_atom(AtomIndex(0)).unwrap().name,
             "CA"

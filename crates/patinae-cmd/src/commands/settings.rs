@@ -7,6 +7,7 @@ use crate::commands::selecting::evaluate_selection;
 use crate::error::{CmdError, CmdResult};
 use crate::ResolvedSetting;
 use patinae_color::ColorValue;
+use patinae_mol::AtomColorTarget;
 use patinae_scene::{DirtyFlags, MoleculeObject, Object};
 use patinae_settings::{SettingType, SettingValue, SideEffectCategory};
 
@@ -222,7 +223,7 @@ struct SetCommand;
 fn set_selection_color(
     viewer: &mut dyn ViewerLike,
     selection: &str,
-    name: &str,
+    target: AtomColorTarget,
     color: ColorValue,
 ) -> CmdResult<usize> {
     let selections = evaluate_selection(viewer, selection)?;
@@ -232,9 +233,7 @@ fn set_selection_color(
             continue;
         }
         if let Some(object) = viewer.objects_mut().get_molecule_mut(&object_name) {
-            changed += object
-                .set_representation_color(&selected, name, color)
-                .expect("representation setting");
+            changed += object.set_atom_color(&selected, target, color);
         }
     }
     if changed != 0 {
@@ -344,11 +343,11 @@ impl SetCommand {
         }
 
         if let Some(sel) = selection {
-            if patinae_mol::AtomColors::representation_field(&name).is_some() {
+            if let Some(target) = AtomColorTarget::for_setting(&name) {
                 let color = value
                     .as_color()
                     .ok_or_else(|| CmdError::invalid_arg("value", "Expected a color value"))?;
-                let changed = set_selection_color(ctx.viewer, sel, &name, color)?;
+                let changed = set_selection_color(ctx.viewer, sel, target, color)?;
                 if !ctx.quiet {
                     ctx.print(&format!(
                         " {} = {} (selection {}, {} atoms changed)",
@@ -475,6 +474,39 @@ impl Command for SetCommand {
 
 struct GetCommand;
 
+fn selection_color_report(
+    viewer: &dyn ViewerLike,
+    selection: &str,
+    target: AtomColorTarget,
+) -> CmdResult<String> {
+    let mut uniform = None;
+    for (object, selected) in evaluate_selection(viewer, selection)? {
+        let Some(object) = viewer.objects().get_molecule(&object) else {
+            continue;
+        };
+        let molecule = object.molecule();
+        let agrees = |atom: &patinae_mol::Atom| match target.get(atom) {
+            Some(value) => *uniform.get_or_insert(value) == value,
+            None => true,
+        };
+        let same = if selected.atom_count() == molecule.atom_count() && selected.is_all() {
+            molecule.atoms().all(agrees)
+        } else {
+            selected
+                .indices()
+                .filter_map(|index| molecule.get_atom(index))
+                .all(agrees)
+        };
+        if !same {
+            return Ok("mixed".into());
+        }
+    }
+    Ok(uniform.map_or_else(
+        || "empty selection".into(),
+        |value| viewer.named_palette().format_color(value),
+    ))
+}
+
 impl Command for GetCommand {
     fn name(&self) -> &str {
         "get"
@@ -515,52 +547,10 @@ impl Command for GetCommand {
         let name = setting.name();
         let selection = args.str_arg(1, "selection");
 
-        if let Some(sel) = selection {
-            if let Some(field) = patinae_mol::AtomColors::representation_field(name) {
-                let selected = evaluate_selection(ctx.viewer, sel)?;
-                let mut uniform = None;
-                let mut mixed = false;
-                'objects: for (object, atoms) in selected {
-                    if let Some(mol) = ctx.viewer.objects().get_molecule(&object) {
-                        let mut agrees = |atom: &patinae_mol::Atom| {
-                            if name == "cartoon_nucleic_acid_color"
-                                && !atom.state.flags.contains(patinae_mol::AtomFlags::NUCLEIC)
-                            {
-                                return true;
-                            }
-                            let value = *field(&mut atom.repr.colors.clone());
-                            if uniform.is_some_and(|previous| previous != value) {
-                                return false;
-                            }
-                            uniform = Some(value);
-                            true
-                        };
-                        let molecule = mol.molecule();
-                        let same = if atoms.atom_count() == molecule.atom_count() && atoms.is_all()
-                        {
-                            molecule.atoms().all(&mut agrees)
-                        } else {
-                            atoms
-                                .indices()
-                                .filter_map(|index| molecule.get_atom(index))
-                                .all(agrees)
-                        };
-                        if !same {
-                            mixed = true;
-                            break 'objects;
-                        }
-                    }
-                }
-                let value = if mixed {
-                    "mixed".to_string()
-                } else if let Some(value) = uniform {
-                    ctx.viewer.named_palette().format_color(value)
-                } else {
-                    "empty selection".to_string()
-                };
-                ctx.print(&format!(" {name} = {value} (selection {sel})"));
-                return Ok(());
-            }
+        if let (Some(sel), Some(target)) = (selection, AtomColorTarget::for_setting(name)) {
+            let value = selection_color_report(ctx.viewer, sel, target)?;
+            ctx.print(&format!(" {name} = {value} (selection {sel})"));
+            return Ok(());
         }
 
         if let Some(desc) = setting.built_in_descriptor() {
@@ -670,9 +660,8 @@ impl Command for UnsetCommand {
         }
 
         if let Some(sel) = selection {
-            if patinae_mol::AtomColors::representation_field(name).is_some() {
-                let changed =
-                    set_selection_color(ctx.viewer, sel, name, patinae_color::ColorValue::INHERIT)?;
+            if let Some(target) = AtomColorTarget::for_setting(name) {
+                let changed = set_selection_color(ctx.viewer, sel, target, ColorValue::INHERIT)?;
                 if !ctx.quiet {
                     ctx.print(&format!(
                         " {} reset to inherited color (selection {}, {} atoms changed)",
@@ -912,33 +901,35 @@ mod tests {
         mol.get_atom_mut(AtomIndex(0)).unwrap().state.flags = patinae_mol::AtomFlags::PROTEIN;
         mol.get_atom_mut(AtomIndex(1)).unwrap().state.flags = patinae_mol::AtomFlags::NUCLEIC;
         let mut executor = CommandExecutor::new();
-        execute(&mut session, &mut executor, "set cartoon_color, blue, obj").unwrap();
-        execute(
-            &mut session,
-            &mut executor,
-            "set cartoon_nucleic_acid_color, red, obj",
-        )
-        .unwrap();
-        let blue = session.named_palette.parse_color("blue").unwrap();
-        let red = session.named_palette.parse_color("red").unwrap();
-        let colors = |session: &Session| {
-            session
-                .registry
-                .get_molecule("obj")
-                .unwrap()
-                .molecule()
-                .atoms()
-                .map(|a| a.repr.colors.cartoon)
-                .collect::<Vec<_>>()
+        let mut redraw = false;
+        let mut viewer = SessionAdapter {
+            session: &mut session,
+            render_context: None,
+            default_size: (800, 600),
+            needs_redraw: &mut redraw,
         };
-        assert_eq!(colors(&session), [blue, red]);
-        execute(
-            &mut session,
-            &mut executor,
-            "unset cartoon_nucleic_acid_color, obj",
-        )
-        .unwrap();
-        assert_eq!(colors(&session), [blue, ColorValue::INHERIT]);
+        let mut run = |cmd, expected: &str| {
+            let output = executor.do_with_options(&mut viewer, cmd, false).unwrap();
+            assert!(
+                output.messages.iter().any(|m| m.text.contains(expected)),
+                "{cmd}: {:?}",
+                output.messages
+            );
+        };
+        run("set cartoon_color, blue, obj", "2 atoms changed");
+        run(
+            "set cartoon_nucleic_acid_color, red, obj",
+            "1 atoms changed",
+        );
+        run("get cartoon_color, obj", "= mixed (");
+        run("get cartoon_nucleic_acid_color, obj", "= red (");
+        run(
+            "get cartoon_nucleic_acid_color, chain A",
+            "= empty selection (",
+        );
+        run("unset cartoon_nucleic_acid_color, obj", "1 atoms changed");
+        run("get cartoon_color, chain A", "= blue (");
+        run("get cartoon_color, chain B", "= inherit (");
     }
 
     #[test]
@@ -1061,7 +1052,8 @@ mod tests {
         ] {
             let mut by_object = session_with_case_collisions(("A", "B"), ("CA", "CA"));
             let mut by_selection = session_with_case_collisions(("A", "B"), ("CA", "CA"));
-            for (session, target) in [(&mut by_object, "obj"), (&mut by_selection, "model obj")] {
+            for (session, selection) in [(&mut by_object, "obj"), (&mut by_selection, "model obj")]
+            {
                 let mut executor = CommandExecutor::new();
                 execute(
                     session,
@@ -1072,11 +1064,11 @@ mod tests {
                 execute(
                     session,
                     &mut executor,
-                    &format!("set {name}, green, {target}"),
+                    &format!("set {name}, green, {selection}"),
                 )
                 .unwrap();
                 execute(session, &mut executor, "color blue, all").unwrap();
-                let field = patinae_mol::AtomColors::representation_field(name).unwrap();
+                let target = AtomColorTarget::for_setting(name).unwrap();
                 let green =
                     ColorValue::palette(session.named_palette.get_by_name("green").unwrap().0);
                 for atom in session
@@ -1086,9 +1078,14 @@ mod tests {
                     .molecule()
                     .atoms()
                 {
-                    assert_eq!(*field(&mut atom.repr.colors.clone()), green);
+                    assert_eq!(target.get(atom), Some(green));
                 }
-                execute(session, &mut executor, &format!("unset {name}, {target}")).unwrap();
+                execute(
+                    session,
+                    &mut executor,
+                    &format!("unset {name}, {selection}"),
+                )
+                .unwrap();
             }
             let colors = |session: &Session| {
                 session
