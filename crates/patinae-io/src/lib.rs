@@ -290,7 +290,7 @@ pub fn parse_str(content: &str, format: FileFormat) -> IoResult<ObjectMolecule> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bcif::test_support::{atom_row, atom_site_block, encode_bcif_file};
+    use crate::bcif::types::{atom_row, atom_site_block, encode_bcif_file};
     use flate2::read::GzDecoder;
     use lin_alg::f32::Vec3;
     use patinae_mol::{Atom, CoordSet, Element};

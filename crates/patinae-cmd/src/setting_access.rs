@@ -215,6 +215,26 @@ impl ResolvedSetting {
         }
     }
 
+    /// Convert a deprecated boolean spelling, including its implicit toggle, to an enum value.
+    pub(crate) fn translate_legacy_input(
+        &self,
+        name: Option<&str>,
+        raw: Option<String>,
+        viewer: &dyn ViewerLike,
+    ) -> CmdResult<Option<String>> {
+        let Some(alias) = patinae_settings::registry::LEGACY_BOOL_ALIASES
+            .iter()
+            .find(|alias| Some(alias.name) == name && alias.canonical == self.name())
+        else {
+            return Ok(raw);
+        };
+        let enabled = match raw {
+            Some(raw) => parse_setting_value(&raw, SettingType::Bool)? == SettingValue::Bool(true),
+            None => self.global_value_lossy(viewer) == SettingValue::Int(alias.values[0]),
+        };
+        Ok(Some(alias.values[usize::from(enabled)].to_string()))
+    }
+
     /// Parse a command value for this setting.
     ///
     /// This applies value hints before falling back to type-based parsing.

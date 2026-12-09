@@ -78,7 +78,7 @@ pub use store::{GlobalSettings, SerializedSetting, UniqueId, UniqueSettings};
 pub use dynamic::{
     DynamicSettingDescriptor, DynamicSettingStore, DynamicSettingValues, SharedSettingStore,
 };
-pub use groups::Settings;
+pub use groups::{RasterAntialias, Settings};
 pub use macros::{FieldDescriptor, Merge, SettingDescriptor, SettingKind};
 pub use overrides::{ObjectOverrides, ResolvedSettings};
 

@@ -36,12 +36,58 @@ pub const SSAO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// taps if a single-pixel sample misses.
 pub const PICKING_SCALE: f32 = 0.5;
 
+pub(crate) const SMAA_EDGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+pub(crate) const SMAA_WEIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Per-pixel attachments for the SMAA edge and blending-weight passes.
+pub(crate) struct SmaaTargets {
+    pub(crate) edges: wgpu::TextureView,
+    pub(crate) weights: wgpu::TextureView,
+}
+
+impl SmaaTargets {
+    pub(crate) fn usage(width: u32, height: u32) -> GpuMemoryUsage {
+        let bytes = [SMAA_EDGE_FORMAT, SMAA_WEIGHT_FORMAT]
+            .into_iter()
+            .map(|format| estimate_texture_2d_bytes(width, height, format))
+            .sum();
+        GpuMemoryUsage::new(bytes, bytes, bytes, 2)
+    }
+
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let target = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Self {
+            edges: target("SMAA edges", SMAA_EDGE_FORMAT),
+            weights: target("SMAA weights", SMAA_WEIGHT_FORMAT),
+        }
+    }
+}
+
 /// Per-frame GPU targets. The picking-related targets are `None` when the
 /// host constructs `RenderState` with `PickingMode::Disabled` — saving the
 /// half-res Rg32Uint + matching depth surface. Visual overlays use their own
 /// full-resolution id target so silhouettes and selection highlighting stay
 /// independent from hit-test picking.
 pub struct FrameTargets {
+    pub(crate) smaa: Option<SmaaTargets>,
     pub width: u32,
     pub height: u32,
     pub color_format: wgpu::TextureFormat,
@@ -70,11 +116,7 @@ pub struct FrameTargets {
     pub ssao_view: Option<wgpu::TextureView>,
     pub ssao_blurred_texture: Option<wgpu::Texture>,
     pub ssao_blurred_view: Option<wgpu::TextureView>,
-    /// Off-screen colour target used when FXAA is enabled. Every
-    /// render pass writes here; the final FXAA fragment shader reads
-    /// it + writes to the host target. Always allocated (cost = 1
-    /// host-sized RGBA8 ≈ 8 MB at 1080p), making `set_fxaa(true)` a
-    /// zero-rebuild toggle.
+    /// Scene color and coverage assembled before antialiasing or a selection overlay.
     pub color_scratch_texture: Option<wgpu::Texture>,
     pub color_scratch_view: Option<wgpu::TextureView>,
     /// Full-resolution id target used by visual overlays (silhouettes and
@@ -251,6 +293,7 @@ impl FrameTargets {
         };
 
         Self {
+            smaa: None,
             width,
             height,
             color_format,
@@ -343,6 +386,37 @@ impl FrameTargets {
         (self.width.max(1), self.height.max(1))
     }
 
+    pub(crate) fn ssao_bytes(width: u32, height: u32) -> u64 {
+        2 * estimate_texture_2d_bytes(width, height, SSAO_FORMAT)
+    }
+
+    pub(crate) fn overlay_id_bytes(width: u32, height: u32) -> u64 {
+        estimate_texture_2d_bytes(width, height, PICKING_FORMAT)
+            + estimate_texture_2d_bytes(width, height, DEPTH_FORMAT)
+    }
+
+    /// Missing scene and overlay attachments for an antialiased viewport frame.
+    /// The AA pass accounts for its method-specific maps separately.
+    pub(crate) fn pending_aa_frame_bytes(&self, marking: bool, silhouette: bool) -> u64 {
+        let (width, height) = self.overlay_dims();
+        let color = estimate_texture_2d_bytes(width, height, self.color_format);
+        let mut bytes = if self.color_scratch_view.is_none() {
+            color
+        } else {
+            0
+        };
+        if (marking || silhouette) && self.overlay_id.is_none() {
+            bytes += Self::overlay_id_bytes(width, height);
+        }
+        if marking && self.marking_mask.is_none() {
+            bytes += estimate_texture_2d_bytes(width, height, MARKING_MASK_FORMAT);
+        }
+        if marking && self.overlay_color_scratch.is_none() {
+            bytes += color;
+        }
+        bytes
+    }
+
     /// Estimated GPU bytes allocated by all owned frame-target textures.
     pub fn memory_usage(&self) -> GpuMemoryUsage {
         let mut ledger = GpuMemoryLedger::new();
@@ -383,6 +457,12 @@ impl FrameTargets {
             add_texture_2d(ledger, GpuMemoryCategory::Picking, picking, DEPTH_FORMAT);
         }
 
+        if self.smaa.is_some() {
+            ledger.add_usage(
+                GpuMemoryCategory::Postprocess,
+                SmaaTargets::usage(self.width, self.height),
+            );
+        }
         if self.ssao_texture.is_some() {
             add_texture_2d(ledger, GpuMemoryCategory::Postprocess, full, SSAO_FORMAT);
         }
@@ -437,6 +517,22 @@ impl FrameTargets {
         self.ssao_view = None;
         self.ssao_blurred_texture = None;
         self.ssao_blurred_view = None;
+    }
+
+    pub(crate) fn prepare_raster_aa(
+        &mut self,
+        device: &wgpu::Device,
+        mode: crate::RasterAntialias,
+    ) {
+        if mode.enabled() {
+            self.ensure_color_scratch(device);
+        }
+        if mode == crate::RasterAntialias::Smaa {
+            self.smaa
+                .get_or_insert_with(|| SmaaTargets::new(device, self.width, self.height));
+        } else {
+            self.smaa = None;
+        }
     }
 
     /// Lazily allocate the scene color scratch texture.
@@ -562,8 +658,12 @@ impl FrameTargets {
 
     pub fn clear_marking_targets(&mut self) {
         self.marking_mask = None;
-        self.overlay_color_scratch = None;
         self.marking_mask_texture = None;
+        self.clear_overlay_color_scratch();
+    }
+
+    pub(crate) fn clear_overlay_color_scratch(&mut self) {
+        self.overlay_color_scratch = None;
         self.overlay_color_scratch_texture = None;
     }
 

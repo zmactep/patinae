@@ -14,7 +14,7 @@ use crate::macros::Merge;
 
 macro_rules! define_overrides_from_manifest {
     (
-        global { $( $global_field:ident : $global_ty:ty, )* }
+        global { $( $(#[$global_meta:meta])* $global_field:ident : $global_ty:ty, )* }
         object { $( $object_field:ident : $object_ty:ty => $object_overrides_ty:ty, )* }
     ) => {
         /// Per-object overrides — only object-overridable groups appear here.

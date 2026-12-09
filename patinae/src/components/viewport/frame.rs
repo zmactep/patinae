@@ -66,37 +66,12 @@ impl ViewportRenderer {
         // Resize state's internal targets if the viewport changed.
         let resized = self.last_viewport_size != Some((width, height));
         if resized {
-            self.state.resize((width, height));
             self.last_viewport_size = Some((width, height));
             // Drop the cached ring so it's re-created at the new size.
             self.color_textures.clear();
+            self.state.set_viewport_handoff(&[]);
             self.color_textures_next = 0;
         }
-
-        // 1) Frame uniforms.
-        let frame = frame_uniforms_from_session(session, (width, height), session.clear_color);
-        self.state.uniforms = frame;
-        self.state.ctx.upload_frame(&self.state.uniforms);
-        // Live viewports should show the RGB background; PNG capture keeps
-        // using `opaque_background` to decide exported alpha.
-        self.state.set_clear_color(session.clear_color, true);
-        self.state
-            .set_marking_width(session.settings.ui.selection_width);
-
-        // 2) Build cached host-side render input, then sync the renderer.
-        // The cache owns expensive per-atom color/marker buffers and the
-        // picking name lookup. The frame input borrows from `session` only
-        // until `RenderState::sync` returns.
-        let frame = self.render_scene.prepare(session);
-        self.state.sync(&frame.render_input())?;
-        drop(frame);
-        // patinae-render reps track dirty internally; consume the host-side
-        // flag set by commands so SceneModel::sync stops perpetually
-        // rebuilding the objects panel (which would destroy panel
-        // TouchAreas every frame and break hover/click detection).
-        session.registry.clear_all_dirty_objects();
-
-        configure_frame_effects(&mut self.state, &session.settings, &session.named_palette);
 
         // Build (or reuse) the offscreen colour texture handed back to
         // Slint each frame and run the FrameGraph. We keep a ring of
@@ -138,8 +113,38 @@ impl ViewportRenderer {
                         })
                 })
                 .collect();
+            self.state.set_viewport_handoff(&self.color_textures);
             self.color_textures_next = 0;
         }
+        if resized {
+            self.state.resize((width, height));
+        }
+
+        // 1) Frame uniforms.
+        let frame = frame_uniforms_from_session(session, (width, height), session.clear_color);
+        self.state.uniforms = frame;
+        self.state.ctx.upload_frame(&self.state.uniforms);
+        // Live viewports should show the RGB background; PNG capture keeps
+        // using `opaque_background` to decide exported alpha.
+        self.state.set_clear_color(session.clear_color, true);
+        self.state
+            .set_marking_width(session.settings.ui.selection_width);
+
+        // 2) Build cached host-side render input, then sync the renderer.
+        // The cache owns expensive per-atom color/marker buffers and the
+        // picking name lookup. The frame input borrows from `session` only
+        // until `RenderState::sync` returns.
+        let frame = self.render_scene.prepare(session);
+        self.state.sync(&frame.render_input())?;
+        drop(frame);
+        // patinae-render reps track dirty internally; consume the host-side
+        // flag set by commands so SceneModel::sync stops perpetually
+        // rebuilding the objects panel (which would destroy panel
+        // TouchAreas every frame and break hover/click detection).
+        session.registry.clear_all_dirty_objects();
+
+        configure_frame_effects(&mut self.state, &session.settings, &session.named_palette);
+
         let idx = self.color_textures_next;
         self.color_textures_next = (idx + 1) % self.color_textures.len();
         let color_texture = &self.color_textures[idx];

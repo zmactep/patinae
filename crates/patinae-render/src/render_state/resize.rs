@@ -10,6 +10,8 @@ impl RenderState {
         let with_picking =
             self.picking.picking_mode != PickingMode::Disabled && !lazy_manual_picking;
 
+        self.screen.bindings.aa_bindings = None;
+        self.screen.bindings.aa_overlay_bindings = None;
         self.targets = FrameTargets::new_with_policy(
             &self.ctx.device,
             viewport.0,
@@ -35,30 +37,6 @@ impl RenderState {
             &self.targets.reveal,
         );
 
-        let needs_selection_overlay = self.screen.selection_overlay_enabled
-            && self.memory.policy.overlays.selection_enabled
-            && self.scene.has_any_marker;
-        let needs_overlay_id = self.screen.silhouette_params.is_some() || needs_selection_overlay;
-        if self.screen.fxaa_enabled || needs_selection_overlay {
-            self.targets.ensure_color_scratch(&self.ctx.device);
-        }
-        self.refresh_fxaa_bind_group();
-        if needs_overlay_id {
-            self.targets.ensure_overlay_id_targets(&self.ctx.device);
-        }
-        if needs_selection_overlay {
-            self.targets.ensure_marking_targets(
-                &self.ctx.device,
-                self.ctx.color_format,
-                self.screen.fxaa_enabled,
-            );
-        } else {
-            self.targets.clear_marking_targets();
-        }
-        self.screen.marking_bindings_dirty = true;
-        self.screen.marking_params_dirty = true;
-        self.refresh_overlay_bind_groups();
-
         self.scene.scene_dirty = true;
         self.invalidate_cull_cache();
 
@@ -78,6 +56,24 @@ impl RenderState {
             self.targets.ensure_ssao_targets(&self.ctx.device);
         }
         self.refresh_ssao_bind_groups();
+
+        // Admission includes the overlay attachments that this frame is about to allocate.
+        self.apply_raster_antialias(self.screen.aa.mode(), 0);
+        let marking = self.wants_selection_overlay();
+        if marking || self.screen.silhouette_params.is_some() {
+            self.targets.ensure_overlay_id_targets(&self.ctx.device);
+        }
+        if marking {
+            self.targets.ensure_color_scratch(&self.ctx.device);
+            self.targets.ensure_marking_targets(
+                &self.ctx.device,
+                self.ctx.color_format,
+                self.screen.aa.mode().enabled(),
+            );
+        }
+        self.screen.marking_bindings_dirty = true;
+        self.screen.marking_params_dirty = true;
+        self.refresh_overlay_bind_groups();
 
         // Per-rep cull bind groups reference per-rep storage buffers
 

@@ -163,6 +163,7 @@ impl ViewportRenderer {
         self.last_hover_submit = None;
         self.viewport_gpu_image.clear();
         self.color_textures.clear();
+        self.state.set_viewport_handoff(&[]);
         self.color_textures_next = 0;
     }
 
@@ -173,6 +174,7 @@ impl ViewportRenderer {
     pub(crate) fn invalidate_live_textures(&mut self) {
         self.last_viewport_size = None;
         self.color_textures.clear();
+        self.state.set_viewport_handoff(&[]);
         self.color_textures_next = 0;
     }
 }

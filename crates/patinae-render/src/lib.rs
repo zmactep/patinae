@@ -90,3 +90,5 @@ pub use uniforms::FrameUniforms;
 pub use viewport_image::{
     copy_rgba_buffer_to_viewport_texture, GpuViewportImage, GpuViewportImageError,
 };
+
+pub use patinae_settings::RasterAntialias;

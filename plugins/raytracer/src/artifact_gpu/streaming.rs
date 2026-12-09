@@ -555,3 +555,243 @@ pub(super) fn streaming_triangle_budget(
         include_direct_triangles,
     })
 }
+
+#[cfg(test)]
+use super::layout::{COLOR_LUT_STRIDE, STD_VERTEX_STRIDE};
+
+#[cfg(test)]
+use patinae_scene::{
+    RenderArtifactBufferDescriptor, RenderArtifactBufferRole, RenderArtifactPrimitiveTopology,
+    RenderArtifactRepDescriptor, RenderArtifactRepKind, RenderArtifactSnapshotDescriptor,
+};
+
+#[cfg(test)]
+use super::{fixture_limits, handle, plan, scene_atoms_descriptor, triangles};
+
+#[test]
+fn planner_selects_streaming_fallback_for_reported_3j3q_surface_capacity() {
+    let source_triangles = 143_029_960_u64;
+    let source_vertices = source_triangles * 3;
+    let limits = fixture_limits(4_294_967_296, 2_147_483_647);
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: limits,
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(90, 16),
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: source_vertices * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: source_vertices,
+            },
+        ],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Surface,
+            topology: RenderArtifactPrimitiveTopology::TriangleList,
+            geometry: handle(11),
+            count: None,
+            indirect: Some(handle(12)),
+            element_count: 0,
+            max_element_count: source_vertices,
+            atom_offset: 5,
+            atom_count: 8,
+            material_rgba: [0.5, 0.5, 0.5, 1.0],
+            transparency: 0.5,
+        }],
+    };
+    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
+    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+
+    assert_eq!(plan.triangle_count, source_triangles as u32);
+    assert_eq!(
+        choose_artifact_ray_plan(&plan, &limits),
+        ArtifactRayPlan::StreamingFallback
+    );
+    let shape =
+        choose_streaming_chunk_shape(&plan, &limits, limits.max_compute_workgroups_per_dimension)
+            .expect("streaming chunk shape");
+
+    assert!(shape.triangle_capacity < plan.triangle_count);
+    assert!(
+        u64::from(shape.triangle_capacity) * std::mem::size_of::<ArtifactTriangle>() as u64
+            <= limits.max_storage_buffer_binding_size
+    );
+}
+
+#[test]
+fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
+    let direct_triangles = 64_u64;
+    let surface_triangles = 64_u64;
+    let limits = fixture_limits(4_294_967_296, 2_147_483_647);
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: limits,
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(90, 16),
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: direct_triangles * 3 * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: direct_triangles * 3,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(12),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: surface_triangles * 3 * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: surface_triangles * 3,
+            },
+        ],
+        reps: vec![
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Cartoon,
+                topology: RenderArtifactPrimitiveTopology::TriangleList,
+                geometry: handle(11),
+                count: None,
+                indirect: None,
+                element_count: direct_triangles * 3,
+                max_element_count: direct_triangles * 3,
+                atom_offset: 5,
+                atom_count: 8,
+                material_rgba: [0.5, 0.5, 0.5, 1.0],
+                transparency: 0.0,
+            },
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Surface,
+                topology: RenderArtifactPrimitiveTopology::TriangleList,
+                geometry: handle(12),
+                count: None,
+                indirect: Some(handle(13)),
+                element_count: 0,
+                max_element_count: surface_triangles * 3,
+                atom_offset: 5,
+                atom_count: 8,
+                material_rgba: [0.5, 0.5, 0.5, 1.0],
+                transparency: 0.5,
+            },
+        ],
+    };
+    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
+    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+
+    let shape =
+        choose_streaming_chunk_shape(&plan, &limits, limits.max_compute_workgroups_per_dimension)
+            .expect("streaming chunk shape");
+    let budget = streaming_triangle_budget(&plan, shape.triangle_capacity).expect("budget");
+
+    assert!(shape.triangle_capacity > direct_triangles as u32);
+    assert!(budget.include_direct_triangles);
+    assert!(budget.visible_triangle_capacity > 0);
+}
+
+#[test]
+fn streaming_budget_reserves_surface_capacity_when_direct_fills_chunk() {
+    let direct_triangles = 64_u64;
+    let surface_triangles = 64_u64;
+    let limits = fixture_limits(4_294_967_296, 2_147_483_647);
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: limits,
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(90, 16),
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: direct_triangles * 3 * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: direct_triangles * 3,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(12),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: surface_triangles * 3 * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: surface_triangles * 3,
+            },
+        ],
+        reps: vec![
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Cartoon,
+                topology: RenderArtifactPrimitiveTopology::TriangleList,
+                geometry: handle(11),
+                count: None,
+                indirect: None,
+                element_count: direct_triangles * 3,
+                max_element_count: direct_triangles * 3,
+                atom_offset: 5,
+                atom_count: 8,
+                material_rgba: [0.5, 0.5, 0.5, 1.0],
+                transparency: 0.0,
+            },
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Surface,
+                topology: RenderArtifactPrimitiveTopology::TriangleList,
+                geometry: handle(12),
+                count: None,
+                indirect: Some(handle(13)),
+                element_count: 0,
+                max_element_count: surface_triangles * 3,
+                atom_offset: 5,
+                atom_count: 8,
+                material_rgba: [0.5, 0.5, 0.5, 1.0],
+                transparency: 0.5,
+            },
+        ],
+    };
+    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
+    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+
+    let budget =
+        streaming_triangle_budget(&plan, direct_triangles as u32).expect("surface-first budget");
+
+    assert!(!budget.include_direct_triangles);
+    assert_eq!(budget.direct_triangle_count, 0);
+    assert_eq!(
+        budget.skipped_direct_triangle_count,
+        direct_triangles as u32
+    );
+    assert_eq!(budget.visible_triangle_capacity, direct_triangles as u32);
+}

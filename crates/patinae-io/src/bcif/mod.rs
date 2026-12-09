@@ -5,8 +5,6 @@
 
 mod decode;
 mod parser;
-#[cfg(test)]
-pub(crate) mod test_support;
 pub(crate) mod types;
 
 pub use parser::BcifReader;

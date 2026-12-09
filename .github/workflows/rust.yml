@@ -87,7 +87,7 @@ jobs:
         run: cargo clippy --locked -p patinae --all-targets -- -D warnings
       - name: Test GUI event dispatch
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p patinae --bin patinae app::events::tests -- --test-threads=1
+        run: cargo test --locked -p patinae --bin patinae app::events:: -- --test-threads=1
 
   native:
     name: Native tests and Clippy

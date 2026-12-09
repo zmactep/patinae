@@ -10,8 +10,6 @@ mod construction;
 mod culling_flow;
 mod frame_flow;
 mod geometry_export_flow;
-#[cfg(test)]
-mod instance_parity;
 mod math;
 mod memory_flow;
 mod picking_budget;
@@ -21,8 +19,6 @@ mod screen_flow;
 mod settings;
 mod shadow_flow;
 pub(crate) mod state;
-#[cfg(test)]
-mod stick_precision;
 mod sync_flow;
 mod visible_flow;
 

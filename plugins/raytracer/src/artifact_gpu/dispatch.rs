@@ -530,3 +530,70 @@ pub(super) fn validate_workgroups(
     }
     Ok(())
 }
+
+#[test]
+fn dispatch_grid_tiles_past_single_dimension_limit() {
+    let items = 90_473 * WORKGROUP_SIZE;
+    let grid = dispatch_grid_for(items, 65_535).expect("dispatch grid");
+
+    assert_eq!(grid.workgroups, [65_535, 2, 1]);
+    assert_eq!(grid.invocation_width, 65_535 * WORKGROUP_SIZE);
+}
+
+#[test]
+fn primitive_metadata_readback_decodes_layout() {
+    let metadata = ArtifactPrimitiveMetadata {
+        sphere_count: 1,
+        cylinder_count: 2,
+        capsule_count: 3,
+        triangle_count: 4,
+        primitive_count: 10,
+        triangle_capacity: 12,
+        visible_triangle_count: 4,
+        overflow: 0,
+    };
+
+    let decoded = decode_primitive_metadata_readback(bytemuck::bytes_of(&metadata))
+        .expect("metadata readback");
+
+    assert_eq!(decoded.sphere_count, 1);
+    assert_eq!(decoded.primitive_count, 10);
+    assert_eq!(decoded.visible_triangle_count, 4);
+}
+
+#[test]
+fn raytrace_readback_split_preserves_export_pixels_after_debug_metadata() {
+    let metadata = ArtifactPrimitiveMetadata {
+        sphere_count: 1,
+        cylinder_count: 0,
+        capsule_count: 0,
+        triangle_count: 7,
+        primitive_count: 8,
+        triangle_capacity: 16,
+        visible_triangle_count: 7,
+        overflow: 1,
+    };
+    let pixels = vec![9_u8; 16];
+
+    let readbacks = split_raytrace_readbacks(
+        RaytraceDispatchTarget::CpuReadback,
+        true,
+        vec![bytemuck::bytes_of(&metadata).to_vec(), pixels.clone()],
+    )
+    .expect("split readbacks");
+
+    let decoded = readbacks.metadata.expect("metadata");
+    assert_eq!(decoded.triangle_count, 7);
+    assert_eq!(decoded.overflow, 1);
+    assert_eq!(readbacks.pixels.expect("pixels"), pixels);
+}
+
+#[test]
+fn raytrace_viewport_readback_split_allows_zero_default_readbacks() {
+    let readbacks =
+        split_raytrace_readbacks(RaytraceDispatchTarget::ViewportGpu, false, Vec::new())
+            .expect("split readbacks");
+
+    assert!(readbacks.metadata.is_none());
+    assert!(readbacks.pixels.is_none());
+}

@@ -260,3 +260,79 @@ mod windows_tests {
             )));
     }
 }
+
+#[cfg(test)]
+use patinae_render::{
+    gib_to_bytes, mib_to_bytes, DEVICE_BUFFER_TARGET_BYTES, DEVICE_STORAGE_BINDING_TARGET_BYTES,
+};
+
+#[cfg(test)]
+fn adapter_limits(
+    max_buffer_size: u64,
+    max_storage_buffer_binding_size: u64,
+) -> slint::wgpu_30::wgpu::Limits {
+    slint::wgpu_30::wgpu::Limits {
+        max_buffer_size,
+        max_storage_buffer_binding_size,
+        max_storage_buffers_per_shader_stage: 10,
+        max_texture_dimension_1d: 16_384,
+        max_texture_dimension_2d: 32_768,
+        max_texture_dimension_3d: 2_048,
+        ..slint::wgpu_30::wgpu::Limits::default()
+    }
+}
+
+#[test]
+fn wgpu_settings_requests_compute_capable_limits() {
+    let settings = patinae_wgpu_settings();
+    let limits = settings.device_required_limits;
+
+    assert!(limits.max_compute_workgroups_per_dimension > 0);
+    assert!(limits.max_compute_workgroup_size_x >= 64);
+    assert!(limits.max_compute_invocations_per_workgroup >= 64);
+    assert!(limits.max_storage_buffer_binding_size > 0);
+    assert!(limits.max_storage_textures_per_shader_stage > 0);
+}
+
+#[test]
+fn wgpu_required_limits_clamp_to_intel_storage_limit() {
+    let adapter_limits = adapter_limits(DEVICE_BUFFER_TARGET_BYTES, gib_to_bytes(1) - 4);
+
+    let required = required_device_limits(&adapter_limits).unwrap();
+
+    assert_eq!(required.max_storage_buffer_binding_size, 1_073_741_820);
+    assert!(
+        required.max_storage_buffer_binding_size <= adapter_limits.max_storage_buffer_binding_size
+    );
+}
+
+#[test]
+fn wgpu_required_limits_preserve_high_end_target() {
+    let adapter_limits = adapter_limits(gib_to_bytes(8), u64::MAX);
+
+    let required = required_device_limits(&adapter_limits).unwrap();
+
+    assert_eq!(required.max_buffer_size, DEVICE_BUFFER_TARGET_BYTES);
+    assert_eq!(
+        required.max_storage_buffer_binding_size,
+        DEVICE_STORAGE_BINDING_TARGET_BYTES
+    );
+}
+
+#[test]
+fn wgpu_required_limits_use_adapter_resolution_limits() {
+    let adapter_buffer_size = mib_to_bytes(512);
+    let adapter_storage_binding_size = mib_to_bytes(512);
+    let adapter_limits = adapter_limits(adapter_buffer_size, adapter_storage_binding_size);
+
+    let required = required_device_limits(&adapter_limits).unwrap();
+
+    assert_eq!(required.max_buffer_size, adapter_buffer_size);
+    assert_eq!(
+        required.max_storage_buffer_binding_size,
+        adapter_storage_binding_size
+    );
+    assert_eq!(required.max_texture_dimension_1d, 16_384);
+    assert_eq!(required.max_texture_dimension_2d, 32_768);
+    assert_eq!(required.max_texture_dimension_3d, 2_048);
+}

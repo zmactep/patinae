@@ -280,6 +280,11 @@ impl DynamicSettingRegistry {
         static BUILTINS: std::sync::LazyLock<DynamicSettingRegistry> =
             std::sync::LazyLock::new(|| {
                 let mut registry = DynamicSettingRegistry::empty();
+                for alias in patinae_settings::registry::LEGACY_BOOL_ALIASES {
+                    registry
+                        .register_legacy_alias(alias.name, alias.canonical)
+                        .expect("valid built-in legacy setting alias");
+                }
                 registry
                     .register_legacy_alias("transparency", "surface_transparency")
                     .expect("valid built-in legacy setting alias");

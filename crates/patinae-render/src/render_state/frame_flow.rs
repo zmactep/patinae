@@ -94,7 +94,7 @@ impl RenderState {
         self.finish_frame_stats(encoder);
     }
 
-    fn wants_selection_overlay(&self) -> bool {
+    pub(super) fn wants_selection_overlay(&self) -> bool {
         self.screen.selection_overlay_enabled
             && self.memory.policy.overlays.selection_enabled
             && self.scene.has_any_marker
@@ -107,11 +107,11 @@ impl RenderState {
             && self.screen.silhouette_params.is_some()
             && self.screen.silhouette.is_some();
         let wants_overlay_id = wants_selection_overlay || has_silhouette;
-        let needs_color_scratch = self.screen.fxaa_enabled || wants_selection_overlay;
+        let needs_color_scratch = self.screen.aa.mode().enabled() || wants_selection_overlay;
         if needs_color_scratch {
             let color_allocated = self.targets.ensure_color_scratch(&self.ctx.device);
             if color_allocated {
-                self.refresh_fxaa_bind_group();
+                self.refresh_aa_bindings();
                 self.screen.marking_bindings_dirty = true;
             }
         }
@@ -126,12 +126,12 @@ impl RenderState {
                 self.targets.ensure_marking_targets(
                     &self.ctx.device,
                     self.ctx.color_format,
-                    self.screen.fxaa_enabled,
+                    self.screen.aa.mode().enabled(),
                 )
             } else {
                 self.targets.clear_marking_targets();
                 self.screen.bindings.marking_bind_groups = None;
-                self.screen.bindings.fxaa_overlay_bind_group = None;
+                self.screen.bindings.aa_overlay_bindings = None;
                 false
             };
             if id_allocated || marking_allocated {
@@ -142,9 +142,9 @@ impl RenderState {
                 || marking_allocated
                 || self.screen.bindings.silhouette_bind_group.is_none() && has_silhouette
                 || self.screen.bindings.marking_bind_groups.is_none() && wants_selection_overlay
-                || self.screen.bindings.fxaa_overlay_bind_group.is_none()
+                || self.screen.bindings.aa_overlay_bindings.is_none()
                     && wants_selection_overlay
-                    && self.screen.fxaa_enabled
+                    && self.screen.aa.mode().enabled()
             {
                 self.refresh_overlay_bind_groups();
             }
@@ -152,7 +152,7 @@ impl RenderState {
             self.targets.clear_overlay_targets();
             self.screen.bindings.silhouette_bind_group = None;
             self.screen.bindings.marking_bind_groups = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
+            self.screen.bindings.aa_overlay_bindings = None;
             self.invalidate_overlay_id_cache();
         }
 
@@ -201,7 +201,7 @@ impl RenderState {
     pub(super) fn render_frame(&self, encoder: &mut wgpu::CommandEncoder, frame: RenderFrame<'_>) {
         let has_selection_overlay =
             frame.bindings.marking_bind_groups.is_some() && self.wants_selection_overlay();
-        let effective_target = if self.screen.fxaa_enabled || has_selection_overlay {
+        let effective_target = if self.screen.aa.mode().enabled() || has_selection_overlay {
             frame
                 .targets
                 .color_scratch_view
@@ -223,7 +223,7 @@ impl RenderState {
             self.record_atom_markers(&frame, encoder, effective_target);
         }
         if has_selection_overlay {
-            if let Some(overlay_target) = if self.screen.fxaa_enabled {
+            if let Some(overlay_target) = if self.screen.aa.mode().enabled() {
                 frame.targets.overlay_color_scratch.as_ref()
             } else {
                 Some(frame.output)
@@ -231,7 +231,7 @@ impl RenderState {
                 self.record_marking_overlay(&frame, encoder, overlay_target);
             }
         }
-        self.record_fxaa(&frame, encoder, has_selection_overlay);
+        self.record_raster_aa(&frame, encoder, has_selection_overlay);
     }
 
     pub(super) fn refresh_visible_picking_texture(

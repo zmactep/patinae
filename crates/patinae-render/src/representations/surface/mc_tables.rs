@@ -1,7 +1,7 @@
 //! Marching-cubes lookup tables for surface extraction.
 //!
 //! Three canonical Bourke tables drive the GPU MC dispatch and the CPU
-//! reference oracle in `surface::oracle`:
+//! surface reference tests:
 //!
 //! - [`EDGE_TABLE`] — 256-entry bitmask. Bit `e` set ⇔ edge `e` of the cube
 //!   is crossed by the isosurface for the corresponding case index.

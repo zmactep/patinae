@@ -38,8 +38,8 @@ use crate::pipelines::stick::{StickParamsLayout, StickPipeline};
 use crate::pipelines::stroke::StrokePipeline;
 use crate::pipelines::surface::{SurfaceParamsLayout, SurfacePipeline};
 use crate::pipelines::wboit_composite::WboitComposite;
-use crate::postprocess::fxaa::FxaaPass;
 use crate::postprocess::marking::{MarkingBindGroups, MarkingPass};
+use crate::postprocess::raster_aa::{RasterAaPass, RasterBindings};
 use crate::postprocess::silhouette::{SilhouetteParams, SilhouettePass};
 use crate::postprocess::ssao_compose::SsaoComposePass;
 use crate::render_input::SceneLod;
@@ -271,8 +271,8 @@ pub(super) struct FrameBindings {
     /// exist.
     pub(super) marking_bind_groups: Option<MarkingBindGroups>,
     pub(super) ssao: Option<SsaoBindings>,
-    pub(super) fxaa_bind_group: Option<wgpu::BindGroup>,
-    pub(super) fxaa_overlay_bind_group: Option<wgpu::BindGroup>,
+    pub(super) aa_bindings: Option<RasterBindings>,
+    pub(super) aa_overlay_bindings: Option<RasterBindings>,
 }
 
 pub(super) struct ScreenRuntime {
@@ -313,10 +313,9 @@ pub(super) struct ScreenRuntime {
     /// Frame counter used to jitter SSAO sample pattern each frame.
     pub(super) ssao_frame_counter: u32,
     /// When enabled, every colour-writing pass writes to
-    /// `targets.color_scratch_view`; the final FXAA pass then writes to the
+    /// `targets.color_scratch_view`; the final antialiasing pass then writes to the
     /// host target.
-    pub(super) fxaa_pass: FxaaPass,
-    pub(super) fxaa_enabled: bool,
+    pub(super) aa: RasterAaPass,
     /// Host clear colour for the visible colour target. Alpha is driven by
     /// `opaque_background`; transparent captures keep alpha at 0.
     pub(super) clear_color: wgpu::Color,
@@ -344,7 +343,8 @@ pub(super) struct MemoryRuntime {
     pub(super) rep_budget_request_cache: HashMap<(u32, RepKind), RepBudgetRequest>,
     pub(super) warned_rep_budget: HashSet<RepBudgetWarningKey>,
     pub(super) warned_ssao_denied: bool,
-    pub(super) warned_fxaa_denied: bool,
+    pub(super) warned_aa_denied: bool,
+    pub(super) handoff: crate::GpuMemoryUsage,
     pub(super) warned_selection_denied: bool,
     pub(super) warned_silhouette_denied: bool,
     pub(super) warned_picking_budget_denied: bool,

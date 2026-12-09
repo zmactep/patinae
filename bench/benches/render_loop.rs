@@ -775,7 +775,14 @@ fn bench_render_loop(c: &mut Criterion) {
         );
     }
 
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    // An explicit raster-AA comparison exercises the desktop viewport's
+    // display-encoded target and opaque background.
+    let raster_aa = std::env::var("BENCH_RASTER_ANTIALIAS");
+    let format = if raster_aa.is_ok() {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        wgpu::TextureFormat::Bgra8UnormSrgb
+    };
     let mut state = RenderState::with_config(
         device.clone(),
         queue.clone(),
@@ -787,9 +794,19 @@ fn bench_render_loop(c: &mut Criterion) {
             ..Default::default()
         },
     );
-    let fxaa_enabled = env_flag("BENCH_FXAA");
-    state.set_fxaa(fxaa_enabled);
-    eprintln!("BENCH_FXAA={}", if fxaa_enabled { 1 } else { 0 });
+    use patinae_settings::{RasterAntialias, SettingEnum};
+    if raster_aa.is_ok() {
+        state.set_clear_color([1.0; 3], true);
+    }
+    let aa = raster_aa.map_or_else(
+        |_| RasterAntialias::from_fxaa_enabled(env_flag("BENCH_FXAA")),
+        |name| {
+            RasterAntialias::from_name(&name)
+                .expect("BENCH_RASTER_ANTIALIAS must be off, fxaa or smaa")
+        },
+    );
+    state.set_raster_antialias(aa);
+    eprintln!("BENCH_RASTER_ANTIALIAS={} target={format:?}", aa.name());
     let shadows_enabled = scenario.shadows || env_flag("BENCH_SHADOWS");
     if shadows_enabled {
         let map_size = std::env::var("BENCH_SHADOW_MAP")
@@ -1040,6 +1057,7 @@ fn bench_render_loop(c: &mut Criterion) {
     let mut atlas_ao_samples: Vec<f32> = Vec::with_capacity(8192);
     let mut marking_samples: Vec<f32> = Vec::with_capacity(8192);
     let mut cull_samples: Vec<f32> = Vec::with_capacity(8192);
+    let mut aa_samples = Vec::new();
     let mut total_samples: Vec<f32> = Vec::with_capacity(8192);
     group.bench_function(scenario.name, |b| {
         b.iter(|| {
@@ -1086,6 +1104,9 @@ fn bench_render_loop(c: &mut Criterion) {
                 if s.gpu_cull_ms >= 0.0 {
                     cull_samples.push(s.gpu_cull_ms);
                 }
+                if s.gpu_fxaa_ms >= 0.0 {
+                    aa_samples.push(s.gpu_fxaa_ms);
+                }
                 if s.gpu_total_ms >= 0.0 {
                     total_samples.push(s.gpu_total_ms);
                 }
@@ -1098,6 +1119,7 @@ fn bench_render_loop(c: &mut Criterion) {
     print_sphere_lod("sphere_lod_final", &state);
     print_stick_lod("stick_lod_final", &state);
 
+    print_histogram("gpu_raster_aa_ms", &mut aa_samples);
     print_histogram("gpu_total_ms", &mut total_samples);
     print_histogram("gpu_opaque_ms", &mut opaque_samples);
     print_histogram("gpu_fast_overlay_ms", &mut fast_overlay_samples);
@@ -1158,7 +1180,12 @@ fn bench_render_loop(c: &mut Criterion) {
         eprintln!("gpu_ssao          = {:.3}", s.gpu_ssao_ms);
         eprintln!("gpu_ssao_blur     = {:.3}", s.gpu_ssao_blur_ms);
         eprintln!("gpu_ssao_compose  = {:.3}", s.gpu_ssao_compose_ms);
-        eprintln!("gpu_fxaa          = {:.3}", s.gpu_fxaa_ms);
+        let label = if aa == RasterAntialias::Smaa {
+            "gpu_smaa"
+        } else {
+            "gpu_fxaa"
+        };
+        eprintln!("{label:<18}= {:.3}", s.gpu_fxaa_ms);
         eprintln!("gpu_total_ms      = {:.3}", s.gpu_total_ms);
     } else {
         eprintln!("(no FrameStats available — adapter probably lacks TIMESTAMP_QUERY)");

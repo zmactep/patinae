@@ -43,13 +43,7 @@ impl RenderState {
         #[cfg(not(feature = "stats"))]
         let opaque_ts = None;
 
-        // FXAA needs scene coverage regardless of the output background. On
-        // the direct path source-over blending can start on the background.
-        let clear = if self.screen.fxaa_enabled {
-            wgpu::Color::TRANSPARENT
-        } else {
-            frame.background
-        };
+        let clear = self.screen.aa.scene_clear_color(frame.background);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("patinae.opaque_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

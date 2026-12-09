@@ -303,3 +303,24 @@ pub(super) fn viewport_image_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(height as usize)?
         .checked_mul(4)
 }
+
+#[test]
+fn annotation_font_size_stays_device_independent_on_hidpi() {
+    let projected = patinae_scene::bridge::ProjectedAnnotationLabel {
+        x: 200.0,
+        y: 100.0,
+        text: "6.1 Å".to_string(),
+        color: [0.13, 0.83, 0.93, 1.0],
+        size: 14.0,
+        alignment: patinae_scene::LabelAlignment::Center,
+        owner_id: patinae_scene::RenderObjectId::FIRST,
+        insertion_ordinal: 0,
+        display_order: 0,
+    };
+
+    let label = viewport_label_from_projected(&projected, 2.0);
+
+    assert_eq!(label.x, 100.0);
+    assert_eq!(label.y, 50.0);
+    assert_eq!(label.size, 14.0);
+}

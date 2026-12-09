@@ -416,3 +416,407 @@ fn binding_size_for(elements: u32, stride: u64, label: &str) -> Result<u64, Stri
         .checked_mul(stride)
         .ok_or_else(|| format!("{label} binding size overflow"))
 }
+
+#[cfg(test)]
+use super::{fixture_limits, handle, scene_atoms_descriptor};
+
+#[cfg(test)]
+use super::layout::EMPTY_STORAGE_BYTES;
+
+#[cfg(test)]
+use patinae_render::mib_to_bytes;
+
+#[test]
+fn artifact_plan_rejects_incompatible_atom_layouts() {
+    let mut snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 0,
+        scene_bounds_min: [0.0; 3],
+        scene_bounds_max: [1.0; 3],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(1024, 1024),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(11, 2),
+        ],
+        reps: Vec::new(),
+    };
+    assert!(plan_artifact_primitives(&snapshot).is_ok());
+    snapshot.buffers[1].stride = 32;
+    let error = plan_artifact_primitives(&snapshot).err().unwrap();
+    assert!(error.contains("SceneAtoms stride 32"));
+    snapshot.buffers[1].stride = ATOM_STRIDE;
+    for version in [2, u32::MAX] {
+        snapshot.layout_version = version;
+        let error = plan_artifact_primitives(&snapshot).err().unwrap();
+        assert!(error.contains("unsupported render artifact layout version"));
+    }
+}
+
+#[test]
+fn artifact_plan_uses_scene_color_lut_and_cartoon_slot() {
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(1024, 1024),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(90, 8),
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: 72,
+                stride: STD_VERTEX_STRIDE,
+                element_count: 3,
+            },
+        ],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Cartoon,
+            topology: RenderArtifactPrimitiveTopology::TriangleList,
+            geometry: handle(11),
+            count: None,
+            indirect: None,
+            element_count: 3,
+            max_element_count: 3,
+            atom_offset: 5,
+            atom_count: 1,
+            material_rgba: [1.0, 0.0, 0.0, 1.0],
+            transparency: 0.0,
+        }],
+    };
+
+    let plan = plan_artifact_primitives(&snapshot).expect("plan");
+
+    assert_eq!(plan.color_lut, handle(10));
+    assert_eq!(plan.scene_atoms, Some(handle(90)));
+    assert_eq!(plan.triangle_count, 1);
+    assert_eq!(plan.triangle_reps[0].rep_slot, 4);
+    assert_eq!(plan.primitive_count().expect("primitive count"), 1);
+}
+
+#[test]
+fn artifact_plan_accepts_native_instance_artifacts() {
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(4096, 4096),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::SphereInstances,
+                size: 5 * SPHERE_INSTANCE_STRIDE,
+                stride: SPHERE_INSTANCE_STRIDE,
+                element_count: 5,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(21),
+                role: RenderArtifactBufferRole::StickInstances,
+                size: 7 * STICK_INSTANCE_STRIDE,
+                stride: STICK_INSTANCE_STRIDE,
+                element_count: 7,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(31),
+                role: RenderArtifactBufferRole::LineInstances,
+                size: 11 * LINE_INSTANCE_STRIDE,
+                stride: LINE_INSTANCE_STRIDE,
+                element_count: 11,
+            },
+        ],
+        reps: vec![
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Sphere,
+                topology: RenderArtifactPrimitiveTopology::SphereInstances,
+                geometry: handle(11),
+                count: Some(handle(12)),
+                indirect: Some(handle(13)),
+                element_count: 0,
+                max_element_count: 5,
+                atom_offset: 0,
+                atom_count: 5,
+                material_rgba: [1.0, 0.0, 0.0, 1.0],
+                transparency: 0.0,
+            },
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Stick,
+                topology: RenderArtifactPrimitiveTopology::CylinderInstances,
+                geometry: handle(21),
+                count: Some(handle(22)),
+                indirect: Some(handle(23)),
+                element_count: 0,
+                max_element_count: 7,
+                atom_offset: 0,
+                atom_count: 5,
+                material_rgba: [0.0, 1.0, 0.0, 1.0],
+                transparency: 0.25,
+            },
+            RenderArtifactRepDescriptor {
+                object_id: 1,
+                rep_kind: RenderArtifactRepKind::Line,
+                topology: RenderArtifactPrimitiveTopology::LineInstances,
+                geometry: handle(31),
+                count: Some(handle(32)),
+                indirect: Some(handle(33)),
+                element_count: 0,
+                max_element_count: 11,
+                atom_offset: 0,
+                atom_count: 5,
+                material_rgba: [0.0, 0.0, 1.0, 1.0],
+                transparency: 0.0,
+            },
+        ],
+    };
+
+    let plan = plan_artifact_primitives(&snapshot).expect("plan");
+
+    assert_eq!(plan.sphere_count, 5);
+    assert_eq!(plan.cylinder_count, 11);
+    assert_eq!(plan.capsule_count, 7);
+    assert_eq!(plan.triangle_count, 0);
+    assert_eq!(plan.sphere_reps[0].rep_slot, 0);
+    assert_eq!(
+        plan.sphere_reps[0].geometry_binding_size,
+        5 * SPHERE_INSTANCE_STRIDE
+    );
+    assert_eq!(plan.capsule_reps[0].rep_slot, 1);
+    assert_eq!(
+        plan.capsule_reps[0].geometry_binding_size,
+        7 * STICK_INSTANCE_STRIDE
+    );
+    assert_eq!(plan.cylinder_reps[0].rep_slot, 2);
+    assert_eq!(plan.cylinder_reps[0].radius, RAY_LINE_RADIUS);
+    assert_eq!(
+        plan.cylinder_reps[0].geometry_binding_size,
+        11 * LINE_INSTANCE_STRIDE
+    );
+    assert_eq!(plan.primitive_count().expect("primitive count"), 23);
+}
+
+#[test]
+fn artifact_plan_skips_undersized_instance_geometry() {
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(4096, 4096),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(21),
+                role: RenderArtifactBufferRole::StickInstances,
+                size: EMPTY_STORAGE_BYTES,
+                stride: STICK_INSTANCE_STRIDE,
+                element_count: 1,
+            },
+        ],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Stick,
+            topology: RenderArtifactPrimitiveTopology::CylinderInstances,
+            geometry: handle(21),
+            count: Some(handle(22)),
+            indirect: Some(handle(23)),
+            element_count: 0,
+            max_element_count: 1,
+            atom_offset: 0,
+            atom_count: 2,
+            material_rgba: [0.0, 1.0, 0.0, 1.0],
+            transparency: 0.0,
+        }],
+    };
+
+    let plan = plan_artifact_primitives(&snapshot).expect("plan");
+
+    assert_eq!(plan.cylinder_count, 0);
+    assert_eq!(plan.capsule_count, 0);
+    assert!(plan.cylinder_reps.is_empty());
+    assert!(plan.capsule_reps.is_empty());
+    assert_eq!(plan.primitive_count().expect("primitive count"), 0);
+}
+
+#[test]
+fn artifact_plan_accepts_indirect_surface_capacity() {
+    let surface_capacity = 4_000_000;
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(mib_to_bytes(128), mib_to_bytes(128)),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            scene_atoms_descriptor(90, 16),
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: surface_capacity * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: surface_capacity,
+            },
+        ],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Surface,
+            topology: RenderArtifactPrimitiveTopology::TriangleList,
+            geometry: handle(11),
+            count: None,
+            indirect: Some(handle(12)),
+            element_count: 0,
+            max_element_count: surface_capacity,
+            atom_offset: 5,
+            atom_count: 8,
+            material_rgba: [0.5, 0.5, 0.5, 1.0],
+            transparency: 0.5,
+        }],
+    };
+
+    let plan = plan_artifact_primitives(&snapshot).expect("plan");
+
+    assert_eq!(plan.triangle_count, 1_333_333);
+    assert_eq!(plan.triangle_reps[0].rep_slot, 6);
+    assert_eq!(plan.triangle_reps[0].vertex_count, 3_999_999);
+    assert_eq!(plan.triangle_reps[0].visibility_counter_index, None);
+    assert_eq!(
+        plan.triangle_reps[0].geometry_binding_size,
+        3_999_999 * STD_VERTEX_STRIDE
+    );
+}
+
+#[test]
+fn artifact_plan_rejects_direct_triangle_count_not_divisible_by_three() {
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: true,
+        device_limits: fixture_limits(4096, 4096),
+        buffers: vec![
+            RenderArtifactBufferDescriptor {
+                handle: handle(10),
+                role: RenderArtifactBufferRole::SceneColorLut,
+                size: 64,
+                stride: COLOR_LUT_STRIDE,
+                element_count: 1,
+            },
+            RenderArtifactBufferDescriptor {
+                handle: handle(11),
+                role: RenderArtifactBufferRole::StdVertices,
+                size: 4 * STD_VERTEX_STRIDE,
+                stride: STD_VERTEX_STRIDE,
+                element_count: 4,
+            },
+        ],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Cartoon,
+            topology: RenderArtifactPrimitiveTopology::TriangleList,
+            geometry: handle(11),
+            count: None,
+            indirect: None,
+            element_count: 4,
+            max_element_count: 4,
+            atom_offset: 5,
+            atom_count: 1,
+            material_rgba: [1.0, 0.0, 0.0, 1.0],
+            transparency: 0.0,
+        }],
+    };
+
+    let err = match plan_artifact_primitives(&snapshot) {
+        Ok(_) => panic!("plan should fail"),
+        Err(err) => err,
+    };
+
+    assert!(err.contains("Cartoon artifact vertex count 4 is not divisible by 3"));
+}
+
+#[test]
+fn artifact_plan_rejects_uninitialized_cull_counts() {
+    let snapshot = RenderArtifactSnapshotDescriptor {
+        snapshot_id: 1,
+        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
+        scene_generation: 7,
+        scene_bounds_min: [0.0, 0.0, 0.0],
+        scene_bounds_max: [1.0, 1.0, 1.0],
+        cull_pass_initialized: false,
+        device_limits: fixture_limits(4096, 4096),
+        buffers: vec![RenderArtifactBufferDescriptor {
+            handle: handle(10),
+            role: RenderArtifactBufferRole::SceneColorLut,
+            size: 64,
+            stride: COLOR_LUT_STRIDE,
+            element_count: 1,
+        }],
+        reps: vec![RenderArtifactRepDescriptor {
+            object_id: 1,
+            rep_kind: RenderArtifactRepKind::Sphere,
+            topology: RenderArtifactPrimitiveTopology::SphereInstances,
+            geometry: handle(11),
+            count: Some(handle(12)),
+            indirect: Some(handle(13)),
+            element_count: 0,
+            max_element_count: 5,
+            atom_offset: 0,
+            atom_count: 5,
+            material_rgba: [1.0, 0.0, 0.0, 1.0],
+            transparency: 0.0,
+        }],
+    };
+
+    let err = match plan_artifact_primitives(&snapshot) {
+        Ok(_) => panic!("plan should fail"),
+        Err(err) => err,
+    };
+
+    assert!(err.contains("cull pass is not initialized"));
+}

@@ -3,6 +3,16 @@ use crate::memory::{buffer_usage, GpuMemoryCategory, GpuMemoryLedger, GpuMemoryS
 use crate::{RenderMemoryPolicy, RepBudgetDiagnostic, SceneStoreCompactionStats};
 
 impl RenderState {
+    /// Account for host-owned output textures in viewport and capture budgets.
+    pub fn set_viewport_handoff(&mut self, textures: &[wgpu::Texture]) {
+        let bytes = textures
+            .iter()
+            .map(|t| crate::memory::estimate_texture_2d_bytes(t.width(), t.height(), t.format()))
+            .sum();
+        self.memory.handoff =
+            crate::GpuMemoryUsage::new(bytes, bytes, bytes, textures.len() as u64);
+    }
+
     /// Returns the active renderer memory policy.
     pub fn memory_policy(&self) -> RenderMemoryPolicy {
         self.memory.policy
@@ -36,10 +46,10 @@ impl RenderState {
             self.screen.bindings.ssao = None;
         }
 
-        if !self.screen.fxaa_enabled {
+        if !self.screen.aa.mode().enabled() {
             self.targets.clear_color_scratch();
-            self.screen.bindings.fxaa_bind_group = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
+            self.screen.bindings.aa_bindings = None;
+            self.screen.bindings.aa_overlay_bindings = None;
         }
 
         if !self.screen.selection_overlay_enabled {
@@ -64,6 +74,8 @@ impl RenderState {
         let mut ledger = GpuMemoryLedger::new();
 
         self.targets.record_memory(&mut ledger);
+        ledger.add_usage(GpuMemoryCategory::ViewportHandoff, self.memory.handoff);
+        ledger.add_usage(GpuMemoryCategory::Postprocess, self.screen.aa.fixed_usage());
         self.capture.record_memory(&mut ledger);
         ledger.add_usage(
             GpuMemoryCategory::FrameTargets,

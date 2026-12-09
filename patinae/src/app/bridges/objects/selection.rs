@@ -596,3 +596,195 @@ pub(super) struct NamedSelection {
     pub(super) selection_anchor: Option<String>,
     pub(super) last_selection_generation: u64,
 }
+
+#[test]
+fn shift_click_with_stale_anchor_starts_a_new_range() {
+    let mut selected = vec!["missing"];
+    let mut anchor = Some("missing");
+
+    handle_click(
+        &mut selected,
+        "second",
+        "second",
+        |key| ["first", "second"].contains(key).then_some(*key),
+        &["first", "second"],
+        true,
+        false,
+        &mut anchor,
+    );
+
+    assert_eq!(selected, ["second"]);
+    assert_eq!(anchor, Some("second"));
+}
+
+#[test]
+fn single_bio_subchain() {
+    let subs = vec![key("1abc", "A", "", "biopolymer", "chain A and polymer")];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and chain A and polymer"
+    );
+}
+
+#[test]
+fn single_labeled_het_subchain() {
+    let subs = vec![key(
+        "1abc",
+        "A",
+        "HEM",
+        "organic",
+        "chain A and organic and resi 200",
+    )];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and chain A and organic and resi 200"
+    );
+}
+
+#[test]
+fn single_subchain_in_chain() {
+    // Multi-chain object where chain E is a single subchain — clause
+    // is just "chain E", no kind qualifier.
+    let subs = vec![key("1abc", "E", "NAG+8", "organic", "chain E")];
+    assert_eq!(build_subchains_expr(&subs).unwrap(), "1abc and chain E");
+}
+
+#[test]
+fn single_subchain_object() {
+    // Object containing a single subchain — empty clause covers the
+    // whole object.
+    let subs = vec![key("1abc", "A", "HEM", "organic", "")];
+    assert_eq!(build_subchains_expr(&subs).unwrap(), "1abc");
+}
+
+#[test]
+fn composite_glycan_clause() {
+    let subs = vec![key(
+        "1abc",
+        "E",
+        "NAG+8",
+        "organic",
+        "chain E and organic and resi 1001-1009",
+    )];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and chain E and organic and resi 1001-1009"
+    );
+}
+
+#[test]
+fn solvent_clause() {
+    let subs = vec![key("1abc", "S", "HOH", "solvent", "chain S and solvent")];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and chain S and solvent"
+    );
+}
+
+#[test]
+fn inorganic_clause() {
+    let subs = vec![key(
+        "1abc",
+        "A",
+        "ZN+CL",
+        "inorganic",
+        "chain A and resn ZN+CL",
+    )];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and chain A and resn ZN+CL"
+    );
+}
+
+#[test]
+fn two_bio_subchains_same_object() {
+    let subs = vec![
+        key("1abc", "A", "", "biopolymer", "chain A and polymer"),
+        key("1abc", "B", "", "biopolymer", "chain B and polymer"),
+    ];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and (chain A and polymer or chain B and polymer)"
+    );
+}
+
+#[test]
+fn same_chain_polymer_and_organic() {
+    // Neither row subsumes the other: preserve both typed clauses.
+    let subs = vec![
+        key("1abc", "A", "", "biopolymer", "chain A and polymer"),
+        key(
+            "1abc",
+            "A",
+            "HEM",
+            "organic",
+            "chain A and organic and resi 200",
+        ),
+    ];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "1abc and (chain A and polymer or chain A and organic and resi 200)"
+    );
+}
+
+#[test]
+fn cross_object() {
+    let subs = vec![
+        key("1abc", "A", "", "biopolymer", "chain A and polymer"),
+        key("2def", "B", "", "biopolymer", "chain B and polymer"),
+    ];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "(1abc and chain A and polymer) or (2def and chain B and polymer)"
+    );
+}
+
+#[test]
+fn two_objects_multi_subchain() {
+    let subs = vec![
+        key("1abc", "A", "", "biopolymer", "chain A and polymer"),
+        key("1abc", "B", "", "biopolymer", "chain B and polymer"),
+        key("2def", "C", "", "biopolymer", "chain C and polymer"),
+    ];
+    assert_eq!(
+        build_subchains_expr(&subs).unwrap(),
+        "(1abc and (chain A and polymer or chain B and polymer)) or (2def and chain C and polymer)"
+    );
+}
+
+#[test]
+fn whole_object_subsumes_other_clauses() {
+    // If one selected row covers the whole object (empty clause),
+    // it absorbs any sibling sub-clauses for that object.
+    let subs = vec![
+        key("1abc", "A", "HEM", "organic", ""),
+        key(
+            "1abc",
+            "A",
+            "HEM",
+            "organic",
+            "chain A and organic and resi 200",
+        ),
+    ];
+    assert_eq!(build_subchains_expr(&subs).unwrap(), "1abc");
+}
+
+#[test]
+fn empty_returns_none() {
+    assert!(build_subchains_expr(&[]).is_none());
+}
+
+#[cfg(test)]
+/// Build a `SubchainKey` for tests. `entry_index` is irrelevant to
+/// `build_subchains_expr` (which only consumes `selector_clause` and
+/// `obj_name`), so we use `0` as a placeholder.
+fn key(obj: &str, chain: &str, label: &str, kind: &str, clause: &str) -> SubchainKey {
+    SubchainKey {
+        obj_name: obj.into(),
+        chain_id: chain.into(),
+        label: label.into(),
+        kind: kind.into(),
+        entry_index: 0,
+        selector_clause: clause.into(),
+    }
+}

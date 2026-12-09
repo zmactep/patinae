@@ -309,6 +309,3 @@ impl ObjectsBridge {
 
 pub(crate) mod events;
 pub(crate) use events::setup_callbacks;
-
-#[cfg(test)]
-mod tests;

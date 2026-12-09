@@ -39,7 +39,7 @@ run_check 'Desktop Clippy' "$cargo_bin" clippy --locked -p patinae --all-targets
 run_check 'Standalone headless package' bash scripts/test.sh headless
 run_check 'Core tests' "$make_bin" test-core
 run_check 'Workspace tests' "$make_bin" test
-run_check 'GUI event dispatch' "$cargo_bin" test --locked -p patinae --bin patinae app::events::tests -- --test-threads=1
+run_check 'GUI event dispatch' "$cargo_bin" test --locked -p patinae --bin patinae app::events:: -- --test-threads=1
 run_check 'Web and widget build' bash -c 'cd web && npm ci && npm run build:ci'
 run_check 'Bindings and installed wheel' "$make_bin" test-bindings
 run_check 'Dynamic plugin ABI' "$make_bin" test-abi

@@ -230,3 +230,21 @@ pub(super) fn cpu_wgpu_adapter_error() -> std::io::Error {
          a hardware-accelerated WGPU renderer.",
     )
 }
+
+#[test]
+fn startup_renderer_error_message_explains_hardware_requirement() {
+    let message = startup_renderer_error_message("adapter failed");
+
+    assert!(message.contains("hardware-accelerated WGPU renderer"));
+    assert!(message.contains("adapter failed"));
+    assert!(message.contains("VM 3D acceleration"));
+    assert!(message.contains("Patinae will now exit"));
+}
+
+#[test]
+fn wgpu_cpu_override_is_rejected() {
+    let message = cpu_wgpu_adapter_error().to_string();
+
+    assert!(message.contains("SLINT_WGPU_CPU"));
+    assert!(message.contains("hardware-accelerated WGPU renderer"));
+}

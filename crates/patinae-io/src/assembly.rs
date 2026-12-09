@@ -538,10 +538,10 @@ mod tests {
 
     #[test]
     fn bcif_assembly_uses_label_chains_and_decodes_numeric_matrices() {
-        use crate::bcif::test_support::{
+        use crate::bcif::types::BcifCategory;
+        use crate::bcif::types::{
             atom_row, atom_site_block, encode_bcif_file, float_column, string_column,
         };
-        use crate::bcif::types::BcifCategory;
 
         let mut block = atom_site_block(
             "assembly",

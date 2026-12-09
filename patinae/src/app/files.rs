@@ -211,3 +211,120 @@ pub(super) struct FileActions {
     pub(super) pending_annotation_requests: VecDeque<AnnotationRequest>,
     pub(super) save_file_dialog_scheduled: bool,
 }
+
+#[cfg(test)]
+use lin_alg::f32::Vec3;
+
+#[cfg(test)]
+use patinae_cmd::{MeasurementRequest, MeasurementTarget};
+
+#[cfg(test)]
+use patinae_mol::{Atom, Element};
+
+#[test]
+fn native_annotation_queue_executes_in_order_without_app_messages() {
+    let mut app = app_with_atoms([
+        Atom::new("A", Element::Carbon),
+        Atom::new("B", Element::Carbon),
+    ]);
+    app.kernel
+        .session
+        .registry
+        .get_molecule_mut("mol")
+        .unwrap()
+        .molecule_mut()
+        .add_coord_set(patinae_mol::CoordSet::from_vec3(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ]));
+    for _ in 0..2 {
+        app.queue_annotation_request(AnnotationRequest::Measurement(MeasurementRequest::new(
+            ["name A", "name B"],
+            MeasurementTarget::New,
+        )));
+    }
+
+    assert_eq!(app.drain_annotation_requests(), 2);
+
+    assert!(app
+        .kernel
+        .session
+        .registry
+        .get_measurement("distance01")
+        .is_some());
+    assert!(app
+        .kernel
+        .session
+        .registry
+        .get_measurement("distance02")
+        .is_some());
+    assert!(app.kernel.bus.drain_outbox().is_empty());
+}
+
+#[test]
+fn save_file_response_targets_originating_panel() {
+    let request = SaveFileRequest {
+        panel_id: "fixture-panel".into(),
+        reply_control_id: "save_file_selected".into(),
+        title: "Save image".into(),
+        default_file_name: "image.png".into(),
+        allowed_extensions: vec!["png".into()],
+    };
+
+    let event = save_file_response_event(&request, "/tmp/render.png".into());
+
+    assert_eq!(event.panel_id, "fixture-panel");
+    assert_eq!(event.control_id, "save_file_selected");
+    assert_eq!(event.kind, PanelEventKind::TextCommit);
+    assert!(matches!(event.value, PanelValue::Text(path) if path == "/tmp/render.png"));
+}
+
+#[test]
+fn save_file_requests_are_deferred_out_of_render_path() {
+    let request = SaveFileRequest {
+        panel_id: "fixture-panel".into(),
+        reply_control_id: "save_file_selected".into(),
+        title: "Save image".into(),
+        default_file_name: "image.png".into(),
+        allowed_extensions: vec!["png".into()],
+    };
+    let mut bus = patinae_framework::message::MessageBus::new();
+    topics::publish(&mut bus, SAVE_FILE_REQUEST_TOPIC, &request);
+    let messages = bus.drain_outbox();
+
+    let mut app = App::new();
+
+    assert!(app.queue_save_file_request(&messages[0]));
+    assert_eq!(
+        app.file_actions.pending_save_file_requests.pop_front(),
+        Some(request)
+    );
+    assert!(!app.file_actions.save_file_dialog_scheduled);
+}
+
+#[test]
+fn unknown_repl_commands_explain_loading_without_replay() {
+    let mut app = App::new();
+    app.execute_repl_input("not_registered_yet".into(), (800, 600));
+    assert!(app.kernel.bus.drain_outbox().iter().any(
+        |message| matches!(message, AppMessage::PrintInfo(text) if text.contains("still loading"))
+    ));
+    app.execute_repl_input("set sphere_scale, 2".into(), (800, 600));
+    assert!(!app.kernel.bus.drain_outbox().iter().any(
+        |message| matches!(message, AppMessage::PrintInfo(text) if text.contains("still loading"))
+    ));
+    app.plugin_runtime.plugin_startup.finish();
+    app.execute_repl_input("not_registered_yet".into(), (800, 600));
+    assert!(!app.kernel.bus.drain_outbox().iter().any(
+        |message| matches!(message, AppMessage::PrintInfo(text) if text.contains("still loading"))
+    ));
+    assert!(app.startup_actions.is_empty());
+}
+
+#[test]
+fn recent_open_uses_shared_file_router() {
+    let mut app = App::new();
+    let path = PathBuf::from("/tmp/recent files/script.py");
+    app.route_native_file(&path, NativeFileSource::RecentFile);
+    assert_eq!(app.file_actions.deferred_file_actions.len(), 1);
+}

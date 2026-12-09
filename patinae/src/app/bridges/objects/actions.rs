@@ -505,3 +505,217 @@ impl RepSummary {
         );
     }
 }
+
+#[cfg(test)]
+use patinae_mol::{Atom, Element, ObjectMolecule};
+
+#[cfg(test)]
+fn capabilities_for(kind: SceneObjectKind) -> SceneObjectCapabilities {
+    let annotation = matches!(kind, SceneObjectKind::Measurement | SceneObjectKind::Label);
+    SceneObjectCapabilities {
+        focus: true,
+        visibility: true,
+        color: true,
+        rename: true,
+        delete: true,
+        grouping: true,
+        representations: kind == SceneObjectKind::Molecule,
+        copy: !annotation,
+        extract: !annotation,
+        align: !annotation,
+        orient: !annotation,
+        remove_atoms: !annotation,
+    }
+}
+
+#[cfg(test)]
+fn scene_object(name: &str, kind: SceneObjectKind) -> patinae_framework::model::scene::SceneObject {
+    patinae_framework::model::scene::SceneObject {
+        storage_mode: patinae_mol::StorageMode::Explicit,
+        stored_atom_count: 0,
+        displayed_atom_count: 0,
+        can_materialize: false,
+        name: name.to_string(),
+        kind,
+        map_visual_kind: None,
+        measurement_kind: (kind == SceneObjectKind::Measurement)
+            .then_some(MeasurementKind::Distance),
+        entity_count: usize::from(matches!(
+            kind,
+            SceneObjectKind::Measurement | SceneObjectKind::Label
+        )),
+        has_unresolved_entities: false,
+        focus_disabled_reason: None,
+        capabilities: capabilities_for(kind),
+        color: SidebarColor::Other,
+        enabled: true,
+        expanded: false,
+        subchains: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn unresolved_annotation(
+    name: &str,
+    kind: SceneObjectKind,
+) -> patinae_framework::model::scene::SceneObject {
+    let mut object = scene_object(name, kind);
+    object.has_unresolved_entities = true;
+    object.focus_disabled_reason = Some("No resolvable anchors".to_string());
+    object.capabilities.focus = false;
+    object
+}
+
+#[cfg(test)]
+fn annotation_kinds() -> [SceneObjectKind; 2] {
+    [SceneObjectKind::Measurement, SceneObjectKind::Label]
+}
+
+#[cfg(test)]
+fn assert_annotation_overflow(kind: SceneObjectKind) {
+    let mut scene = SceneModel::new();
+    scene
+        .entries
+        .push(SceneEntry::Object(scene_object("annotation", kind)));
+    let mut bridge = ObjectsBridge::new();
+    bridge.scene_selection.selection_level = SelectionLevel::Objects;
+    bridge
+        .scene_selection
+        .selected_objects
+        .push("annotation".to_string());
+
+    let capabilities = bridge
+        .selected_capabilities(&scene)
+        .expect("annotation capabilities");
+    assert!(capabilities.focus);
+    assert!(capabilities.visibility);
+    assert!(capabilities.color);
+    assert!(!capabilities.orient);
+    assert!(!capabilities.remove_atoms);
+
+    let actions = action_names(&bridge.compute_overflow_menu(&scene));
+    assert!(actions.iter().any(|action| action == "rename"));
+    assert!(actions.iter().any(|action| action == "delete"));
+    assert!(actions.iter().any(|action| action == "color"));
+    for hidden in ["remove", "copy", "extract", "align", "representation"] {
+        assert!(!actions.iter().any(|action| action == hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn annotation_overflow_uses_delete_and_hides_molecular_actions() {
+    for kind in annotation_kinds() {
+        assert_annotation_overflow(kind);
+    }
+}
+
+#[test]
+fn unresolved_annotations_disable_focus_but_keep_management_actions() {
+    for kind in annotation_kinds() {
+        let mut scene = SceneModel::new();
+        scene.entries.push(SceneEntry::Object(unresolved_annotation(
+            "annotation",
+            kind,
+        )));
+        let mut bridge = ObjectsBridge::new();
+        bridge.scene_selection.selection_level = SelectionLevel::Objects;
+        bridge
+            .scene_selection
+            .selected_objects
+            .push("annotation".to_string());
+        let capabilities = bridge
+            .selected_capabilities(&scene)
+            .expect("annotation capabilities");
+        assert!(!capabilities.focus);
+        assert!(capabilities.visibility);
+        assert!(capabilities.color);
+        assert!(capabilities.delete);
+    }
+}
+
+#[test]
+fn label_icon_uses_annotation_key() {
+    let object = scene_object("labels", SceneObjectKind::Label);
+    assert_eq!(object_icon_kind(&object), "label");
+}
+
+#[cfg(test)]
+fn action_names(items: &[OverflowMenuItem]) -> Vec<String> {
+    items.iter().map(|item| item.action.to_string()).collect()
+}
+
+#[test]
+fn molecule_overflow_preserves_atomic_remove_and_representation_actions() {
+    let mut scene = SceneModel::new();
+    scene.entries.push(SceneEntry::Object(scene_object(
+        "mol",
+        SceneObjectKind::Molecule,
+    )));
+    let mut bridge = ObjectsBridge::new();
+    bridge.scene_selection.selection_level = SelectionLevel::Objects;
+    bridge
+        .scene_selection
+        .selected_objects
+        .push("mol".to_string());
+
+    let actions = action_names(&bridge.compute_overflow_menu(&scene));
+    assert!(actions.iter().any(|action| action == "remove"));
+    assert!(actions.iter().any(|action| action == "copy"));
+    assert!(actions.iter().any(|action| action == "representation"));
+    assert!(!actions.iter().any(|action| action == "delete"));
+}
+
+#[test]
+fn measurement_icon_keys_distinguish_all_three_kinds() {
+    let mut object = scene_object("m", SceneObjectKind::Measurement);
+    object.measurement_kind = Some(MeasurementKind::Distance);
+    assert_eq!(object_icon_kind(&object), "measurement-distance");
+    object.measurement_kind = Some(MeasurementKind::Angle);
+    assert_eq!(object_icon_kind(&object), "measurement-angle");
+    object.measurement_kind = Some(MeasurementKind::Dihedral);
+    assert_eq!(object_icon_kind(&object), "measurement-dihedral");
+}
+
+#[test]
+fn measurement_color_popover_uses_only_solid_colors() {
+    let mut scene = SceneModel::new();
+    scene.entries.push(SceneEntry::Object(scene_object(
+        "distance",
+        SceneObjectKind::Measurement,
+    )));
+    scene.entries.push(SceneEntry::Object(scene_object(
+        "molecule",
+        SceneObjectKind::Molecule,
+    )));
+
+    assert!(uses_solid_color_popover(&scene, "distance"));
+    assert!(!uses_solid_color_popover(&scene, "molecule"));
+}
+
+#[test]
+fn build_popover_target_empty_clause_is_obj_only() {
+    assert_eq!(build_popover_target("1abc", ""), "1abc");
+}
+
+#[test]
+fn build_popover_target_with_clause() {
+    assert_eq!(
+        build_popover_target("1abc", "chain A and polymer"),
+        "1abc and chain A and polymer"
+    );
+}
+
+#[test]
+fn rep_summary_applies_object_draw_mask_to_atom_bits() {
+    let mut atom = Atom::new("CA", Element::Carbon);
+    atom.repr.visible_reps = RepMask::CARTOON.union(RepMask::STICKS);
+    let mut mol_obj = MoleculeObject::from_raw(ObjectMolecule::new("mask"));
+    mol_obj.set_visible_reps(RepMask::CARTOON.union(RepMask::STICKS));
+    mol_obj.set_draw_reps(RepMask::STICKS);
+
+    let mut summary = RepSummary::new();
+    summary.accumulate(&mol_obj, &atom);
+
+    assert!(!summary.mask.is_visible(RepMask::CARTOON));
+    assert!(summary.mask.is_visible(RepMask::STICKS));
+}

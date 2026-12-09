@@ -21,10 +21,9 @@ use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::picking::readback::PendingPick;
 use patinae_render::{
     estimate_texture_2d_bytes, is_wgpu_oom, render_memory_policy_from_settings, DisplayedGeometry,
-    GeometryExportOptions, GpuMemoryCategory, GpuMemorySnapshot, GpuMemoryUsage,
-    RenderArtifactSnapshot, RenderConfig, RenderMemoryPolicy, RenderMemoryProfile,
-    RenderMemoryRecoveryAction, RenderMemoryRecoveryStage, RenderState, RenderSyncTimings,
-    TraceGeometryChunk,
+    GeometryExportOptions, GpuMemoryCategory, GpuMemorySnapshot, RenderArtifactSnapshot,
+    RenderConfig, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryAction,
+    RenderMemoryRecoveryStage, RenderState, RenderSyncTimings, TraceGeometryChunk,
 };
 use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, PickHit, Session, ViewerError};
 use patinae_settings::Settings;
@@ -165,19 +164,6 @@ impl ViewportRenderer {
     /// Return a renderer memory snapshot including desktop handoff textures.
     pub fn memory_snapshot(&self) -> GpuMemorySnapshot {
         let mut snapshot = self.state.memory_snapshot();
-        if let Some((width, height)) = self.last_viewport_size {
-            let bytes = estimate_texture_2d_bytes(width, height, VIEWPORT_FORMAT);
-            let count = self.color_textures.len() as u64;
-            snapshot.add_usage(
-                GpuMemoryCategory::ViewportHandoff,
-                GpuMemoryUsage::new(
-                    bytes.saturating_mul(count),
-                    bytes.saturating_mul(count),
-                    bytes.saturating_mul(count),
-                    count,
-                ),
-            );
-        }
         if let Some(image) = self.viewport_gpu_image.as_ref() {
             snapshot.add_allocation(
                 GpuMemoryCategory::PluginOrArtifact,
@@ -197,5 +183,12 @@ impl ViewportRenderer {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[test]
+fn recovery_outcome_requests_redraw_without_presenting_frame() {
+    let outcome = ViewportRenderOutcome::recovery(Some("retry".to_string()), true);
+
+    assert_eq!(outcome.warning.as_deref(), Some("retry"));
+    assert!(outcome.request_redraw);
+    assert!(!outcome.present_frame);
+    assert!(outcome.image.is_none());
+}

@@ -38,8 +38,8 @@ use crate::pipelines::stick::{StickParamsLayout, StickPipeline};
 use crate::pipelines::stroke::StrokePipeline;
 use crate::pipelines::surface::{SurfaceParamsLayout, SurfacePipeline};
 use crate::pipelines::wboit_composite::WboitComposite;
-use crate::postprocess::fxaa::FxaaPass;
 use crate::postprocess::marking::MarkingPass;
+use crate::postprocess::raster_aa::RasterAaPass;
 use crate::postprocess::ssao_compose::SsaoComposePass;
 use crate::render_input::SceneLod;
 use crate::scene_store::{SceneStore, SceneStoreLayout};
@@ -314,13 +314,6 @@ impl RenderState {
 
         report_stage("lighting");
 
-        let fxaa_pass = FxaaPass::new(&ctx);
-
-        let fxaa_bind_group = targets
-            .color_scratch_view
-            .as_ref()
-            .map(|view| fxaa_pass.make_bind_group(&ctx.device, view));
-
         let composite_bind_group =
             composite.make_bind_group(&ctx.device, &targets.accum, &targets.reveal);
 
@@ -403,8 +396,8 @@ impl RenderState {
                     silhouette_bind_group,
                     marking_bind_groups: None,
                     ssao: None,
-                    fxaa_bind_group,
-                    fxaa_overlay_bind_group: None,
+                    aa_bindings: None,
+                    aa_overlay_bindings: None,
                 },
                 composite,
                 silhouette,
@@ -425,8 +418,7 @@ impl RenderState {
                 ssao_enabled: false,
                 ssao_radius_bias: [0.0; 2],
                 ssao_frame_counter: 0,
-                fxaa_pass,
-                fxaa_enabled: false,
+                aa: RasterAaPass::Off,
                 clear_color: wgpu::Color::TRANSPARENT,
             },
 
@@ -452,7 +444,8 @@ impl RenderState {
                 rep_budget_request_cache: HashMap::new(),
                 warned_rep_budget: std::collections::HashSet::new(),
                 warned_ssao_denied: false,
-                warned_fxaa_denied: false,
+                warned_aa_denied: false,
+                handoff: Default::default(),
                 warned_selection_denied: false,
                 warned_silhouette_denied: false,
                 warned_picking_budget_denied: false,

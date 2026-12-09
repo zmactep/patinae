@@ -8,12 +8,12 @@ pub mod behavior;
 pub mod cartoon;
 pub mod dot;
 pub mod ellipsoid;
-pub mod fxaa;
 pub mod line;
 pub mod measurement;
 pub mod mesh;
 pub mod movie;
 pub mod object;
+pub mod raster;
 pub mod renderer;
 pub mod ribbon;
 pub mod shading;
@@ -27,12 +27,12 @@ pub use behavior::{BehaviorSettings, RecentPickLimit};
 pub use cartoon::{CartoonOverrides, CartoonSettings};
 pub use dot::{DotOverrides, DotSettings};
 pub use ellipsoid::{EllipsoidOverrides, EllipsoidSettings};
-pub use fxaa::FxaaSettings;
 pub use line::{LineOverrides, LineSettings};
 pub use measurement::MeasurementSettings;
 pub use mesh::{MeshOverrides, MeshSettings};
 pub use movie::MovieSettings;
 pub use object::{ObjectSettingOverrides, ObjectSettings};
+pub use raster::{RasterAntialias, RasterSettings};
 pub use renderer::RendererSettings;
 pub use ribbon::{RibbonOverrides, RibbonSettings};
 pub use shading::{
@@ -49,7 +49,7 @@ use crate::macros::{FieldDescriptor, SettingDescriptor};
 
 macro_rules! define_settings_from_manifest {
     (
-        global { $( $global_field:ident : $global_ty:ty, )* }
+        global { $( $(#[$global_meta:meta])* $global_field:ident : $global_ty:ty, )* }
         object { $( $object_field:ident : $object_ty:ty => $object_overrides_ty:ty, )* }
     ) => {
         /// Top-level settings container — holds all typed groups.
@@ -58,7 +58,7 @@ macro_rules! define_settings_from_manifest {
         /// groups also live here as the global defaults.
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
         pub struct Settings {
-            $( #[serde(default)] pub $global_field: $global_ty, )*
+            $( $(#[$global_meta])* #[serde(default)] pub $global_field: $global_ty, )*
             $( #[serde(default)] pub $object_field: $object_ty, )*
         }
 

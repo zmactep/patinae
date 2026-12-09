@@ -770,7 +770,7 @@ mod tests {
 
         for (input, expected) in [
             ("set cartoon_smooth_l", "cartoon_smooth_loops"),
-            ("set fxaa_", "fxaa_enabled"),
+            ("set raster_a", "raster_antialias"),
             ("set ssao_", "ssao_enabled"),
             ("set ssao_", "ssao_radius"),
             ("set ssao_", "ssao_intensity"),

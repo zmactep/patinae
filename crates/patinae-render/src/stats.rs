@@ -63,6 +63,7 @@ pub struct FrameStats {
     pub gpu_ssao_ms: f32,
     pub gpu_ssao_blur_ms: f32,
     pub gpu_ssao_compose_ms: f32,
+    /// Elapsed time of the selected raster AA method. The field keeps its original FXAA API name.
     pub gpu_fxaa_ms: f32,
     /// Sum of all GPU passes. Note: not necessarily equal to a wall-clock
     /// "GPU busy" measurement — passes can overlap on tile-based GPUs and
@@ -118,7 +119,7 @@ pub enum Pass {
     Ssao = 8,
     SsaoBlur = 9,
     SsaoCompose = 10,
-    Fxaa = 11,
+    RasterAa = 11,
     Shadow = 12,
     Marking = 13,
     AtlasAo = 14,
@@ -566,7 +567,7 @@ impl FrameStatsCollector {
                     stats.gpu_ssao_ms = pass_ms(16, 17, Pass::Ssao as u32);
                     stats.gpu_ssao_blur_ms = pass_ms(18, 19, Pass::SsaoBlur as u32);
                     stats.gpu_ssao_compose_ms = pass_ms(20, 21, Pass::SsaoCompose as u32);
-                    stats.gpu_fxaa_ms = pass_ms(22, 23, Pass::Fxaa as u32);
+                    stats.gpu_fxaa_ms = pass_ms(22, 23, Pass::RasterAa as u32);
                     stats.gpu_shadow_ms = pass_ms(24, 25, Pass::Shadow as u32);
                     stats.gpu_marking_ms = pass_ms(26, 27, Pass::Marking as u32);
                     stats.gpu_atlas_ao_ms = pass_ms(28, 29, Pass::AtlasAo as u32);

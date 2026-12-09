@@ -6,5 +6,7 @@
 
 pub mod fxaa;
 pub mod marking;
+pub(crate) mod raster_aa;
 pub mod silhouette;
+pub(crate) mod smaa;
 pub mod ssao_compose;

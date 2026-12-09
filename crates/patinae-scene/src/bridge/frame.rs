@@ -40,7 +40,7 @@ pub fn configure_frame_effects(state: &mut RenderState, settings: &Settings, nam
         state.set_skripkin_ao(false, 1, 32, 0.0, 0.0);
         state.set_ssao(ssao.enabled, ssao.radius, ssao.intensity, ssao.bias);
     }
-    state.set_fxaa(settings.fxaa.enabled);
+    state.set_raster_antialias(settings.raster.antialias);
 }
 
 /// Build `patinae_render::FrameUniforms` from the host's `Session`.

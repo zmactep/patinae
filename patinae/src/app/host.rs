@@ -162,3 +162,55 @@ pub(super) fn request_event_loop_quit(
         log::warn!("Failed to quit Slint event loop: {err}");
     }
 }
+
+#[test]
+fn lifecycle_dispatch_quits_event_loop_once() {
+    let messages = [
+        AppMessage::TogglePanel("objects".into()),
+        AppMessage::Quit,
+        AppMessage::Quit,
+    ];
+    let mut calls = 0;
+
+    let quit_requested = dispatch_lifecycle_messages(&messages, || {
+        calls += 1;
+        Ok(())
+    });
+
+    assert!(quit_requested);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn lifecycle_dispatch_ignores_non_quit_messages() {
+    let messages = [AppMessage::TogglePanel("objects".into())];
+    let mut calls = 0;
+
+    let quit_requested = dispatch_lifecycle_messages(&messages, || {
+        calls += 1;
+        Ok(())
+    });
+
+    assert!(!quit_requested);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn request_event_loop_quit_calls_delegate_once() {
+    let mut calls = 0;
+
+    request_event_loop_quit(|| {
+        calls += 1;
+        Ok(())
+    });
+
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn standard_panel_preset_only_applies_when_empty_scene_becomes_active() {
+    assert!(should_apply_standard_panel_preset(true, false));
+    assert!(!should_apply_standard_panel_preset(true, true));
+    assert!(!should_apply_standard_panel_preset(false, false));
+    assert!(!should_apply_standard_panel_preset(false, true));
+}

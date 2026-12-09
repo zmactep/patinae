@@ -178,13 +178,12 @@ impl RenderState {
         })
     }
 
-    pub(super) fn refresh_fxaa_bind_group(&mut self) {
-        self.screen.bindings.fxaa_bind_group =
-            self.targets.color_scratch_view.as_ref().map(|view| {
-                self.screen
-                    .fxaa_pass
-                    .make_bind_group(&self.ctx.device, view)
-            });
+    pub(super) fn refresh_aa_bindings(&mut self) {
+        self.screen.bindings.aa_bindings = self.screen.aa.bindings(
+            &self.ctx.device,
+            &self.targets,
+            self.targets.color_scratch_view.as_ref(),
+        );
     }
 
     pub(super) fn refresh_overlay_bind_groups(&mut self) {
@@ -196,15 +195,11 @@ impl RenderState {
             _ => None,
         };
 
-        self.screen.bindings.fxaa_overlay_bind_group =
-            match self.targets.overlay_color_scratch.as_ref() {
-                Some(view) => Some(
-                    self.screen
-                        .fxaa_pass
-                        .make_bind_group(&self.ctx.device, view),
-                ),
-                None => None,
-            };
+        self.screen.bindings.aa_overlay_bindings = self.screen.aa.bindings(
+            &self.ctx.device,
+            &self.targets,
+            self.targets.overlay_color_scratch.as_ref(),
+        );
 
         self.refresh_marking_resources();
     }
@@ -327,33 +322,38 @@ impl RenderState {
         silhouette.record(encoder, target, silhouette_bg, silhouette_ts);
     }
 
-    pub(super) fn record_fxaa(
+    pub(super) fn record_raster_aa(
         &self,
         frame: &RenderFrame<'_>,
         encoder: &mut wgpu::CommandEncoder,
         use_overlay_source: bool,
     ) {
-        if !self.screen.fxaa_enabled {
+        if !self.screen.aa.mode().enabled() {
             return;
         }
         let bg = if use_overlay_source {
             frame
                 .bindings
-                .fxaa_overlay_bind_group
+                .aa_overlay_bindings
                 .as_ref()
-                .or(frame.bindings.fxaa_bind_group.as_ref())
+                .or(frame.bindings.aa_bindings.as_ref())
         } else {
-            frame.bindings.fxaa_bind_group.as_ref()
+            frame.bindings.aa_bindings.as_ref()
         };
         let Some(bg) = bg else {
             return;
         };
         #[cfg(feature = "stats")]
-        let fxaa_ts = self.stats.render_pass_timestamp_writes(StatsPass::Fxaa);
+        let aa_ts = self.stats.render_pass_timestamp_writes(StatsPass::RasterAa);
         #[cfg(not(feature = "stats"))]
-        let fxaa_ts = None;
-        self.screen
-            .fxaa_pass
-            .record(frame.output, encoder, bg, frame.background, fxaa_ts);
+        let aa_ts = None;
+        self.screen.aa.record(
+            frame.targets,
+            frame.output,
+            encoder,
+            bg,
+            frame.background,
+            aa_ts,
+        );
     }
 }

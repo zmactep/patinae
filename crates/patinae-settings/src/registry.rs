@@ -39,6 +39,16 @@ pub fn descriptor_count() -> usize {
     DESCRIPTORS.len()
 }
 
+/// A retired boolean name whose values select modes in its owning enum.
+pub struct LegacyBoolAlias {
+    pub name: &'static str,
+    pub canonical: &'static str,
+    /// Canonical enum values for false and true, respectively.
+    pub values: [i32; 2],
+}
+
+pub const LEGACY_BOOL_ALIASES: &[LegacyBoolAlias] = &[crate::groups::raster::LEGACY_FXAA];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,7 +207,7 @@ mod tests {
 
         for (name, value) in [
             ("cartoon_smooth_loops", SettingValue::Bool(true)),
-            ("fxaa_enabled", SettingValue::Bool(false)),
+            ("raster_antialias", SettingValue::Int(2)),
             ("ssao_enabled", SettingValue::Bool(true)),
             ("ssao_radius", SettingValue::Float(1.5)),
             ("ssao_intensity", SettingValue::Float(2.0)),

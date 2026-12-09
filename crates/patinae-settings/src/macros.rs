@@ -497,7 +497,7 @@ macro_rules! __patinae_settings_root_manifest {
                 renderer: RendererSettings,
                 behavior: BehaviorSettings,
                 ssao: SsaoSettings,
-                fxaa: FxaaSettings,
+                #[serde(alias = "fxaa")] raster: RasterSettings,
                 measurement: MeasurementSettings,
             }
             object {

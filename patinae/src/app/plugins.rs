@@ -128,3 +128,28 @@ pub(super) struct Plugins {
     pub(super) setting_names_cache: Vec<&'static str>,
     pub(super) last_plugin_sync_key: Option<u64>,
 }
+
+#[cfg(test)]
+use patinae_mol::{Atom, Element};
+
+#[test]
+fn plugin_scene_generation_tracks_recent_atom_mutations() {
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    let before = app.plugin_scene_generation();
+    let hit = atom_hit(0);
+    let path = canonical_atom_path_for_hit(
+        &hit,
+        app.kernel
+            .session
+            .registry
+            .get_molecule("mol")
+            .unwrap()
+            .molecule(),
+    )
+    .unwrap();
+    let limit = app.kernel.session.settings.behavior.recent_pick_limit();
+
+    app.kernel.session.recent_atoms.insert(path, limit);
+
+    assert_ne!(app.plugin_scene_generation(), before);
+}

@@ -41,7 +41,7 @@ impl RenderState {
             self.screen.selection_overlay_enabled = false;
             self.screen.selection_dots_enabled = true;
             self.screen.bindings.marking_bind_groups = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
+            self.screen.bindings.aa_overlay_bindings = None;
             self.targets.clear_marking_targets();
             if !was_enabled {
                 self.screen.atom_markers_rebuild_all = true;
@@ -61,7 +61,7 @@ impl RenderState {
             }
             self.screen.selection_overlay_enabled = false;
             self.screen.bindings.marking_bind_groups = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
+            self.screen.bindings.aa_overlay_bindings = None;
             self.targets.clear_marking_targets();
             return;
         }
@@ -75,7 +75,7 @@ impl RenderState {
         if self.screen.selection_overlay_enabled == enabled {
             if !enabled {
                 self.screen.bindings.marking_bind_groups = None;
-                self.screen.bindings.fxaa_overlay_bind_group = None;
+                self.screen.bindings.aa_overlay_bindings = None;
                 self.targets.clear_marking_targets();
                 self.screen.marking_bindings_dirty = true;
                 self.screen.marking_params_dirty = true;
@@ -86,7 +86,7 @@ impl RenderState {
         self.screen.selection_overlay_enabled = enabled;
         if !enabled {
             self.screen.bindings.marking_bind_groups = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
+            self.screen.bindings.aa_overlay_bindings = None;
             self.targets.clear_marking_targets();
             self.screen.marking_bindings_dirty = true;
             self.screen.marking_params_dirty = true;
@@ -130,37 +130,88 @@ impl RenderState {
         });
     }
 
-    /// Enable / disable FXAA. When enabled every render pass routes to
-    /// `targets.color_scratch_view` and a final fragment-shader pass
-    /// reads it + writes to the host `target` with Lottes-style edge
-    /// blending. Off by default.
-    pub fn set_fxaa(&mut self, enabled: bool) {
-        if enabled && !self.memory.policy.postprocess.fxaa_enabled {
-            if !self.memory.warned_fxaa_denied {
-                let message = format!(
-                    "FXAA disabled by render memory profile {}.",
-                    self.memory.policy.profile
-                );
-                log::warn!("{message}");
-                self.memory.pending_warnings.push(message);
-                self.memory.warned_fxaa_denied = true;
+    /// Configure screen-space AA for both the viewport and raster captures.
+    pub fn set_raster_antialias(&mut self, requested: crate::RasterAntialias) {
+        use patinae_settings::SettingEnum;
+        let mode = self.apply_raster_antialias(requested, 0);
+        if mode != requested && !self.memory.warned_aa_denied {
+            let reason = if self.memory.policy.postprocess.raster_antialias {
+                "GPU memory budget"
+            } else {
+                "render memory profile"
+            };
+            let message = format!(
+                "The {reason} limits raster_antialias to {} (requested {}).",
+                mode.name(),
+                requested.name()
+            );
+            log::warn!("{message}");
+            self.memory.pending_warnings.push(message);
+        }
+        self.memory.warned_aa_denied = mode != requested;
+    }
+
+    /// Fit AA alongside resident and pending allocations, then update its resources if needed.
+    pub(super) fn apply_raster_antialias(
+        &mut self,
+        requested: crate::RasterAntialias,
+        pending_bytes: u64,
+    ) -> crate::RasterAntialias {
+        use crate::postprocess::raster_aa::RasterAaPass;
+        use crate::RasterAntialias;
+        let current = self.screen.aa.mode();
+        let mode = if !self.memory.policy.postprocess.raster_antialias {
+            RasterAntialias::Off
+        } else if let Some(budget) = self
+            .memory
+            .policy
+            .budget_bytes
+            .filter(|_| requested.enabled())
+        {
+            let frame_bytes = self.targets.pending_aa_frame_bytes(
+                self.wants_selection_overlay(),
+                self.screen.silhouette_params.is_some(),
+            );
+            let viewport_bytes = self
+                .memory_snapshot()
+                .total_capacity_bytes()
+                .saturating_sub(self.capture.resident_bytes())
+                .saturating_add(pending_bytes)
+                .saturating_add(frame_bytes);
+            self.reserve_viewport_bytes(viewport_bytes);
+            self.screen
+                .aa
+                .fitting_mode(requested, &self.targets, budget, viewport_bytes)
+        } else {
+            requested
+        };
+        if mode == RasterAntialias::Off {
+            self.targets.clear_overlay_color_scratch();
+            if !self.wants_selection_overlay()
+                && (!self.memory.policy.frame_targets.color_scratch_eager || requested.enabled())
+            {
+                self.targets.clear_color_scratch();
+                self.screen.bindings.marking_bind_groups = None;
             }
-            self.screen.fxaa_enabled = false;
-            self.screen.bindings.fxaa_bind_group = None;
-            self.screen.bindings.fxaa_overlay_bind_group = None;
-            return;
         }
-        if enabled == self.screen.fxaa_enabled {
-            return;
+        let ready = (!mode.enabled() || self.screen.bindings.aa_bindings.is_some())
+            && (mode != RasterAntialias::Smaa || self.targets.smaa.is_some());
+        if current == mode && ready {
+            return current;
         }
+        if current != mode {
+            self.discard_capture_targets();
+            self.screen.aa = RasterAaPass::new(&self.ctx, mode);
+        }
+        self.targets.prepare_raster_aa(&self.ctx.device, mode);
+        self.refresh_aa_bindings();
+        self.refresh_overlay_bind_groups();
+        mode
+    }
 
-        self.discard_capture_targets();
-        self.screen.fxaa_enabled = enabled;
-
-        if enabled {
-            self.targets.ensure_color_scratch(&self.ctx.device);
-            self.refresh_fxaa_bind_group();
-        }
+    /// Select FXAA or disable screen-space AA.
+    pub fn set_fxaa(&mut self, enabled: bool) {
+        self.set_raster_antialias(crate::RasterAntialias::from_fxaa_enabled(enabled));
     }
 
     /// Set the output background for compositing the premultiplied scene.
@@ -213,6 +264,11 @@ impl RenderState {
         self.screen.ssao_radius_bias = [radius, bias];
 
         if enabled {
+            if self.targets.ssao_view.is_none() && self.memory.policy.budget_bytes.is_some() {
+                let bytes =
+                    crate::FrameTargets::ssao_bytes(self.targets.width, self.targets.height);
+                self.apply_raster_antialias(self.screen.aa.mode(), bytes);
+            }
             if self.targets.ensure_ssao_targets(&self.ctx.device)
                 || self.screen.bindings.ssao.is_none()
             {
@@ -232,6 +288,9 @@ impl RenderState {
                     _pad2: 0.0,
                 }),
             );
+        } else if !self.memory.policy.frame_targets.ssao_eager && self.targets.ssao_view.is_some() {
+            self.targets.clear_ssao_targets();
+            self.refresh_ssao_bind_groups();
         }
     }
 
@@ -359,4 +418,73 @@ impl RenderState {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires a real GPU"]
+fn gpu_raster_aa_refits_when_frame_effects_change() {
+    use crate::{PickingMode, RasterAntialias, RenderConfig, RenderMemoryPolicy};
+
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: crate::required_device_limits(&adapter.limits()).unwrap(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut state = RenderState::with_config(
+        device.into(),
+        queue.into(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        (256, 256),
+        RenderConfig {
+            picking: PickingMode::Disabled,
+            selection_overlay: false,
+            memory: RenderMemoryPolicy::balanced(),
+        },
+    );
+
+    for (requested, fallback) in [
+        (RasterAntialias::Smaa, RasterAntialias::Fxaa),
+        (RasterAntialias::Fxaa, RasterAntialias::Off),
+    ] {
+        state.set_raster_antialias(fallback);
+        state.set_ssao(true, 1.0, 1.0, 0.1);
+        let budget = state.memory_snapshot().total_capacity_bytes();
+        state.memory.policy.budget_bytes = Some(budget);
+
+        state.set_ssao(false, 1.0, 1.0, 0.1);
+        state.set_raster_antialias(requested);
+        assert_eq!(state.screen.aa.mode(), requested);
+        state.set_ssao(true, 1.0, 1.0, 0.1);
+        assert_eq!(state.memory_snapshot().total_capacity_bytes(), budget);
+        state.set_raster_antialias(requested);
+        assert_eq!(state.screen.aa.mode(), fallback);
+        assert_eq!(state.memory_snapshot().total_capacity_bytes(), budget);
+        assert_eq!(state.take_memory_warnings().len(), 1);
+        state.set_raster_antialias(requested);
+        assert!(state.take_memory_warnings().is_empty());
+
+        state.set_ssao(false, 1.0, 1.0, 0.1);
+        state.set_raster_antialias(requested);
+        assert_eq!(state.screen.aa.mode(), requested);
+    }
+
+    // Measure a complete silhouette frame, then request the same attachments
+    // on a fresh viewport with SMAA already active.
+    state.memory.policy.budget_bytes = None;
+    state.set_silhouette(true, 1.0, [0.0, 0.0, 0.0, 1.0]);
+    state.set_raster_antialias(RasterAntialias::Fxaa);
+    state.resize((256, 256));
+    let budget = state.memory_snapshot().total_capacity_bytes();
+    state.set_silhouette(false, 1.0, [0.0, 0.0, 0.0, 1.0]);
+    state.resize((256, 256));
+    state.memory.policy.budget_bytes = Some(budget);
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.screen.aa.mode(), RasterAntialias::Smaa);
+    state.set_silhouette(true, 1.0, [0.0, 0.0, 0.0, 1.0]);
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.screen.aa.mode(), RasterAntialias::Fxaa);
+    state.resize((256, 256));
+    assert_eq!(state.memory_snapshot().total_capacity_bytes(), budget);
 }

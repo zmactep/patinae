@@ -464,6 +464,8 @@ impl Command for SetCommand {
 
         let selection = args.str_arg(2, "selection");
 
+        let value_str =
+            setting.translate_legacy_input(args.str_arg(0, "name"), value_str, ctx.viewer)?;
         self.execute_setting(ctx, args, setting, value_str, selection)
     }
 }
@@ -1847,5 +1849,66 @@ mod tests {
         )
         .unwrap();
         assert!(chain_session.recent_atoms.is_empty());
+    }
+}
+
+#[test]
+fn raster_antialias_commands_translate_legacy_booleans_and_report_the_mode() {
+    use patinae_settings::{RasterAntialias::*, SettingEnum};
+    let mut executor = crate::CommandExecutor::new();
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: (1, 1),
+        needs_redraw: &mut false,
+    };
+    for (command, mode) in [
+        ("get raster_antialias", Smaa),
+        ("set raster_antialias, fxaa", Fxaa),
+        ("set raster_antialias, smaa", Smaa),
+        ("get fxaa_enabled", Smaa),
+        ("set fxaa_enabled", Off),
+        ("set fxaa_enabled, off", Off),
+        ("get raster_antialias", Off),
+        ("set fxaa_enabled, on", Fxaa),
+        ("set fxaa_enabled", Off),
+        ("unset fxaa_enabled", Smaa),
+        ("set raster_antialias, off", Off),
+        ("unset raster_antialias", Smaa),
+    ] {
+        let output = executor
+            .do_with_options(&mut viewer, command, false)
+            .unwrap();
+        assert_eq!(viewer.settings().raster.antialias, mode, "{command}");
+        let warnings: Vec<_> = output
+            .messages
+            .iter()
+            .filter(|m| m.kind == crate::MessageKind::Warning)
+            .map(|m| m.text.as_str())
+            .collect();
+        if command.contains("fxaa_enabled") {
+            assert_eq!(
+                warnings,
+                ["'fxaa_enabled' is deprecated, use 'raster_antialias' instead"]
+            );
+        } else {
+            assert!(warnings.is_empty());
+        }
+        if command.starts_with("get ") {
+            let expected = format!(" raster_antialias = {} ({})", mode.to_i32(), mode.name());
+            assert!(
+                output.messages.iter().any(|m| m.text == expected),
+                "{command}"
+            );
+        }
+    }
+    for invalid in [
+        "set raster_antialias, on",
+        "set raster_antialias, 3",
+        "set fxaa_enabled, smaa",
+    ] {
+        assert!(executor
+            .do_with_options(&mut viewer, invalid, false)
+            .is_err());
     }
 }

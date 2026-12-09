@@ -156,3 +156,12 @@ pub(super) fn bvh_shape_for(triangle_count: u32) -> Result<BvhShape, String> {
         node_count,
     })
 }
+
+#[test]
+fn bvh_shape_pads_leaves_to_power_of_two() {
+    let shape = bvh_shape_for(9).expect("shape");
+
+    assert_eq!(shape.leaf_slots, 4);
+    assert_eq!(shape.leaf_start, 3);
+    assert_eq!(shape.node_count, 7);
+}

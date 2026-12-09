@@ -75,6 +75,7 @@ pub const RAY_BUFFER_TO_TEXTURE_WGSL: &str =
 pub const SSAO_WGSL: &str = include_str!("shaders/compute/ssao.wgsl");
 pub const SSAO_BLUR_WGSL: &str = include_str!("shaders/compute/ssao_blur.wgsl");
 pub const SSAO_COMPOSE_WGSL: &str = include_str!("shaders/postprocess/ssao_compose.wgsl");
+pub const SMAA_WGSL: &str = include_str!("shaders/postprocess/smaa.wgsl");
 pub const FXAA_WGSL: &str = include_str!("shaders/postprocess/fxaa.wgsl");
 pub const MARKING_MASK_WGSL: &str = include_str!("shaders/postprocess/marking.wgsl");
 pub const MARKING_COMPOSITE_WGSL: &str = include_str!("shaders/postprocess/marking_composite.wgsl");
@@ -272,6 +273,7 @@ mod tests {
             ("patinae.ssao_blur", SSAO_BLUR_WGSL),
             ("patinae.ssao_compose", SSAO_COMPOSE_WGSL),
             ("patinae.fxaa", FXAA_WGSL),
+            ("patinae.smaa", SMAA_WGSL),
             ("patinae.marking_mask", MARKING_MASK_WGSL),
             ("patinae.marking_composite", MARKING_COMPOSITE_WGSL),
             ("patinae.selection_dots", SELECTION_DOTS_WGSL),

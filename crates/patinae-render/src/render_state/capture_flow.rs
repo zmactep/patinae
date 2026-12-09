@@ -6,20 +6,18 @@ use std::sync::Weak;
 use super::state::{FrameBindings, FramePurpose, RenderFrame, RenderState};
 use crate::capture::{CaptureError, TextureReadback};
 use crate::context::FrameResources;
-use crate::frame::{
-    FrameTargets, ACCUM_FORMAT, DEPTH_FORMAT, PICKING_FORMAT, REVEAL_FORMAT, SSAO_FORMAT,
-};
+use crate::frame::{FrameTargets, SmaaTargets, ACCUM_FORMAT, DEPTH_FORMAT, REVEAL_FORMAT};
 use crate::memory::{
     buffer_usage, estimate_texture_2d_bytes, FrameTargetPolicy, GpuMemoryCategory, GpuMemoryLedger,
 };
-use crate::FrameUniforms;
+use crate::{FrameUniforms, RasterAntialias};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CaptureLayout {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-    fxaa: bool,
+    aa: RasterAntialias,
     ssao: bool,
     silhouette: bool,
 }
@@ -33,14 +31,17 @@ impl CaptureLayout {
         let bytes = |format| estimate_texture_2d_bytes(self.width, self.height, format);
         let mut total =
             self.color_bytes() + bytes(ACCUM_FORMAT) + bytes(REVEAL_FORMAT) + bytes(DEPTH_FORMAT);
-        if self.fxaa {
+        if self.aa.enabled() {
             total += self.color_bytes();
         }
+        if self.aa == RasterAntialias::Smaa {
+            total += SmaaTargets::usage(self.width, self.height).capacity_bytes;
+        }
         if self.ssao {
-            total += 2 * bytes(SSAO_FORMAT);
+            total += FrameTargets::ssao_bytes(self.width, self.height);
         }
         if self.silhouette {
-            total += bytes(PICKING_FORMAT) + bytes(DEPTH_FORMAT);
+            total += FrameTargets::overlay_id_bytes(self.width, self.height);
         }
         total
     }
@@ -59,11 +60,12 @@ impl CaptureLayout {
             self.format,
             FrameTargetPolicy {
                 ssao_eager: self.ssao,
-                color_scratch_eager: self.fxaa,
+                color_scratch_eager: self.aa.enabled(),
                 ..state.memory.policy.frame_targets
             },
             state.memory.policy.picking.scale,
         );
+        frame.prepare_raster_aa(device, self.aa);
         let silhouette_bind_group = if self.silhouette {
             frame.ensure_overlay_id_targets(device);
             state
@@ -104,11 +106,12 @@ impl CaptureLayout {
             ),
             silhouette_bind_group,
             marking_bind_groups: None,
-            fxaa_bind_group: frame
-                .color_scratch_view
-                .as_ref()
-                .map(|view| state.screen.fxaa_pass.make_bind_group(device, view)),
-            fxaa_overlay_bind_group: None,
+            aa_bindings: state.screen.aa.bindings(
+                device,
+                &frame,
+                frame.color_scratch_view.as_ref(),
+            ),
+            aa_overlay_bindings: None,
             ssao: state.ssao_bindings(&frame, &uniforms.buffer),
         };
         CaptureTargets {
@@ -220,13 +223,10 @@ impl RenderState {
             width,
             height,
             format: self.ctx.color_format,
-            fxaa: self.screen.fxaa_enabled,
+            aa: self.screen.aa.mode(),
             ssao: self.screen.ssao_enabled,
             silhouette: self.screen.silhouette_params.is_some(),
         };
-        if layout.silhouette {
-            self.ensure_id_pass();
-        }
         // The previous export is already fenced by map completion. Drop an obsolete
         // set before allocation and include a matching set exactly once in the budget.
         if self
@@ -255,6 +255,9 @@ impl RenderState {
             }
         }
 
+        if layout.silhouette {
+            self.ensure_id_pass();
+        }
         if self.capture.targets.is_none() {
             self.capture.targets = Some(layout.allocate(self));
         }
@@ -315,13 +318,13 @@ mod tests {
             width: 65,
             height: 3,
             format: wgpu::TextureFormat::Bgra8Unorm,
-            fxaa: false,
+            aa: RasterAntialias::Off,
             ssao: false,
             silhouette: false,
         };
         let pixels = 65 * 3;
         assert_eq!(layout.texture_bytes(), pixels * (4 + 8 + 2 + 4));
-        layout.fxaa = true;
+        layout.aa = RasterAntialias::Fxaa;
         layout.ssao = true;
         layout.silhouette = true;
         assert_eq!(layout.texture_bytes(), pixels * (18 + 4 + 8 + 12));
@@ -354,7 +357,7 @@ mod tests {
             width,
             height,
             format: state.ctx.color_format,
-            fxaa: true,
+            aa: RasterAntialias::Fxaa,
             ssao: true,
             silhouette: true,
         };
@@ -390,4 +393,102 @@ mod tests {
         state.reserve_viewport_bytes(peak);
         assert_eq!(state.memory_snapshot().total_capacity_bytes(), live);
     }
+}
+
+#[test]
+#[ignore = "requires a real GPU"]
+fn gpu_changing_raster_aa_releases_maps_and_checks_capture_peak_before_allocating() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: crate::required_device_limits(&adapter.limits()).unwrap(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut state = RenderState::new(
+        device.into(),
+        queue.into(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        (32, 24),
+    );
+    for (mode, size) in [
+        (RasterAntialias::Off, (45, 36)),
+        (RasterAntialias::Smaa, (65, 73)),
+        (RasterAntialias::Fxaa, (77, 51)),
+    ] {
+        state.memory.policy.budget_bytes = None;
+        state.set_raster_antialias(mode);
+        assert!(
+            state.capture.targets.is_none(),
+            "mode change evicts the previous export"
+        );
+        assert_eq!(state.targets.smaa.is_some(), mode == RasterAntialias::Smaa);
+        state.resize((36, 30));
+        assert_eq!(state.targets.smaa.is_some(), mode == RasterAntialias::Smaa);
+        let live = state.memory_snapshot().total_capacity_bytes();
+        let (w, h) = size;
+        let pixels = u64::from(w * h);
+        let aa_bpp = match mode {
+            RasterAntialias::Off => 0,
+            RasterAntialias::Fxaa => 4,
+            RasterAntialias::Smaa => 10,
+        };
+        let peak = live
+            + pixels * (18 + aa_bpp)
+            + FrameUniforms::SIZE
+            + TextureReadback::layout(w, h).unwrap().1;
+        state.memory.policy.budget_bytes = Some(peak - 1);
+        assert!(state
+            .submit_capture(size, state.uniforms, wgpu::Color::TRANSPARENT)
+            .unwrap_err()
+            .to_string()
+            .contains("render budget"));
+        assert!(state.capture.targets.is_none());
+        assert_eq!(state.memory_snapshot().total_capacity_bytes(), live);
+        state.memory.policy.budget_bytes = Some(peak);
+        let result = state
+            .submit_capture(size, state.uniforms, wgpu::Color::TRANSPARENT)
+            .unwrap();
+        assert_eq!(state.memory_snapshot().total_capacity_bytes(), peak);
+        drop(result);
+    }
+    state.discard_capture_targets();
+    let live_fxaa = state.memory_snapshot().total_capacity_bytes();
+    let peak = live_fxaa + 36 * 30 * 6 + 160 * 80 * 2 + 64 * 16;
+    state.memory.policy.budget_bytes = Some(peak - 1);
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.screen.aa.mode(), RasterAntialias::Fxaa);
+    assert_eq!(state.memory_snapshot().total_capacity_bytes(), live_fxaa);
+    state.memory.policy.budget_bytes = Some(peak);
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.memory_snapshot().total_capacity_bytes(), peak);
+    // Resize with a live PNG cache and the same method. Its old maps must be
+    // evicted before the viewport is admitted against the tightened budget.
+    state.memory.policy.budget_bytes = None;
+    drop(
+        state
+            .submit_capture((80, 60), state.uniforms, wgpu::Color::TRANSPARENT)
+            .unwrap(),
+    );
+    assert!(state.capture.targets.is_some());
+    state.memory.policy.budget_bytes = Some(peak);
+    state.resize((36, 30));
+    assert!(state.capture.targets.is_none());
+    assert_eq!(state.screen.aa.mode(), RasterAntialias::Smaa);
+    assert_eq!(state.memory_snapshot().total_capacity_bytes(), peak);
+    state.resize((360, 300));
+    assert_ne!(state.screen.aa.mode(), RasterAntialias::Smaa);
+    assert!(state.targets.smaa.is_none());
+    state.set_raster_antialias(RasterAntialias::Off);
+    state.take_memory_warnings();
+    state.memory.policy = crate::RenderMemoryPolicy::lite();
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.screen.aa.mode(), RasterAntialias::Off);
+    assert!(state.targets.smaa.is_none());
+    state.resize((64, 64));
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.take_memory_warnings().len(), 1);
+    state.set_raster_antialias(RasterAntialias::Off);
+    state.set_raster_antialias(RasterAntialias::Smaa);
+    assert_eq!(state.take_memory_warnings().len(), 1);
 }

@@ -357,3 +357,305 @@ pub(super) struct Interaction {
     pub(super) cursor_pos: Cell<(f32, f32)>,
     pub(super) cursor_known: Cell<bool>,
 }
+
+#[cfg(test)]
+use patinae_mol::{Atom, AtomIndex, Element, ObjectMolecule};
+
+#[cfg(test)]
+use lin_alg::f32::Vec3;
+
+#[cfg(test)]
+use patinae_scene::{KeyCode, Modifiers, MoleculeObject, ObjectType, PickHit};
+
+#[cfg(test)]
+fn drain_command_messages(app: &mut App) -> Vec<(String, bool)> {
+    app.kernel
+        .bus
+        .drain_outbox()
+        .into_iter()
+        .filter_map(|message| match message {
+            AppMessage::ExecuteCommand { command, silent } => Some((command, silent)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn drain_commands(app: &mut App) -> Vec<String> {
+    drain_command_messages(app)
+        .into_iter()
+        .map(|(command, _)| command)
+        .collect()
+}
+
+#[cfg(test)]
+fn drain_warnings(app: &mut App) -> Vec<String> {
+    app.kernel
+        .bus
+        .drain_outbox()
+        .into_iter()
+        .filter_map(|message| match message {
+            AppMessage::PrintWarning(message) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn modified_atom_hit_queues_pick_then_unpick_without_named_selection() {
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    let hit = atom_hit(0);
+    let path = canonical_atom_path_for_hit(
+        &hit,
+        app.kernel
+            .session
+            .registry
+            .get_molecule("mol")
+            .unwrap()
+            .molecule(),
+    )
+    .unwrap();
+
+    app.apply_pick_result(Some(&hit), true);
+    assert_eq!(
+        drain_command_messages(&mut app),
+        [(format!("pick {}", quote_command_arg(&path)), false)]
+    );
+    let limit = app.kernel.session.settings.behavior.recent_pick_limit();
+    app.kernel.session.recent_atoms.insert(path.clone(), limit);
+    app.apply_pick_result(Some(&hit), true);
+
+    assert!(!app.kernel.session.selections.contains("sele"));
+    assert_eq!(
+        drain_command_messages(&mut app),
+        [(format!("unpick {}", quote_command_arg(&path)), false)]
+    );
+}
+
+#[test]
+fn modified_atom_hit_quotes_a_reserved_model_name_via_the_slash_path() {
+    let mut app = App::new();
+    let mut molecule = ObjectMolecule::new("of");
+    molecule.add_atom(Atom::new("CA", Element::Carbon));
+    app.kernel
+        .session
+        .registry
+        .add(MoleculeObject::from_raw(molecule));
+    let hit = PickHit {
+        instance: None,
+        object_name: "of".to_string(),
+        object_type: ObjectType::Molecule,
+        atom_index: Some(AtomIndex::from(0usize)),
+        position: Vec3::new(0.0, 0.0, 0.0),
+        distance: 1.0,
+    };
+    let path = canonical_atom_path_for_hit(
+        &hit,
+        app.kernel
+            .session
+            .registry
+            .get_molecule("of")
+            .unwrap()
+            .molecule(),
+    )
+    .unwrap();
+
+    app.apply_pick_result(Some(&hit), true);
+
+    assert_eq!(
+        drain_command_messages(&mut app),
+        [(format!("pick {}", quote_command_arg(&path)), false)]
+    );
+}
+
+#[test]
+fn modified_miss_is_no_op_and_ordinary_click_semantics_remain() {
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    app.apply_pick_result(Some(&atom_hit(0)), true);
+    assert!(drain_commands(&mut app)[0].starts_with("pick \"/mol/"));
+
+    app.apply_pick_result(None, true);
+    assert!(app.kernel.session.recent_atoms.is_empty());
+    assert!(drain_commands(&mut app).is_empty());
+
+    app.apply_pick_result(Some(&atom_hit(0)), false);
+    assert_eq!(
+        drain_commands(&mut app),
+        ["select sele, model mol and chain \"\" and resi 0"]
+    );
+
+    app.kernel.session.selections.define("sele", "model mol");
+    app.apply_pick_result(None, false);
+    assert_eq!(drain_commands(&mut app), ["deselect sele"]);
+}
+
+#[test]
+fn modified_pick_is_always_atomic_regardless_of_mouse_selection_mode() {
+    let atoms = ["CA", "CB"].map(|name| Atom::new(name, Element::Carbon));
+    let mut app = app_with_atoms(atoms);
+    app.kernel.session.settings.ui.mouse_selection_mode = MouseSelectionMode::Objects;
+
+    app.apply_pick_result(Some(&atom_hit(1)), true);
+
+    assert!(drain_commands(&mut app)[0].starts_with("pick \"/mol/"));
+}
+
+#[test]
+fn stationary_modifier_transitions_reexpand_cached_hover_hit() {
+    let mut app = app_with_atoms([
+        Atom::new("CA", Element::Carbon),
+        Atom::new("CB", Element::Carbon),
+    ]);
+    app.apply_hover_result(Some(atom_hit(0)));
+    assert_eq!(
+        app.kernel
+            .session
+            .hover_target
+            .as_ref()
+            .unwrap()
+            .selection
+            .count(),
+        2
+    );
+
+    app.kernel
+        .viewport
+        .input
+        .handle_modifiers(Modifiers::CONTROL);
+    app.refresh_cached_hover_mode();
+    assert_eq!(
+        app.kernel
+            .session
+            .hover_target
+            .as_ref()
+            .unwrap()
+            .selection
+            .count(),
+        1
+    );
+
+    app.kernel.viewport.input.handle_modifiers(Modifiers::EMPTY);
+    app.refresh_cached_hover_mode();
+    assert_eq!(
+        app.kernel
+            .session
+            .hover_target
+            .as_ref()
+            .unwrap()
+            .selection
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn modified_non_atom_hit_warns_without_queuing_a_command() {
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    let mut hit = atom_hit(0);
+    hit.atom_index = None;
+
+    app.apply_pick_result(Some(&hit), true);
+
+    assert_eq!(drain_warnings(&mut app).len(), 1);
+    assert!(drain_commands(&mut app).is_empty());
+}
+
+#[test]
+fn viewport_size_scales_actual_slint_bounds() {
+    assert_eq!(viewport_size_from_parts(752.0, 500.0, 1.0), (752, 500));
+    assert_eq!(viewport_size_from_parts(752.0, 500.0, 1.5), (1128, 750));
+    assert_eq!(viewport_size_from_parts(752.0, 500.0, 2.0), (1504, 1000));
+}
+
+#[test]
+fn viewport_size_clamps_to_one_physical_pixel() {
+    assert_eq!(viewport_size_from_parts(0.0, -10.0, 2.0), (1, 1));
+}
+
+#[cfg(test)]
+fn platform_modifiers() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        (false, true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (true, false)
+    }
+}
+
+#[test]
+fn normalizes_common_platform_shortcuts() {
+    let (ctrl, super_key) = platform_modifiers();
+
+    for (key, text) in [
+        (KeyCode::KeyA, "a"),
+        (KeyCode::KeyC, "c"),
+        (KeyCode::KeyL, "l"),
+        (KeyCode::KeyV, "v"),
+        (KeyCode::KeyX, "x"),
+        (KeyCode::KeyZ, "z"),
+        (KeyCode::KeyU, "u"),
+    ] {
+        assert_eq!(
+            normalized_slint_shortcut_text(key, false, ctrl, false, super_key),
+            Some(text)
+        );
+    }
+}
+
+#[test]
+fn normalizes_shifted_printable_shortcuts() {
+    let (ctrl, super_key) = platform_modifiers();
+
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::KeyZ, true, ctrl, false, super_key),
+        Some("Z")
+    );
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::Digit1, true, ctrl, false, super_key),
+        Some("!")
+    );
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::Slash, true, ctrl, false, super_key),
+        Some("?")
+    );
+}
+
+#[test]
+fn skips_shortcuts_without_platform_modifier() {
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::KeyA, false, false, false, false),
+        None
+    );
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::KeyA, false, true, false, false),
+        None
+    );
+
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::KeyA, false, false, false, true),
+        None
+    );
+}
+
+#[test]
+fn skips_alt_and_non_printable_shortcuts() {
+    let (ctrl, super_key) = platform_modifiers();
+
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::KeyA, false, ctrl, true, super_key),
+        None
+    );
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::Escape, false, ctrl, false, super_key),
+        None
+    );
+    assert_eq!(
+        normalized_slint_shortcut_text(KeyCode::F1, false, ctrl, false, super_key),
+        None
+    );
+}

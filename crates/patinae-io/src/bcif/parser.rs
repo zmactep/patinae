@@ -541,7 +541,7 @@ fn parse_entry(category: &BcifCategory, title: &mut String) -> IoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bcif::test_support::{
+    use crate::bcif::types::{
         atom_row, atom_site_block, bcif_file, encode_bcif_file, int_column, string_column,
     };
     use std::collections::HashMap;

@@ -140,8 +140,8 @@ pub struct OverlayPolicy {
 pub struct PostprocessPolicy {
     /// Whether SSAO may allocate and run.
     pub ssao_enabled: bool,
-    /// Whether FXAA may allocate and run.
-    pub fxaa_enabled: bool,
+    /// Whether screen-space antialiasing may allocate and run.
+    pub raster_antialias: bool,
 }
 
 /// Shadow and atlas resource caps.
@@ -237,7 +237,7 @@ impl RenderMemoryPolicy {
             },
             postprocess: PostprocessPolicy {
                 ssao_enabled: true,
-                fxaa_enabled: true,
+                raster_antialias: true,
             },
             shadows: ShadowPolicy {
                 max_shadow_map_size: PERFORMANCE_SHADOW_MAP_SIZE,
@@ -275,7 +275,7 @@ impl RenderMemoryPolicy {
             },
             postprocess: PostprocessPolicy {
                 ssao_enabled: true,
-                fxaa_enabled: true,
+                raster_antialias: true,
             },
             shadows: ShadowPolicy {
                 max_shadow_map_size: BALANCED_SHADOW_MAP_SIZE,
@@ -315,7 +315,7 @@ impl RenderMemoryPolicy {
             },
             postprocess: PostprocessPolicy {
                 ssao_enabled: false,
-                fxaa_enabled: false,
+                raster_antialias: false,
             },
             shadows: ShadowPolicy {
                 max_shadow_map_size: LITE_SHADOW_MAP_SIZE,
@@ -402,6 +402,46 @@ pub fn render_memory_policy_from_settings(
                 _ => auto_policy,
             }
         }
+    }
+}
+
+#[test]
+fn profile_switches_restore_features_with_small_resource_limits() {
+    use crate::memory::{
+        select_render_memory_policy, NativeGpuMemoryBudget, NativeMemoryBudgetSource,
+        RenderMemorySelectionInput,
+    };
+    use patinae_settings::{RenderMemoryProfileSetting as Setting, Settings};
+
+    let mut settings = Settings::default();
+    let auto = select_render_memory_policy(
+        RenderMemorySelectionInput::from_wgpu(
+            &wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Dx12),
+            &wgpu::Limits::default(),
+            false,
+        ),
+        Some(NativeGpuMemoryBudget {
+            budget_bytes: gib_to_bytes(16),
+            usage_bytes: 0,
+            source: NativeMemoryBudgetSource::DxgiLocal,
+        }),
+        None,
+    )
+    .policy;
+    assert_eq!(auto.profile, RenderMemoryProfile::Performance);
+    for (setting, expected, full_features) in [
+        (Setting::Performance, RenderMemoryProfile::Performance, true),
+        (Setting::Balanced, RenderMemoryProfile::Balanced, true),
+        (Setting::Lite, RenderMemoryProfile::Lite, false),
+        (Setting::Balanced, RenderMemoryProfile::Balanced, true),
+        (Setting::Performance, RenderMemoryProfile::Performance, true),
+    ] {
+        settings.renderer.memory_profile = setting;
+        let policy = render_memory_policy_from_settings(&settings, auto);
+        assert_eq!(policy.profile, expected);
+        assert_eq!(policy.overlays.selection_enabled, full_features);
+        assert_eq!(policy.picking.reprojection_enabled, full_features);
+        assert_eq!(policy.postprocess.raster_antialias, full_features);
     }
 }
 
@@ -501,7 +541,7 @@ mod tests {
         assert_eq!(policy.profile, RenderMemoryProfile::Performance);
         assert!(policy.overlays.selection_enabled);
         assert!(policy.picking.reprojection_enabled);
-        assert!(policy.postprocess.fxaa_enabled);
+        assert!(policy.postprocess.raster_antialias);
         assert_eq!(
             select_render_memory_policy(adapter, None, None)
                 .policy
@@ -771,7 +811,7 @@ mod tests {
 
         assert_eq!(policy.profile, RenderMemoryProfile::Performance);
         assert_eq!(policy.frame_targets.viewport_handoff_ring, 3);
-        assert!(policy.postprocess.fxaa_enabled);
+        assert!(policy.postprocess.raster_antialias);
         assert!(policy.postprocess.ssao_enabled);
     }
 
@@ -810,7 +850,7 @@ mod tests {
         assert_eq!(policy.profile, RenderMemoryProfile::Lite);
         assert!(policy.picking.hit_test_enabled);
         assert!(!policy.picking.reprojection_enabled);
-        assert!(!policy.postprocess.fxaa_enabled);
+        assert!(!policy.postprocess.raster_antialias);
         assert!(!policy.overlays.selection_enabled);
         assert_eq!(policy.frame_targets.viewport_handoff_ring, 1);
     }
@@ -856,7 +896,7 @@ mod tests {
             }
         );
         assert!(policy.budget_bytes.is_some());
-        assert!(!policy.postprocess.fxaa_enabled);
+        assert!(!policy.postprocess.raster_antialias);
         assert!(!policy.postprocess.ssao_enabled);
         assert!(policy.picking.hit_test_enabled);
         assert!(!policy.picking.reprojection_enabled);

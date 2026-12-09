@@ -231,3 +231,23 @@ pub(super) struct BvhShape {
     pub(super) leaf_start: u32,
     pub(super) node_count: u32,
 }
+
+#[test]
+fn artifact_triangle_layout_is_compact() {
+    assert_eq!(std::mem::size_of::<ArtifactTriangle>(), 80);
+}
+
+#[test]
+fn finalize_streaming_metadata_params_layout_matches_wgsl() {
+    assert_eq!(std::mem::size_of::<FinalizeStreamingMetadataParams>(), 32);
+}
+
+#[test]
+fn visible_triangle_params_uniform_layout_matches_wgsl() {
+    assert_eq!(std::mem::size_of::<ArtifactVisibleTriangleParams>(), 176);
+}
+
+#[test]
+fn primitive_metadata_storage_layout_matches_wgsl() {
+    assert_eq!(std::mem::size_of::<ArtifactPrimitiveMetadata>(), 32);
+}

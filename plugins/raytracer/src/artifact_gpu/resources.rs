@@ -136,3 +136,80 @@ pub(super) fn buffer_entry(
         }),
     }
 }
+
+#[cfg(test)]
+use super::layout::ArtifactTriangle;
+
+#[cfg(test)]
+use crate::primitive::GpuTriangle;
+
+#[cfg(test)]
+use super::{fixture_limits, GpuCapsule, GpuCylinder, GpuSphere};
+
+#[test]
+fn typed_storage_buffers_keep_one_element_for_empty_arrays() {
+    assert_eq!(
+        storage_bytes_for::<GpuSphere>(0, "spheres").expect("sphere bytes"),
+        std::mem::size_of::<GpuSphere>() as u64
+    );
+    assert_eq!(
+        storage_bytes_for::<GpuCylinder>(0, "cylinders").expect("cylinder bytes"),
+        std::mem::size_of::<GpuCylinder>() as u64
+    );
+    assert_eq!(
+        storage_bytes_for::<GpuCapsule>(0, "capsules").expect("capsule bytes"),
+        std::mem::size_of::<GpuCapsule>() as u64
+    );
+    assert_eq!(
+        storage_bytes_for::<GpuTriangle>(0, "triangles").expect("triangle bytes"),
+        std::mem::size_of::<GpuTriangle>() as u64
+    );
+    assert_eq!(
+        storage_bytes_for::<ArtifactTriangle>(0, "artifact triangles")
+            .expect("artifact triangle bytes"),
+        std::mem::size_of::<ArtifactTriangle>() as u64
+    );
+}
+
+#[test]
+fn storage_indirect_usage_includes_indirect_for_gpu_written_dispatch_args() {
+    let usage = storage_indirect_usage();
+
+    assert!(usage.contains(GpuBufferUsage::STORAGE));
+    assert!(usage.contains(GpuBufferUsage::INDIRECT));
+    assert!(usage.contains(GpuBufferUsage::COPY_DST));
+}
+
+#[test]
+fn artifact_triangle_storage_fits_reported_3j3q_visible_count() {
+    let limits = fixture_limits(4_294_967_296, 2_147_483_647);
+    let visible_triangles = 25_174_294;
+
+    let compact_bytes = storage_bytes_for_device::<ArtifactTriangle>(
+        visible_triangles,
+        &limits,
+        "ray artifact triangles",
+    )
+    .expect("compact artifact triangle storage fits");
+
+    assert_eq!(compact_bytes, 2_013_943_520);
+    assert!(storage_bytes_for_device::<GpuTriangle>(
+        visible_triangles,
+        &limits,
+        "ray artifact triangles",
+    )
+    .unwrap_err()
+    .contains(
+        "ray artifact triangles buffer size 3222309632 exceeds GPU storage buffer limit 2147483647"
+    ));
+}
+
+#[test]
+fn storage_buffer_size_check_uses_storage_binding_limit() {
+    let limits = fixture_limits(1024, 512);
+
+    assert!(checked_storage_buffer_size(512, &limits, "test storage").is_ok());
+    let err = checked_storage_buffer_size(513, &limits, "test storage").unwrap_err();
+
+    assert!(err.contains("test storage buffer size 513 exceeds GPU storage buffer limit 512"));
+}
