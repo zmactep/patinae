@@ -164,15 +164,33 @@ struct SurfaceComputeScratch {
     density_inputs: Option<SurfaceDensityInputs>,
     vdw_sdf_inputs: Option<SurfaceVdwSdfInputs>,
     ses_morph_inputs: Option<SurfaceSesMorphInputs>,
+}
 
-    _density_tex: wgpu::Texture,
-    _owner_tex: wgpu::Texture,
-    _sdf_tex: Option<wgpu::Texture>,
-    _density_view: wgpu::TextureView,
-    _owner_view: wgpu::TextureView,
-    _sdf_view: Option<wgpu::TextureView>,
-    _cell_offsets_buf: wgpu::Buffer,
-    _cell_indices_buf: wgpu::Buffer,
+impl SurfaceComputeScratch {
+    fn record_field(&self, ctx: &mut BuildCtx<'_>, indirect: Option<&wgpu::Buffer>) {
+        if let Some(inputs) = &self.density_inputs {
+            ctx.pipelines.surface_density_compute.record(
+                ctx.encoder,
+                ctx.scene_bg,
+                ctx.obj_dynamic_offset,
+                inputs,
+                indirect,
+            );
+        } else {
+            ctx.pipelines.surface_vdw_sdf_compute.record(
+                ctx.encoder,
+                ctx.scene_bg,
+                ctx.obj_dynamic_offset,
+                self.vdw_sdf_inputs.as_ref().unwrap(),
+                indirect,
+            );
+            ctx.pipelines.surface_ses_morph_compute.record(
+                ctx.encoder,
+                self.ses_morph_inputs.as_ref().unwrap(),
+                indirect,
+            );
+        }
+    }
 }
 
 pub(crate) struct SurfaceExportPart<'a> {
@@ -256,12 +274,23 @@ impl SurfaceRep {
     }
 }
 
+/// Returns the requested grid spacing in ångströms before GPU limits are applied.
+///
+/// Columns 1–6 give the `surface_quality` or `mesh_quality` setting.
+/// [`SceneLod::from_atom_count`] selects the row using the total atom count of enabled molecules.
+///
+/// | Scene LOD | Scene atoms     | 1 | 2    | 3   | 4     | 5   | 6    |
+/// |-----------|-----------------|---|------|-----|-------|-----|------|
+/// | High      | 0–9,999         | 1 | 0.5  | 1/3 | 0.25  | 0.2 | 1/6  |
+/// | Medium    | 10,000–49,999   | 1 | 0.5  | 1/3 | 0.25  | 0.2 | 1/6  |
+/// | Low       | 50,000–499,999  | 1 | 0.75 | 0.5 | 0.375 | 0.3 | 0.25 |
+/// | Minimum   | 500,000 or more | 1 | 1    | 1   | 1     | 1   | 1    |
 fn voxel_size_for_quality(quality: i32, lod: SceneLod) -> f32 {
     let q = quality.clamp(0, 6) as f32;
     let base = if q < 1.0 { 1.0 } else { 1.0 / q };
     match lod {
-        SceneLod::Low => base.max(0.75),
-        SceneLod::Minimum => base.max(1.0),
+        SceneLod::Low => (1.5 * base).min(1.0),
+        SceneLod::Minimum => 1.0,
         SceneLod::Auto | SceneLod::High | SceneLod::Medium => base,
     }
 }
@@ -287,8 +316,8 @@ struct SurfaceBuildPrep {
     bbox_min: [f32; 3],
     dims: [u32; 3],
     voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
+    emit_core_min: [u32; 3],
+    emit_core_max: [u32; 3],
     n_kept: usize,
     coord_hash: u64,
     max_radius: f32,
@@ -300,8 +329,8 @@ struct SurfaceTileGeom {
     bbox_min: [f32; 3],
     dims: [u32; 3],
     voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
+    emit_core_min: [u32; 3],
+    emit_core_max: [u32; 3],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -325,14 +354,6 @@ struct SurfaceAccelBuild {
     indices: Vec<u32>,
 }
 
-fn grid_domain_max(bbox_min: [f32; 3], dims: [u32; 3], voxel_size: f32) -> [f32; 3] {
-    [
-        bbox_min[0] + dims[0].saturating_sub(1) as f32 * voxel_size,
-        bbox_min[1] + dims[1].saturating_sub(1) as f32 * voxel_size,
-        bbox_min[2] + dims[2].saturating_sub(1) as f32 * voxel_size,
-    ]
-}
-
 fn grid_layout_from_bounds(
     lo: [f32; 3],
     hi: [f32; 3],
@@ -353,12 +374,7 @@ fn grid_layout_from_bounds(
             base_span[1] + 2.0 * margin,
             base_span[2] + 2.0 * margin,
         ];
-        let axis_limit = extent
-            .iter()
-            .map(|span| span / ((MAX_DIM - 1) as f32))
-            .fold(0.0_f32, f32::max);
-        let volume_limit = (extent[0] * extent[1] * extent[2] / (MAX_SURFACE_VOXELS as f32)).cbrt();
-        let required = axis_limit.max(volume_limit).max(requested_voxel_size);
+        let required = required_voxel_size_for_extent(extent, requested_voxel_size);
         if required <= voxel_size * 1.001 {
             break;
         }
@@ -381,24 +397,11 @@ fn required_voxel_size_for_extent(extent: [f32; 3], requested_voxel_size: f32) -
         .iter()
         .map(|span| span / ((MAX_DIM - 1) as f32))
         .fold(0.0_f32, f32::max);
-    let volume_limit = (extent[0] * extent[1] * extent[2] / (MAX_SURFACE_VOXELS as f32)).cbrt();
+    // Explicitly finer sampling buys more cross-sectional detail per block.
+    // The axis cap still bounds the largest texture on every device.
+    let work_limit = MAX_SURFACE_VOXELS as f32 / requested_voxel_size.clamp(0.25, 1.0);
+    let volume_limit = (extent[0] * extent[1] * extent[2] / work_limit).cbrt();
     axis_limit.max(volume_limit).max(requested_voxel_size)
-}
-
-fn tiled_surface_voxel_size(max_radius: f32, probe_radius: f32, requested_voxel_size: f32) -> f32 {
-    let mut voxel_size = requested_voxel_size.max(1e-3);
-    for _ in 0..8 {
-        let margin = max_radius + probe_radius + 2.0 * voxel_size;
-        // Snapping field bounds to the shared tile lattice can add up to one
-        // voxel on each side, so budget it into the worst-case tile extent.
-        let span = SURFACE_TILE_CORE_SPAN + 2.0 * margin + 2.0 * voxel_size;
-        let required = required_voxel_size_for_extent([span, span, span], requested_voxel_size);
-        if required <= voxel_size * 1.001 {
-            break;
-        }
-        voxel_size = required;
-    }
-    voxel_size
 }
 
 fn surface_domain_from_bounds(
@@ -415,72 +418,12 @@ fn surface_domain_from_bounds(
     )
 }
 
-fn axis_tile_ranges(lo: f32, hi: f32) -> Vec<(f32, f32)> {
-    let mut ranges = Vec::new();
-    let mut start = lo;
-    while start < hi {
-        let end = (start + SURFACE_TILE_CORE_SPAN).min(hi);
-        ranges.push((start, end));
-        if end >= hi {
-            break;
-        }
-        start = end;
-    }
-    if ranges.is_empty() {
-        ranges.push((lo, hi));
-    }
-    ranges
-}
-
-fn tile_core_bounds_for_domain(
-    domain_min: [f32; 3],
-    domain_max: [f32; 3],
-) -> Vec<([f32; 3], [f32; 3])> {
-    let xs = axis_tile_ranges(domain_min[0], domain_max[0]);
-    let ys = axis_tile_ranges(domain_min[1], domain_max[1]);
-    let zs = axis_tile_ranges(domain_min[2], domain_max[2]);
-    let mut bounds = Vec::with_capacity(xs.len() * ys.len() * zs.len());
-    for &(x0, x1) in &xs {
-        for &(y0, y1) in &ys {
-            for &(z0, z1) in &zs {
-                bounds.push(([x0, y0, z0], [x1, y1, z1]));
-            }
-        }
-    }
-    bounds
-}
-
-fn snap_floor_to_lattice(value: f32, origin: f32, voxel_size: f32) -> f32 {
-    origin + ((value - origin) / voxel_size).floor() * voxel_size
-}
-
-fn snap_ceil_to_lattice(value: f32, origin: f32, voxel_size: f32) -> f32 {
-    origin + ((value - origin) / voxel_size).ceil() * voxel_size
-}
-
-fn dims_for_snapped_domain(
-    domain_min: [f32; 3],
-    domain_max: [f32; 3],
-    voxel_size: f32,
-) -> [u32; 3] {
-    let mut dims = [2_u32; 3];
-    for k in 0..3 {
-        let span = (domain_max[k] - domain_min[k]).max(voxel_size);
-        dims[k] = ((span / voxel_size).ceil() as u32 + 1).clamp(2, MAX_DIM);
-    }
-    dims
-}
-
-fn bounds_contains_point_with_margin(lo: [f32; 3], hi: [f32; 3], margin: f32, p: [f32; 3]) -> bool {
-    (0..3).all(|k| p[k] >= lo[k] - margin && p[k] <= hi[k] + margin)
-}
-
 fn make_surface_build_prep(
     bbox_min: [f32; 3],
     dims: [u32; 3],
     voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
+    emit_core_min: [u32; 3],
+    emit_core_max: [u32; 3],
     max_radius: f32,
     atoms: Vec<SurfaceAccelAtom>,
 ) -> SurfaceBuildPrep {
@@ -502,8 +445,8 @@ fn make_surface_tile_geom(
     bbox_min: [f32; 3],
     dims: [u32; 3],
     voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
+    emit_core_min: [u32; 3],
+    emit_core_max: [u32; 3],
 ) -> SurfaceTileGeom {
     SurfaceTileGeom {
         bbox_min,
@@ -627,133 +570,179 @@ fn prepare_surface_builds_from_atom_set(
     probe_radius: f32,
     requested_voxel_size: f32,
 ) -> Vec<SurfaceBuildPrep> {
-    let (bbox_min, dims, voxel_size) = grid_layout_from_bounds(
-        atom_set.lo,
-        atom_set.hi,
-        atom_set.max_radius,
+    let mut builds = Vec::new();
+    visit_surface_tiles(
+        atom_set,
         probe_radius,
         requested_voxel_size,
+        |tile, atoms| {
+            builds.push(make_surface_build_prep(
+                tile.bbox_min,
+                tile.dims,
+                tile.voxel_size,
+                tile.emit_core_min,
+                tile.emit_core_max,
+                atom_set.max_radius,
+                atoms.to_vec(),
+            ));
+        },
     );
-    if voxel_size <= SURFACE_TILE_TRIGGER_VOXEL_SIZE {
-        let emit_core_min = bbox_min;
-        let emit_core_max = grid_domain_max(bbox_min, dims, voxel_size);
-        return vec![make_surface_build_prep(
-            bbox_min,
-            dims,
-            voxel_size,
-            emit_core_min,
-            emit_core_max,
-            atom_set.max_radius,
-            atom_set.atoms.clone(),
-        )];
-    }
-
-    let tile_voxel_size =
-        tiled_surface_voxel_size(atom_set.max_radius, probe_radius, requested_voxel_size);
-    let (domain_min, domain_max) = surface_domain_from_bounds(
-        atom_set.lo,
-        atom_set.hi,
-        atom_set.max_radius,
-        probe_radius,
-        tile_voxel_size,
-    );
-    let field_margin = atom_set.max_radius + probe_radius + 2.0 * tile_voxel_size;
-    let support_radius = ((atom_set.max_radius + probe_radius) * SURFACE_ACCEL_SUPPORT_FACTOR)
-        .max(tile_voxel_size * 2.0)
-        .max(1e-3);
-
-    let mut preps = Vec::new();
-    for (core_min, core_max) in tile_core_bounds_for_domain(domain_min, domain_max) {
-        let mut field_min = [0.0_f32; 3];
-        let mut field_max = [0.0_f32; 3];
-        for k in 0..3 {
-            field_min[k] =
-                snap_floor_to_lattice(core_min[k] - field_margin, domain_min[k], tile_voxel_size);
-            field_max[k] =
-                snap_ceil_to_lattice(core_max[k] + field_margin, domain_min[k], tile_voxel_size);
-        }
-        let atoms: Vec<SurfaceAccelAtom> = atom_set
-            .atoms
-            .iter()
-            .copied()
-            .filter(|atom| {
-                bounds_contains_point_with_margin(field_min, field_max, support_radius, atom.pos)
-            })
-            .collect();
-        if atoms.is_empty() {
-            continue;
-        }
-
-        let dims = dims_for_snapped_domain(field_min, field_max, tile_voxel_size);
-        preps.push(make_surface_build_prep(
-            field_min,
-            dims,
-            tile_voxel_size,
-            core_min,
-            core_max,
-            atom_set.max_radius,
-            atoms,
-        ));
-    }
-    preps
+    builds
 }
 
+/// The budget and the build must use the same occupied tiles and halo atoms.
+fn visit_surface_tiles(
+    atom_set: &SurfaceAtomSet,
+    probe: f32,
+    requested: f32,
+    mut visit: impl FnMut(SurfaceTileGeom, &[SurfaceAccelAtom]),
+) {
+    let tiles = surface_tile_geoms(atom_set, probe, requested);
+    if tiles.len() == 1 {
+        visit(tiles[0], &atom_set.atoms);
+        return;
+    }
+    let margin = 2.0 * surface_accel_cell_size(atom_set.max_radius, probe, tiles[0].voxel_size);
+    // Per-axis intervals follow the x/y/z nesting in surface_tile_geoms.
+    // An atom typically participates in only one tile or its direct neighbors.
+    let intervals: [Vec<(f32, f32)>; 3] = std::array::from_fn(|axis| {
+        let mut spans = Vec::new();
+        let mut last_core = f32::NEG_INFINITY;
+        for tile in &tiles {
+            let lo = tile.bbox_min[axis] - margin;
+            let hi = tile.bbox_min[axis] + (tile.dims[axis] - 1) as f32 * tile.voxel_size + margin;
+            let core = tile.bbox_min[axis] + tile.emit_core_min[axis] as f32 * tile.voxel_size;
+            if core > last_core {
+                last_core = core;
+                spans.push((lo, hi));
+            }
+        }
+        spans
+    });
+    let mut groups = vec![Vec::new(); tiles.len()];
+    for &atom in &atom_set.atoms {
+        let ranges = std::array::from_fn::<_, 3, _>(|axis| {
+            let spans = &intervals[axis];
+            let pos = atom.pos[axis];
+            spans.partition_point(|&(_, hi)| hi < pos)..spans.partition_point(|&(lo, _)| lo <= pos)
+        });
+        for x in ranges[0].clone() {
+            for y in ranges[1].clone() {
+                for z in ranges[2].clone() {
+                    let i = (x * intervals[1].len() + y) * intervals[2].len() + z;
+                    groups[i].push(atom);
+                }
+            }
+        }
+    }
+    for (tile, atoms) in tiles.into_iter().zip(groups) {
+        if !atoms.is_empty() {
+            visit(tile, &atoms);
+        }
+    }
+}
+
+/// Plan field textures and disjoint emission cores on one integer lattice.
 fn surface_tile_geoms(
     atom_set: &SurfaceAtomSet,
     probe_radius: f32,
-    requested_voxel_size: f32,
+    requested: f32,
 ) -> Vec<SurfaceTileGeom> {
-    let (bbox_min, dims, voxel_size) = grid_layout_from_bounds(
+    let (origin, dims, whole_step) = grid_layout_from_bounds(
         atom_set.lo,
         atom_set.hi,
         atom_set.max_radius,
         probe_radius,
-        requested_voxel_size,
+        requested,
     );
-    if voxel_size <= SURFACE_TILE_TRIGGER_VOXEL_SIZE {
-        let emit_core_min = bbox_min;
-        let emit_core_max = grid_domain_max(bbox_min, dims, voxel_size);
-        return vec![make_surface_tile_geom(
-            bbox_min,
-            dims,
-            voxel_size,
-            emit_core_min,
-            emit_core_max,
-        )];
+    let whole = make_surface_tile_geom(origin, dims, whole_step, [0; 3], dims.map(|n| n - 1));
+    // Refinement may spend more field samples, but must not multiply the
+    // resident vertex buffers just because the user requested finer detail.
+    let (_, layout_dims, layout_step) = if requested < 1.0 {
+        grid_layout_from_bounds(
+            atom_set.lo,
+            atom_set.hi,
+            atom_set.max_radius,
+            probe_radius,
+            1.0,
+        )
+    } else {
+        (origin, dims, whole_step)
+    };
+    if layout_step <= SURFACE_TILE_TRIGGER_VOXEL_SIZE.max(requested) {
+        return vec![whole];
+    }
+    let extent = layout_dims.map(|n| (n - 1) as f32 * layout_step);
+    let counts = extent.map(|v| (v / SURFACE_TILE_CORE_SPAN).ceil().max(1.0) as u32);
+    if counts == [1; 3] {
+        return vec![whole];
     }
 
-    let tile_voxel_size =
-        tiled_surface_voxel_size(atom_set.max_radius, probe_radius, requested_voxel_size);
-    let (domain_min, domain_max) = surface_domain_from_bounds(
-        atom_set.lo,
-        atom_set.hi,
-        atom_set.max_radius,
-        probe_radius,
-        tile_voxel_size,
-    );
-    let field_margin = atom_set.max_radius + probe_radius + 2.0 * tile_voxel_size;
-
-    tile_core_bounds_for_domain(domain_min, domain_max)
-        .into_iter()
-        .map(|(core_min, core_max)| {
-            let mut field_min = [0.0_f32; 3];
-            let mut field_max = [0.0_f32; 3];
-            for k in 0..3 {
-                field_min[k] = snap_floor_to_lattice(
-                    core_min[k] - field_margin,
-                    domain_min[k],
-                    tile_voxel_size,
-                );
-                field_max[k] = snap_ceil_to_lattice(
-                    core_max[k] + field_margin,
-                    domain_min[k],
-                    tile_voxel_size,
-                );
+    let mut step = requested.max(1e-3);
+    let (origin, cell_counts, halo) = loop {
+        let (lo, hi) = surface_domain_from_bounds(
+            atom_set.lo,
+            atom_set.hi,
+            atom_set.max_radius,
+            probe_radius,
+            step,
+        );
+        let cells = std::array::from_fn::<_, 3, _>(|i| ((hi[i] - lo[i]) / step).ceil() as u32);
+        // A stride-four cube can reach two samples beyond its core.
+        // Its gradients need one more sample and its SES field needs the probe halo.
+        let halo = stencil_radius_voxels(probe_radius, step) + 3;
+        let worst = std::array::from_fn(|i| {
+            let overlap = match counts[i] {
+                1 => 0,
+                2 => halo,
+                _ => 2 * halo,
+            };
+            let alignment = if counts[i] > 1 { 3 } else { 0 };
+            (cells[i].div_ceil(counts[i]) + overlap + alignment) as f32 * step
+        });
+        // Preserve the default tile budget for thin or sparsely occupied
+        // domains. Explicit detail can spend the bounded higher voxel budget.
+        let full_tile_span =
+            SURFACE_TILE_CORE_SPAN + 2.0 * (atom_set.max_radius + probe_radius + 3.0 * step);
+        let required =
+            required_voxel_size_for_extent(worst.map(|span| span.max(full_tile_span)), requested);
+        if required <= step * 1.00001 {
+            break (lo, cells, halo);
+        }
+        // Integral cell counts can change by one at a block boundary.
+        step = required.max(step * 1.001);
+    };
+    let mut tiles = Vec::new();
+    for x in 0..counts[0] {
+        for y in 0..counts[1] {
+            for z in 0..counts[2] {
+                let index = [x, y, z];
+                let boundary = |i: usize, n: u32| {
+                    (u64::from(n) * u64::from(cell_counts[i]) / u64::from(counts[i])) as u32
+                };
+                let lo = std::array::from_fn(|i| boundary(i, index[i]));
+                let hi: [u32; 3] = std::array::from_fn(|i| boundary(i, index[i] + 1));
+                let field_lo = lo.map(|v| v.saturating_sub(halo) / 4 * 4);
+                let dims =
+                    std::array::from_fn(|i| (hi[i] + halo).min(cell_counts[i]) - field_lo[i] + 1);
+                let world = |v: [u32; 3]| std::array::from_fn(|i| origin[i] + v[i] as f32 * step);
+                tiles.push(make_surface_tile_geom(
+                    world(field_lo),
+                    dims,
+                    step,
+                    std::array::from_fn(|i| lo[i] - field_lo[i]),
+                    std::array::from_fn(|i| hi[i] - field_lo[i]),
+                ));
             }
-            let dims = dims_for_snapped_domain(field_min, field_max, tile_voxel_size);
-            make_surface_tile_geom(field_min, dims, tile_voxel_size, core_min, core_max)
-        })
-        .collect()
+        }
+    }
+    tiles
+}
+
+fn surface_accel_cell_size(max_radius: f32, probe_radius: f32, step: f32) -> f32 {
+    ((max_radius + probe_radius) * SURFACE_ACCEL_SUPPORT_FACTOR)
+        .max(step * 2.0)
+        .max(1e-3)
 }
 
 fn prepare_surface_builds_for_atoms(
@@ -795,9 +784,7 @@ fn build_surface_accel(prep: &SurfaceBuildPrep, probe_radius: f32) -> SurfaceAcc
         (prep.dims[1].saturating_sub(1) as f32) * prep.voxel_size,
         (prep.dims[2].saturating_sub(1) as f32) * prep.voxel_size,
     ];
-    let support_radius = ((prep.max_radius + probe_radius) * SURFACE_ACCEL_SUPPORT_FACTOR)
-        .max(prep.voxel_size * 2.0)
-        .max(1e-3);
+    let support_radius = surface_accel_cell_size(prep.max_radius, probe_radius, prep.voxel_size);
     let (cell_dims, cell_size) = accel_dims_for_extent(extent, support_radius);
     let cell_count = (cell_dims[0] as usize) * (cell_dims[1] as usize) * (cell_dims[2] as usize);
 
@@ -826,7 +813,7 @@ fn build_surface_accel(prep: &SurfaceBuildPrep, probe_radius: f32) -> SurfaceAcc
             origin: prep.bbox_min,
             cell_size,
             dims: cell_dims,
-            _pad: 0,
+            max_radius: prep.max_radius,
         },
         offsets,
         indices,
@@ -920,7 +907,7 @@ fn build_producer_inputs(
             voxel_size,
             probe_radius,
             stencil_radius_voxels: r_vox,
-            _pad0: 0,
+            reliable_distance: accel_params.cell_size - accel_params.max_radius,
             _pad1: 0,
         };
         let ses_morph_inputs =
@@ -1016,10 +1003,10 @@ fn surface_parts_hash(parts: &[Vec<SurfaceBuildPrep>]) -> u64 {
             h.write_u32(prep.dims[1]);
             h.write_u32(prep.dims[2]);
             for value in prep.emit_core_min {
-                h.write_u32(value.to_bits());
+                h.write_u32(value);
             }
             for value in prep.emit_core_max {
-                h.write_u32(value.to_bits());
+                h.write_u32(value);
             }
         }
     }
@@ -1028,6 +1015,15 @@ fn surface_parts_hash(parts: &[Vec<SurfaceBuildPrep>]) -> u64 {
 
 struct DrawAllocArgs {
     max_vertices: u32,
+}
+
+fn create_retry_dispatch_args(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("patinae.surface.retry_args"),
+        size: 12,
+        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn allocate_draw_resources(device: &wgpu::Device, args: DrawAllocArgs) -> DrawResources {
@@ -1044,55 +1040,70 @@ fn allocate_draw_resources(device: &wgpu::Device, args: DrawAllocArgs) -> DrawRe
     }
 }
 
-fn estimate_emit_cube_count_for_geom(
-    dims: [u32; 3],
-    voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
-) -> u64 {
-    let mut cubes = 1_u64;
-    for k in 0..3 {
-        let core_span = (emit_core_max[k] - emit_core_min[k]).max(0.0);
-        let core_cubes = ((core_span / voxel_size).ceil() as u64).max(1);
-        let grid_cubes = dims[k].saturating_sub(1) as u64;
-        cubes *= core_cubes.min(grid_cubes.max(1));
-    }
-    cubes
-}
-
-fn estimate_emit_cube_count(prep: &SurfaceBuildPrep) -> u64 {
-    estimate_emit_cube_count_for_geom(
-        prep.dims,
-        prep.voxel_size,
-        prep.emit_core_min,
-        prep.emit_core_max,
-    )
-}
-
 fn max_vertices_for_tile(mode: SurfaceMode, prep: &SurfaceBuildPrep) -> u32 {
-    max_vertices_for_tile_geom(
-        mode,
-        prep.dims,
-        prep.voxel_size,
-        prep.emit_core_min,
-        prep.emit_core_max,
-    )
+    max_vertices_for_tile_geom(mode, prep.dims, prep.emit_core_min, prep.emit_core_max)
 }
 
 fn max_vertices_for_tile_geom(
     mode: SurfaceMode,
     dims: [u32; 3],
-    voxel_size: f32,
-    emit_core_min: [f32; 3],
-    emit_core_max: [f32; 3],
+    emit_core_min: [u32; 3],
+    emit_core_max: [u32; 3],
 ) -> u32 {
     let per_cube = match mode {
         SurfaceMode::Surface => 6u64,
         SurfaceMode::Mesh => 12u64,
     };
-    let cubes =
-        estimate_emit_cube_count_for_geom(dims, voxel_size, emit_core_min, emit_core_max).max(1);
-    ((cubes * per_cube).min(MAX_VERTICES as u64).max(64)) as u32
+    let cubes: u64 = (0..3)
+        .map(|i| u64::from(emit_core_max[i] - emit_core_min[i]))
+        .product();
+    // A stride-four fallback must fit even if every cube emits five
+    // triangles. MAX_DIM gives at most 48^3 such cubes per tile.
+    let coarse_cubes: u64 = dims
+        .into_iter()
+        .map(|n| u64::from((n - 1).div_ceil(4)))
+        .product();
+    let worst_coarse_vertices = coarse_cubes * (if mode == SurfaceMode::Mesh { 30 } else { 15 });
+    (cubes * per_cube)
+        .max(worst_coarse_vertices)
+        .clamp(64, u64::from(MAX_VERTICES)) as u32
+}
+
+/// Consecutive producer/MC passes in the same encoder reuse these textures.
+struct SurfaceFields {
+    field: wgpu::TextureView,
+    owner: wgpu::TextureView,
+    sdf: Option<wgpu::TextureView>,
+}
+
+impl SurfaceFields {
+    fn new(device: &wgpu::Device, dims: [u32; 3], ses: bool) -> Self {
+        let view = |label, format, extra| {
+            make_storage_3d(device, label, format, dims, extra).create_view(&Default::default())
+        };
+        let field = view(
+            "patinae.surface.density",
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::empty(),
+        );
+        let owner = view(
+            "patinae.surface.owner",
+            wgpu::TextureFormat::R32Uint,
+            wgpu::TextureUsages::empty(),
+        );
+        let sdf = ses.then(|| {
+            view(
+                "patinae.surface.vdw_sdf",
+                wgpu::TextureFormat::R32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+        });
+        Self { field, owner, sdf }
+    }
+
+    fn extend_dims(current: [u32; 3], tile: [u32; 3]) -> [u32; 3] {
+        std::array::from_fn(|i| current[i].max(tile[i]))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1100,40 +1111,13 @@ fn build_compute_scratch(
     device: &wgpu::Device,
     pending: &PendingDispatch,
     draw: &DrawResources,
+    fields: &SurfaceFields,
+    overflow: &wgpu::Buffer,
     density_compute: &SurfaceDensityCompute,
     vdw_sdf_compute: &SurfaceVdwSdfCompute,
     ses_morph_compute: &SurfaceSesMorphCompute,
     mc_compute: &crate::compute::surface_mc::SurfaceMcCompute,
 ) -> SurfaceComputeScratch {
-    let density_tex = make_storage_3d(
-        device,
-        "patinae.surface.density",
-        wgpu::TextureFormat::Rgba16Float,
-        pending.dims,
-        wgpu::TextureUsages::empty(),
-    );
-    let owner_tex = make_storage_3d(
-        device,
-        "patinae.surface.owner",
-        wgpu::TextureFormat::R32Uint,
-        pending.dims,
-        wgpu::TextureUsages::empty(),
-    );
-    let density_view = density_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let owner_view = owner_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let (sdf_tex, sdf_view) = if pending.is_ses {
-        let tex = make_storage_3d(
-            device,
-            "patinae.surface.vdw_sdf",
-            wgpu::TextureFormat::R32Float,
-            pending.dims,
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        (Some(tex), Some(view))
-    } else {
-        (None, None)
-    };
     let cell_offsets_buf = make_storage_buffer(
         device,
         "patinae.surface.cell_offsets",
@@ -1148,10 +1132,11 @@ fn build_compute_scratch(
     let mc_inputs = mc_compute.build_inputs(
         device,
         pending.mc_params,
-        &density_view,
-        &owner_view,
+        &fields.field,
+        &fields.owner,
         &draw.vertex_buf,
         &draw.counter_buf,
+        overflow,
     );
     let (density_inputs, vdw_sdf_inputs, ses_morph_inputs) = build_producer_inputs(
         device,
@@ -1160,9 +1145,9 @@ fn build_compute_scratch(
         pending.voxel_size,
         pending.dims,
         pending.probe_radius,
-        &density_view,
-        &owner_view,
-        sdf_view.as_ref(),
+        &fields.field,
+        &fields.owner,
+        fields.sdf.as_ref(),
         &cell_offsets_buf,
         &cell_indices_buf,
         pending.accel.params,
@@ -1176,14 +1161,6 @@ fn build_compute_scratch(
         density_inputs,
         vdw_sdf_inputs,
         ses_morph_inputs,
-        _density_tex: density_tex,
-        _owner_tex: owner_tex,
-        _sdf_tex: sdf_tex,
-        _density_view: density_view,
-        _owner_view: owner_view,
-        _sdf_view: sdf_view,
-        _cell_offsets_buf: cell_offsets_buf,
-        _cell_indices_buf: cell_indices_buf,
     }
 }
 
@@ -1462,53 +1439,61 @@ impl Representation for SurfaceRep {
         let ses_morph_compute = &ctx.pipelines.surface_ses_morph_compute;
         let mc_compute = &ctx.pipelines.surface_mc_compute;
 
-        let mut dispatched_any = false;
+        let mut pending = self
+            .parts
+            .iter()
+            .flat_map(|p| &p.chunks)
+            .filter_map(|c| c.pending.as_ref());
+        let Some(first) = pending.next() else {
+            self.needs_dispatch = false;
+            return false;
+        };
+        let (dims, ses) = pending.fold((first.dims, first.is_ses), |(dims, ses), tile| {
+            (
+                SurfaceFields::extend_dims(dims, tile.dims),
+                ses || tile.is_ses,
+            )
+        });
+        let fields = SurfaceFields::new(ctx.device, dims, ses);
         for part in &mut self.parts {
+            let overflow = make_storage_buffer(ctx.device, "patinae.surface.overflow", &[0u32]);
+            let mut deferred = Vec::new();
             for chunk in &mut part.chunks {
                 let Some(pending) = chunk.pending.take() else {
                     continue;
                 };
                 let draw = &chunk.draw;
-
                 mc_compute.reset_counter(ctx.queue, &draw.counter_buf);
-                ctx.queue
-                    .write_buffer(&draw.indirect_buf, 0, bytemuck::cast_slice(&[0_u32]));
-
                 let scratch = build_compute_scratch(
                     ctx.device,
                     &pending,
                     draw,
+                    &fields,
+                    &overflow,
                     density_compute,
                     vdw_sdf_compute,
                     ses_morph_compute,
                     mc_compute,
                 );
-                if pending.is_ses {
-                    vdw_sdf_compute.dispatch(
-                        ctx.encoder,
-                        ctx.scene_bg,
-                        ctx.obj_dynamic_offset,
-                        scratch.vdw_sdf_inputs.as_ref().unwrap(),
-                    );
-                    ses_morph_compute
-                        .dispatch(ctx.encoder, scratch.ses_morph_inputs.as_ref().unwrap());
-                } else {
-                    density_compute.dispatch(
-                        ctx.encoder,
-                        ctx.scene_bg,
-                        ctx.obj_dynamic_offset,
-                        scratch.density_inputs.as_ref().unwrap(),
-                    );
-                }
+                scratch.record_field(ctx, None);
                 mc_compute.dispatch(ctx.encoder, &scratch.mc_inputs);
+                deferred.push((scratch, draw));
+            }
+            // One argument buffer is sufficient: the copies and indirect
+            // dispatches are ordered in the same command encoder.
+            let args = create_retry_dispatch_args(ctx.device);
+            for (index, (scratch, draw)) in deferred.into_iter().rev().enumerate() {
+                mc_compute.prepare_retry(ctx.encoder, &scratch.mc_inputs, &draw.counter_buf, &args);
+                if index > 0 {
+                    scratch.record_field(ctx, Some(&args));
+                }
+                mc_compute.retry(ctx.encoder, &scratch.mc_inputs, &args);
                 ctx.encoder
                     .copy_buffer_to_buffer(&draw.counter_buf, 0, &draw.indirect_buf, 0, 4);
-                dispatched_any = true;
             }
         }
-
         self.needs_dispatch = false;
-        dispatched_any
+        true
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1590,26 +1575,46 @@ fn surface_estimate(
     }
     .max(0.0);
     let mut capacity_bytes = SurfaceParams::SIZE;
-    let mut scratch_bytes = 0_u64;
+    let mut field_dims = [0; 3];
+    let mut accel_bytes = 16 * atom_sets.len() as u64;
     let mut required_bytes = SurfaceParams::SIZE;
 
     for atom_set in atom_sets {
-        for tile in surface_tile_geoms(atom_set, probe_radius, requested_voxel_size) {
-            let vertex_bytes = u64::from(max_vertices_for_tile_geom(
-                mode,
-                tile.dims,
-                tile.voxel_size,
-                tile.emit_core_min,
-                tile.emit_core_max,
-            ))
-            .saturating_mul(SurfaceVertex::SIZE);
-            let chunk_bytes = vertex_bytes.saturating_add(4).saturating_add(16);
-            capacity_bytes = capacity_bytes.saturating_add(chunk_bytes);
-            scratch_bytes = scratch_bytes.saturating_add(surface_scratch_estimate(tile.dims));
-            required_bytes = required_bytes.max(vertex_bytes);
-        }
+        visit_surface_tiles(
+            atom_set,
+            probe_radius,
+            requested_voxel_size,
+            |tile, atoms| {
+                let vertex_bytes = u64::from(max_vertices_for_tile_geom(
+                    mode,
+                    tile.dims,
+                    tile.emit_core_min,
+                    tile.emit_core_max,
+                ))
+                .saturating_mul(SurfaceVertex::SIZE);
+                let chunk_bytes = vertex_bytes.saturating_add(20).saturating_add(16);
+                capacity_bytes = capacity_bytes.saturating_add(chunk_bytes);
+                field_dims = SurfaceFields::extend_dims(field_dims, tile.dims);
+                let extent = tile.dims.map(|n| (n - 1) as f32 * tile.voxel_size);
+                let size =
+                    surface_accel_cell_size(atom_set.max_radius, probe_radius, tile.voxel_size);
+                let (bins, _) = accel_dims_for_extent(extent, size);
+                let offsets = bins.into_iter().map(u64::from).product::<u64>() + 1;
+                // Each tile owns its bin buffers until the encoder completes.
+                accel_bytes += 4 * (offsets + atoms.len() as u64);
+
+                required_bytes = required_bytes.max(vertex_bytes);
+            },
+        );
     }
 
+    let ses = match mode {
+        SurfaceMode::Surface => !settings.surface.solvent,
+        SurfaceMode::Mesh => !settings.mesh.solvent,
+    };
+    let bytes_per_voxel = if ses { 16 } else { 12 };
+    let scratch_bytes =
+        field_dims.into_iter().map(u64::from).product::<u64>() * bytes_per_voxel + accel_bytes;
     RepMemoryEstimate {
         required_bytes,
         scratch_bytes,
@@ -1620,11 +1625,58 @@ fn surface_estimate(
     }
 }
 
-fn surface_scratch_estimate(dims: [u32; 3]) -> u64 {
-    let voxels = dims
-        .iter()
-        .fold(1_u64, |acc, &dim| acc.saturating_mul(u64::from(dim.max(1))));
-    voxels.saturating_mul(12)
+#[test]
+fn explicit_surface_quality_refines_large_domains_on_a_shared_lattice() {
+    for (half_span, expected_tiles) in [(137.129, 1), (200.0, 27)] {
+        let atoms = SurfaceAtomSet {
+            lo: [-half_span; 3],
+            hi: [half_span; 3],
+            max_radius: 1.8,
+            atoms: vec![],
+        };
+        let mut previous = f32::INFINITY;
+        for quality in [1, 2, 4] {
+            let tiles =
+                surface_tile_geoms(&atoms, 1.4, voxel_size_for_quality(quality, SceneLod::Low));
+            let step = tiles[0].voxel_size;
+            assert_eq!(
+                tiles.len(),
+                expected_tiles,
+                "quality must not multiply resident draw buffers"
+            );
+            assert!(
+                step < previous * 0.95,
+                "quality={quality}, step={step}, previous={previous}"
+            );
+            previous = step;
+            let origin = tiles[0].bbox_min;
+            let mut core_cells = 0u64;
+            let mut extent = [0u32; 3];
+            for t in tiles {
+                assert!(t.dims.iter().all(|d| *d <= MAX_DIM));
+                let cell = |v: f32, i: usize| {
+                    let n = (v - origin[i]) / step;
+                    assert!((n - n.round()).abs() < 1e-3);
+                    n.round() as u32
+                };
+                let mut cells = 1u64;
+                for (i, end) in extent.iter_mut().enumerate() {
+                    let start = cell(t.bbox_min[i], i);
+                    let lo = start + t.emit_core_min[i];
+                    let hi = start + t.emit_core_max[i];
+                    assert!(cell(t.bbox_min[i], i) <= lo);
+                    assert!(cell(t.bbox_min[i], i) + t.dims[i] > hi);
+                    *end = (*end).max(hi);
+                    cells *= u64::from(hi - lo);
+                }
+                core_cells += cells;
+            }
+            assert_eq!(
+                core_cells,
+                extent.into_iter().map(u64::from).product::<u64>()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1733,8 +1785,13 @@ mod tests {
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
         bytes_per_pixel: u32,
+        dims: [u32; 3],
     ) -> Vec<u8> {
-        let dims = source.size();
+        let dims = wgpu::Extent3d {
+            width: dims[0],
+            height: dims[1],
+            depth_or_array_layers: dims[2],
+        };
         let row_bytes = dims.width * bytes_per_pixel;
         let padded = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1813,9 +1870,10 @@ mod tests {
             ],
         ];
         let dims = [33, 25, 25];
-        let origin = [-8.0, -6.0, -6.0];
-        let voxel = 0.5;
-        let probe = 1.0;
+        let origin = [-7.87, -6.03, -5.99];
+        let voxel = 0.497;
+        let probe = 1.4;
+        let reach = stencil_radius_voxels(probe, voxel) as i32;
         for atoms in cases {
             let object = ObjectEntry {
                 atom_count: atoms.len() as u32,
@@ -1876,39 +1934,42 @@ mod tests {
                 origin,
                 cell_size: 32.0,
                 dims: [1; 3],
-                _pad: 0,
+                max_radius: atoms.iter().map(|a| a.radius).fold(0.0, f32::max),
             };
+            let backing_dims = dims.map(|d| d + 2);
             let field = make_storage_3d(
                 &device,
                 "oracle.field",
                 wgpu::TextureFormat::Rgba16Float,
-                dims,
+                backing_dims,
                 wgpu::TextureUsages::empty(),
             );
             let owner = make_storage_3d(
                 &device,
                 "oracle.owner",
                 wgpu::TextureFormat::R32Uint,
-                dims,
+                backing_dims,
                 wgpu::TextureUsages::empty(),
             );
             let sdf = make_storage_3d(
                 &device,
                 "oracle.sdf",
                 wgpu::TextureFormat::R32Float,
-                dims,
+                backing_dims,
                 wgpu::TextureUsages::TEXTURE_BINDING,
             );
             let field_view = field.create_view(&Default::default());
             let owner_view = owner.create_view(&Default::default());
             let sdf_view = sdf.create_view(&Default::default());
-            for is_ses in [false, true] {
+            // Prime the whole shared backing first. The smaller dispatches
+            // must clamp lookup coordinates to their own logical tile.
+            for (is_ses, dispatch_dims) in [(true, backing_dims), (false, dims), (true, dims)] {
                 let (density_inputs, sdf_inputs, morph_inputs) = build_producer_inputs(
                     &device,
                     is_ses,
                     origin,
                     voxel,
-                    dims,
+                    dispatch_dims,
                     probe,
                     &field_view,
                     &owner_view,
@@ -1931,7 +1992,10 @@ mod tests {
                     morph.dispatch(&mut encoder, &inputs);
                 }
                 queue.submit([encoder.finish()]);
-                let field_bytes = read_gpu_texture(&device, &queue, &field, 8);
+                if dispatch_dims != dims {
+                    continue;
+                }
+                let field_bytes = read_gpu_texture(&device, &queue, &field, 8, dims);
                 let components: Vec<[f32; 4]> = field_bytes
                     .as_chunks::<8>()
                     .0
@@ -1943,7 +2007,7 @@ mod tests {
                         })
                     })
                     .collect();
-                let owner_bytes = read_gpu_texture(&device, &queue, &owner, 4);
+                let owner_bytes = read_gpu_texture(&device, &queue, &owner, 4, dims);
                 let owners: Vec<_> = owner_bytes
                     .as_chunks::<4>()
                     .0
@@ -1951,7 +2015,7 @@ mod tests {
                     .map(|p| u32::from_le_bytes(*p))
                     .collect();
                 let sdf_bytes = if is_ses {
-                    read_gpu_texture(&device, &queue, &sdf, 4)
+                    read_gpu_texture(&device, &queue, &sdf, 4, dims)
                 } else {
                     Vec::new()
                 };
@@ -1976,40 +2040,34 @@ mod tests {
                             if is_ses {
                                 close_field(sdf_values[index], vdw_sdf(p, &atoms), false);
                                 let mut expected = f32::NEG_INFINITY;
-                                for dz in -2_i32..=2 {
-                                    for dy in -2_i32..=2 {
-                                        for dx in -2_i32..=2 {
-                                            if dx * dx + dy * dy + dz * dz <= 4 {
-                                                let q = [
-                                                    (i as i32 + dx).clamp(0, dims[0] as i32 - 1)
-                                                        as u32,
-                                                    (j as i32 + dy).clamp(0, dims[1] as i32 - 1)
-                                                        as u32,
-                                                    (k as i32 + dz).clamp(0, dims[2] as i32 - 1)
-                                                        as u32,
-                                                ];
-                                                expected = expected.max(vdw_sdf(
-                                                    grid.position(q[0], q[1], q[2]),
-                                                    &atoms,
-                                                ));
+                                for dz in -reach..=reach {
+                                    for dy in -reach..=reach {
+                                        for dx in -reach..=reach {
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if (d2 as f32)
+                                                > (probe / voxel + 3.0_f32.sqrt()).powi(2)
+                                            {
+                                                continue;
                                             }
+                                            let q = [i, j, k].map(|v| v as i32);
+                                            let offset = [dx, dy, dz];
+                                            let sample: [u32; 3] = std::array::from_fn(|axis| {
+                                                (q[axis] + offset[axis])
+                                                    .clamp(0, dims[axis] as i32 - 1)
+                                                    as u32
+                                            });
+                                            let p = grid.position(sample[0], sample[1], sample[2]);
+                                            let distance = (d2 as f32).sqrt() * voxel;
+                                            expected = expected
+                                                .max(vdw_sdf(p, &atoms) - probe.max(distance));
                                         }
                                     }
                                 }
-                                close_field(components[index][3], expected - probe, true);
-                                if i >= 2
-                                    && j >= 2
-                                    && k >= 2
-                                    && i + 2 < dims[0]
-                                    && j + 2 < dims[1]
-                                    && k + 2 < dims[2]
-                                {
-                                    close_field(
-                                        components[index][3],
-                                        connolly_ses_field(p, &atoms, probe, 2, voxel),
-                                        true,
-                                    );
-                                }
+                                close_field(
+                                    components[index][3],
+                                    expected.clamp(-3.0 * voxel, 3.0 * voxel),
+                                    true,
+                                );
                             } else {
                                 close_field(
                                     components[index][3],
@@ -2039,26 +2097,28 @@ mod tests {
                 let vertices = create_vertex_buffer(&device, max_vertices);
                 let counter = create_counter_buffer(&device);
                 let iso = if is_ses { 0.0 } else { SAS_ISO };
+                let params = McParams {
+                    bbox_min: origin,
+                    voxel_size: voxel,
+                    dims,
+                    iso,
+                    max_vertices,
+                    invert_inside: u32::from(is_ses),
+                    emit_lines: 0,
+                    _pad1: 0,
+                    emit_core_min: [0; 3],
+                    _pad2: 0.0,
+                    emit_core_max: dims.map(|n| n - 1),
+                    _pad3: 0.0,
+                };
                 let inputs = mc.build_inputs(
                     &device,
-                    McParams {
-                        bbox_min: origin,
-                        voxel_size: voxel,
-                        dims,
-                        iso,
-                        max_vertices,
-                        invert_inside: u32::from(is_ses),
-                        emit_lines: 0,
-                        _pad1: 0,
-                        emit_core_min: origin,
-                        _pad2: 0.0,
-                        emit_core_max: grid_domain_max(origin, dims, voxel),
-                        _pad3: 0.0,
-                    },
+                    params,
                     &field_view,
                     &owner_view,
                     &vertices,
                     &counter,
+                    &make_storage_buffer(&device, "oracle.overflow", &[0u32]),
                 );
                 mc.reset_counter(&queue, &counter);
                 let mut encoder = device.create_command_encoder(&Default::default());
@@ -2090,6 +2150,16 @@ mod tests {
                 assert_closed_mesh(&gpu_positions, voxel * 1e-4);
                 if atoms.len() == 1 {
                     let point = |[x, y, z]: [f32; 3]| lin_alg::f32::Vec3::new(x, y, z);
+                    if is_ses {
+                        for &v in &gpu_positions {
+                            let radius = (point(v) - point(atoms[0].pos)).magnitude();
+                            assert!(
+                                (radius - atoms[0].radius).abs() < 0.1 * voxel,
+                                "GPU contact radius {radius} vs {}",
+                                atoms[0].radius
+                            );
+                        }
+                    }
                     for triangle in gpu_positions.as_chunks::<3>().0 {
                         let [a, b, c] = triangle.map(point);
                         let normal = (b - a).cross(c - a);
@@ -2098,6 +2168,119 @@ mod tests {
                             normal.dot(outward) > 0.0,
                             "single-atom triangle faces inward (SES={is_ses})"
                         );
+                    }
+                }
+                if is_ses && atoms.len() == 1 {
+                    // Force both fallback paths and compare against an independently
+                    // sampled CPU mesh, including watertightness and vertex count.
+                    for stride in [2u32, 4] {
+                        let coarse_dims = dims.map(|d| (d - 1) / stride + 1);
+                        let mut values = Vec::new();
+                        for k in 0..coarse_dims[2] {
+                            for j in 0..coarse_dims[1] {
+                                for i in 0..coarse_dims[0] {
+                                    values.push(-grid.sample(i * stride, j * stride, k * stride));
+                                }
+                            }
+                        }
+                        let coarse = Grid3D {
+                            bbox_min: origin,
+                            voxel_size: voxel * stride as f32,
+                            dims: coarse_dims,
+                            values,
+                        };
+                        let (reference, _) = cpu_marching_cubes(&coarse, 0.0);
+                        let limit = reference.len() as u32;
+                        assert!(limit > 0 && limit < count);
+                        // Only the left core has a tight capacity. Both cores
+                        // must switch lattices together across their shared face.
+                        let overflow = make_storage_buffer(&device, "oracle.retry", &[0u32]);
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        let mut chunks = Vec::new();
+                        for left in [true, false] {
+                            let mut bounds = params;
+                            let split = if stride == 2 { 17 } else { 18 };
+                            let start = if left { 0 } else { 8 };
+                            bounds.bbox_min[0] += start as f32 * voxel;
+                            bounds.dims[0] = 25;
+                            bounds.emit_core_min[0] = if left { 0 } else { split - start };
+                            bounds.emit_core_max[0] = if left { split } else { 24 };
+                            if left {
+                                bounds.max_vertices = limit;
+                            }
+                            let (_, sdf, mask) = build_producer_inputs(
+                                &device,
+                                true,
+                                bounds.bbox_min,
+                                voxel,
+                                bounds.dims,
+                                probe,
+                                &field_view,
+                                &owner_view,
+                                Some(&sdf_view),
+                                &offsets,
+                                &indices,
+                                accel,
+                                &density,
+                                &sdf_compute,
+                                &morph,
+                            );
+                            let sdf = sdf.unwrap();
+                            let mask = mask.unwrap();
+                            sdf_compute.record(&mut encoder, &scene, 0, &sdf, None);
+                            morph.record(&mut encoder, &mask, None);
+                            let verts = create_vertex_buffer(&device, bounds.max_vertices);
+                            let counts = create_counter_buffer(&device);
+                            let inputs = mc.build_inputs(
+                                &device,
+                                bounds,
+                                &field_view,
+                                &owner_view,
+                                &verts,
+                                &counts,
+                                &overflow,
+                            );
+                            mc.reset_counter(&queue, &counts);
+                            mc.dispatch(&mut encoder, &inputs);
+                            chunks.push((verts, counts, inputs, sdf, mask));
+                        }
+                        let args = create_retry_dispatch_args(&device);
+                        for (i, (_, counts, inputs, sdf, mask)) in chunks.iter().rev().enumerate() {
+                            mc.prepare_retry(&mut encoder, inputs, counts, &args);
+                            if i > 0 {
+                                sdf_compute.record(&mut encoder, &scene, 0, sdf, Some(&args));
+                                morph.record(&mut encoder, mask, Some(&args));
+                            }
+                            mc.retry(&mut encoder, inputs, &args);
+                        }
+                        queue.submit([encoder.finish()]);
+                        let mut points = Vec::new();
+                        for (verts, counts, _, _, _) in chunks {
+                            let emitted = u32::from_le_bytes(
+                                read_gpu_buffer(&device, &queue, &counts, 4)
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            let bytes = read_gpu_buffer(
+                                &device,
+                                &queue,
+                                &verts,
+                                u64::from(emitted) * SurfaceVertex::SIZE,
+                            );
+                            points.extend(bytes.as_chunks::<24>().0.iter().map(|b| {
+                                bytemuck::pod_read_unaligned::<SurfaceVertex>(b).position
+                            }));
+                        }
+                        assert_eq!(points.len(), reference.len());
+                        assert_closed_mesh(&points, voxel * 1e-4);
+                        let both: Vec<_> = reference.iter().chain(&points).copied().collect();
+                        let welded = weld_vertices(&both, voxel * 1e-4);
+                        let (expected, actual) = welded.split_at(reference.len());
+                        let mut expected = expected.to_vec();
+                        let mut actual = actual.to_vec();
+                        expected.sort_unstable();
+                        actual.sort_unstable();
+                        assert_eq!(expected, actual, "fallback changed the coarse geometry");
                     }
                 }
                 if is_ses {
@@ -2138,8 +2321,8 @@ mod tests {
                 bbox_min: origin,
                 dims,
                 voxel_size: voxel,
-                emit_core_min: origin,
-                emit_core_max: grid_domain_max(origin, dims, voxel),
+                emit_core_min: [0; 3],
+                emit_core_max: dims.map(|n| n - 1),
                 n_kept: atoms.len(),
                 coord_hash: 0,
                 max_radius: atoms.iter().map(|a| a.radius).fold(0.0, f32::max),
@@ -2155,6 +2338,53 @@ mod tests {
             assert!(accel.params.dims.iter().any(|&d| d > 1));
             let offsets = make_storage_buffer(&device, "oracle.real_offsets", &accel.offsets);
             let indices = make_storage_buffer(&device, "oracle.real_indices", &accel.indices);
+            let (_, sdf_inputs, morph_inputs) = build_producer_inputs(
+                &device,
+                true,
+                origin,
+                voxel,
+                dims,
+                probe,
+                &field_view,
+                &owner_view,
+                Some(&sdf_view),
+                &offsets,
+                &indices,
+                accel.params,
+                &density,
+                &sdf_compute,
+                &morph,
+            );
+            let mut ses_encoder = device.create_command_encoder(&Default::default());
+            sdf_compute.dispatch(&mut ses_encoder, &scene, 0, &sdf_inputs.unwrap());
+            morph.dispatch(&mut ses_encoder, &morph_inputs.unwrap());
+            queue.submit([ses_encoder.finish()]);
+            let ses_bytes = read_gpu_texture(&device, &queue, &field, 8, dims);
+            for k in 0..dims[2] {
+                for j in 0..dims[1] {
+                    for i in 0..dims[0] {
+                        let point = [
+                            origin[0] + i as f32 * voxel,
+                            origin[1] + j as f32 * voxel,
+                            origin[2] + k as f32 * voxel,
+                        ];
+                        if vdw_sdf(point, &atoms).abs() > voxel {
+                            continue;
+                        }
+                        let index = (i + j * dims[0] + k * dims[0] * dims[1]) as usize;
+                        let actual = half::f16::from_bits(u16::from_le_bytes(
+                            ses_bytes[8 * index + 6..8 * index + 8].try_into().unwrap(),
+                        ))
+                        .to_f32();
+                        let expected =
+                            connolly_ses_field(point, &atoms, probe, reach as u32, voxel);
+                        assert!(
+                            (actual - expected).abs() < 0.05 * voxel,
+                            "real-bin SES near contact: {actual} vs {expected}"
+                        );
+                    }
+                }
+            }
             let (inputs, _, _) = build_producer_inputs(
                 &device,
                 false,
@@ -2175,8 +2405,8 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             density.dispatch(&mut encoder, &scene, 0, &inputs.unwrap());
             queue.submit([encoder.finish()]);
-            let bytes = read_gpu_texture(&device, &queue, &field, 8);
-            let owner_bytes = read_gpu_texture(&device, &queue, &owner, 4);
+            let bytes = read_gpu_texture(&device, &queue, &field, 8, dims);
+            let owner_bytes = read_gpu_texture(&device, &queue, &owner, 4, dims);
             let mut covered_cells = std::collections::BTreeSet::new();
             for k in 0..dims[2] {
                 for j in 0..dims[1] {
@@ -2357,11 +2587,10 @@ mod tests {
 
         let mut atoms = base_atom_set.atoms.clone();
         atoms.extend(base_tiles.iter().enumerate().map(|(i, tile)| {
-            let pos = [
-                (tile.emit_core_min[0] + tile.emit_core_max[0]) * 0.5,
-                (tile.emit_core_min[1] + tile.emit_core_max[1]) * 0.5,
-                (tile.emit_core_min[2] + tile.emit_core_max[2]) * 0.5,
-            ];
+            let pos = std::array::from_fn(|i| {
+                tile.bbox_min[i]
+                    + (tile.emit_core_min[i] + tile.emit_core_max[i]) as f32 * 0.5 * tile.voxel_size
+            });
             SurfaceAccelAtom {
                 local_id: (i + 2) as u32,
                 pos,
@@ -2406,11 +2635,8 @@ mod tests {
 
         assert_eq!(tiles.len(), 1);
         let tile = &tiles[0];
-        assert_eq!(tile.emit_core_min, tile.bbox_min);
-        assert_eq!(
-            tile.emit_core_max,
-            grid_domain_max(tile.bbox_min, tile.dims, tile.voxel_size)
-        );
+        assert_eq!(tile.emit_core_min, [0; 3]);
+        assert_eq!(tile.emit_core_max, tile.dims.map(|n| n - 1));
     }
 
     #[test]
@@ -2434,29 +2660,6 @@ mod tests {
 
         assert_eq!(tiles.len(), 1);
         assert!(max_vertices_for_tile(SurfaceMode::Surface, &tiles[0]) <= MAX_VERTICES);
-    }
-
-    #[test]
-    fn tile_core_bounds_cover_padded_domain_without_gaps() {
-        let lo = [80.000, 28.094, 100.111];
-        let hi = [846.690, 1105.052, 897.788];
-        let max_radius = 2.0;
-        let probe = 1.4;
-        let tile_voxel = tiled_surface_voxel_size(max_radius, probe, 1.0);
-        let (domain_min, domain_max) =
-            surface_domain_from_bounds(lo, hi, max_radius, probe, tile_voxel);
-
-        for axis in 0..3 {
-            let ranges = axis_tile_ranges(domain_min[axis], domain_max[axis]);
-            assert!((ranges[0].0 - domain_min[axis]).abs() < 1e-5);
-            assert!((ranges.last().unwrap().1 - domain_max[axis]).abs() < 1e-5);
-            for pair in ranges.windows(2) {
-                assert!((pair[0].1 - pair[1].0).abs() < 1e-5);
-            }
-            assert!(ranges
-                .iter()
-                .all(|(start, end)| end - start <= SURFACE_TILE_CORE_SPAN + 1e-3));
-        }
     }
 
     #[test]
@@ -2521,8 +2724,8 @@ mod tests {
             bbox_min: [0.0, 0.0, 0.0],
             dims: [16, 16, 16],
             voxel_size: 1.0,
-            emit_core_min: [0.0, 0.0, 0.0],
-            emit_core_max: [15.0, 15.0, 15.0],
+            emit_core_min: [0; 3],
+            emit_core_max: [15; 3],
             n_kept: 2,
             coord_hash: 0,
             max_radius: 1.5,
@@ -2589,8 +2792,8 @@ mod tests {
             bbox_min: [0.0, 0.0, 0.0],
             dims: [8, 8, 8],
             voxel_size: 1.0,
-            emit_core_min: [0.0, 0.0, 0.0],
-            emit_core_max: [7.0, 7.0, 7.0],
+            emit_core_min: [0; 3],
+            emit_core_max: [7; 3],
             n_kept: 2,
             coord_hash: 11,
             max_radius: 1.5,
@@ -2746,15 +2949,7 @@ fn vdw_sdf(point: [f32; 3], atoms: &[OracleAtom]) -> f32 {
 }
 
 #[cfg(test)]
-/// True Connolly SES scalar field at `point`, computed by brute-force
-/// max-filter of `vdw_sdf` over a ball-shaped voxel stencil of radius
-/// `stencil_radius_voxels` voxels (each axis step is `voxel_size` Å).
-/// Returns `g_ses(x) = max_{y in ball(x, probe)} vdw_sdf(y) - probe`.
-///
-/// Convention: `g_ses(x) <= 0` means `x` lies in the molecular (excluded)
-/// volume — the probe surface cannot reach `x`. The MC pass reads this with
-/// `iso = 0`, `invert_inside = 1`. Mirrors `surface_ses_morph.wgsl` so the
-/// GPU pass can be regression-checked voxel-by-voxel.
+/// Discrete lower bound on the physical probe-ball maximum of the vdW field.
 fn connolly_ses_field(
     point: [f32; 3],
     atoms: &[OracleAtom],
@@ -2763,7 +2958,7 @@ fn connolly_ses_field(
     voxel_size: f32,
 ) -> f32 {
     let r = stencil_radius_voxels as i32;
-    let r2 = (r * r) as f32;
+    let r2 = (probe / voxel_size + 3.0_f32.sqrt()).powi(2);
     let mut best = f32::NEG_INFINITY;
     for dk in -r..=r {
         for dj in -r..=r {
@@ -2777,14 +2972,14 @@ fn connolly_ses_field(
                     point[1] + dj as f32 * voxel_size,
                     point[2] + dk as f32 * voxel_size,
                 ];
-                let v = vdw_sdf(y, atoms);
+                let v = vdw_sdf(y, atoms) - probe.max(d2.sqrt() * voxel_size);
                 if v > best {
                     best = v;
                 }
             }
         }
     }
-    best - probe
+    best
 }
 
 #[cfg(test)]
@@ -3026,6 +3221,28 @@ fn well_separated_atoms_volume_is_additive() {
     // And the midpoint really is below iso.
     let mid = sas_density([0.0, 0.0, 0.0], &atoms, probe, SAS_ALPHA);
     assert!(mid < SAS_ISO, "midpoint density {mid} ≥ iso {SAS_ISO}");
+}
+
+#[test]
+fn isolated_atom_contact_radius_survives_fractional_probe_steps() {
+    let atoms = [atom([0.13, -0.21, 0.41], 1.7, 0)];
+    let probe = 1.4;
+    for step in [0.25, 0.5, 1.0, 2.54] {
+        let reach = stencil_radius_voxels(probe, step);
+        for i in 0..128 {
+            let z = 1.0 - (2 * i + 1) as f32 / 128.0;
+            let angle = i as f32 * 2.3999631;
+            let r = (1.0 - z * z).sqrt();
+            let dir = [r * angle.cos(), r * angle.sin(), z];
+            let contact =
+                std::array::from_fn(|axis| atoms[0].pos[axis] + atoms[0].radius * dir[axis]);
+            let field = connolly_ses_field(contact, &atoms, probe, reach, step);
+            assert!(
+                field.abs() < 0.06 * step,
+                "dir={dir:?} step={step} field={field}"
+            );
+        }
+    }
 }
 
 #[test]

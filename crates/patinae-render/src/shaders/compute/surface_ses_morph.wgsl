@@ -24,13 +24,13 @@
 //
 // ## Implementation
 //
-// One thread per voxel, brute-force max over a ball stencil of radius
-// `stencil_radius_voxels`. The stencil extent is computed CPU-side from
-// `ceil(probe_radius / voxel_size)`. For typical probe = 1.4 Å and voxel
-// ~0.5 Å this is a 7^3 = 343 sample loop per voxel — not free, but the
-// dispatch is dwarfed by the MC pass that follows. A separable
-// approximation isn't safe here (the ball is not the box), and would
-// over-erode in concave pockets; brute force keeps the geometry honest.
+// A lattice sample outside the physical ball bounds the field at its
+// projection onto that ball from below: f is 1-Lipschitz, so subtract
+// the excess distance. This retains subvoxel probe radii without a
+// filtered texture or rounding the physical erosion up to a voxel.
+//
+// The MC normal stencil can reach (sqrt(3) + 1) cells from the interface.
+// Saturate beyond three cells to avoid infinities in empty spatial bins.
 //
 // ## Bind group layout (group 0)
 //
@@ -52,7 +52,7 @@ struct MorphParams {
     voxel_size: f32,
     probe_radius: f32,
     stencil_radius_voxels: u32,
-    _pad0: u32,
+    reliable_distance: f32,
     _pad1: u32,
 };
 
@@ -79,11 +79,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let by = i32(gid.y);
     let bz = i32(gid.z);
     let r = i32(params.stencil_radius_voxels);
-    // Compare squared offsets in voxel units against the squared stencil
-    // radius. Inclusive check (<=) keeps the boundary voxels in the ball.
-    let r2 = f32(r * r);
+    // Retain nearby diagonal witnesses within the per-axis halo.
+    let support = params.probe_radius / params.voxel_size + sqrt(3.0);
+    let r2 = support * support;
 
-    var max_sdf: f32 = -1.0e30;
+    let center = sample_clamped(bx, by, bz);
+    let band = 3.0 * params.voxel_size;
+    if (center >= band + params.probe_radius || center <= -band) {
+        textureStore(field_out, vec3<i32>(gid), vec4<f32>(0.0, 0.0, 0.0, clamp(center, -band, band)));
+        return;
+    }
+    var field = center - params.probe_radius;
     for (var dk: i32 = -r; dk <= r; dk = dk + 1) {
         for (var dj: i32 = -r; dj <= r; dj = dj + 1) {
             for (var di: i32 = -r; di <= r; di = di + 1) {
@@ -91,13 +97,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (d2 > r2) {
                     continue;
                 }
-                let v = sample_clamped(bx + di, by + dj, bz + dk);
-                max_sdf = max(max_sdf, v);
+                // Unvisited bins are at least one cell size away. Beyond the
+                // guaranteed clearance a missing atom can only lower this sample.
+                let v = min(sample_clamped(bx + di, by + dj, bz + dk), params.reliable_distance);
+                let distance = sqrt(d2) * params.voxel_size;
+                field = max(field, v - max(params.probe_radius, distance));
             }
         }
     }
 
-    let g_ses = max_sdf - params.probe_radius;
+    // The continuous probe-ball maximum minus the probe cannot exceed
+    // the local vdW distance. This also handles missing bins at the halo.
+    let g_ses = clamp(min(center, field), -band, band);
     // .xyz is unused — MC computes its own gradient from the .w channel via
     // central differences.
     textureStore(field_out, vec3<i32>(bx, by, bz), vec4<f32>(0.0, 0.0, 0.0, g_ses));

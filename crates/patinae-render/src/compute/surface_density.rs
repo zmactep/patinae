@@ -39,7 +39,7 @@ pub struct SurfaceAccelParams {
     pub origin: [f32; 3],
     pub cell_size: f32,
     pub dims: [u32; 3],
-    pub _pad: u32,
+    pub max_radius: f32,
 }
 
 impl SurfaceAccelParams {
@@ -228,6 +228,17 @@ impl SurfaceDensityCompute {
         obj_dynamic_offset: u32,
         inputs: &SurfaceDensityInputs,
     ) {
+        self.record(encoder, scene_bg, obj_dynamic_offset, inputs, None);
+    }
+
+    pub(crate) fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_bg: &wgpu::BindGroup,
+        obj_dynamic_offset: u32,
+        inputs: &SurfaceDensityInputs,
+        indirect: Option<&wgpu::Buffer>,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("patinae.surface_density.pass"),
             timestamp_writes: None,
@@ -235,10 +246,22 @@ impl SurfaceDensityCompute {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, scene_bg, &[obj_dynamic_offset]);
         pass.set_bind_group(1, &inputs.bind_group, &[]);
+        super::surface_density::dispatch_surface_grid(&mut pass, inputs.dims, indirect);
+    }
+}
+
+pub(crate) fn dispatch_surface_grid(
+    pass: &mut wgpu::ComputePass<'_>,
+    dims: [u32; 3],
+    indirect: Option<&wgpu::Buffer>,
+) {
+    if let Some(args) = indirect {
+        pass.dispatch_workgroups_indirect(args, 0);
+    } else {
         pass.dispatch_workgroups(
-            inputs.dims[0].div_ceil(WORKGROUP),
-            inputs.dims[1].div_ceil(WORKGROUP),
-            inputs.dims[2].div_ceil(WORKGROUP),
+            dims[0].div_ceil(WORKGROUP),
+            dims[1].div_ceil(WORKGROUP),
+            dims[2].div_ceil(WORKGROUP),
         );
     }
 }

@@ -27,8 +27,6 @@ use wgpu::util::DeviceExt;
 use crate::representations::surface::mc_tables::{pack_for_gpu, GpuMcTablesLayout};
 use crate::shader_source;
 
-pub const WORKGROUP: u32 = 4;
-
 /// Mirrors `McParams` in `surface_mc.wgsl`. 80 B.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -48,11 +46,11 @@ pub struct McParams {
     /// classification, different output topology.
     pub emit_lines: u32,
     pub _pad1: u32,
-    /// World-space cube-center bounds that this dispatch is allowed to emit.
+    /// Half-open cube-center bounds in integer tile-local lattice coordinates.
     /// Untiled surfaces use the full grid domain.
-    pub emit_core_min: [f32; 3],
+    pub emit_core_min: [u32; 3],
     pub _pad2: f32,
-    pub emit_core_max: [f32; 3],
+    pub emit_core_max: [u32; 3],
     pub _pad3: f32,
 }
 
@@ -62,6 +60,8 @@ impl McParams {
 
 pub struct SurfaceMcCompute {
     pub pipeline: wgpu::ComputePipeline,
+    prepare_retry_pipeline: wgpu::ComputePipeline,
+    budgeted_pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
     /// Packed Bourke tables. Created once, reused across dispatches.
     pub tables_buf: wgpu::Buffer,
@@ -123,7 +123,7 @@ impl SurfaceMcCompute {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(4),
+                        min_binding_size: wgpu::BufferSize::new(20),
                     },
                     count: None,
                 },
@@ -135,6 +135,16 @@ impl SurfaceMcCompute {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(24),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(4),
                     },
                     count: None,
                 },
@@ -154,14 +164,16 @@ impl SurfaceMcCompute {
             ),
         });
 
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("patinae.surface_mc.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("cs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let pipeline = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("patinae.surface_mc.pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
 
         let tables = pack_for_gpu();
         debug_assert_eq!(tables.len(), GpuMcTablesLayout::TOTAL_WORDS);
@@ -172,7 +184,9 @@ impl SurfaceMcCompute {
         });
 
         Self {
-            pipeline,
+            pipeline: pipeline("cs_main"),
+            prepare_retry_pipeline: pipeline("cs_prepare_retry"),
+            budgeted_pipeline: pipeline("cs_budgeted"),
             bind_group_layout,
             tables_buf,
         }
@@ -181,6 +195,7 @@ impl SurfaceMcCompute {
     /// Build all per-dispatch buffers + the bind group. The caller owns
     /// `vertex_buf` and `count_buf` so they can be re-bound elsewhere
     /// (e.g. as a vertex buffer in the translucent pass).
+    #[allow(clippy::too_many_arguments)]
     pub fn build_inputs(
         &self,
         device: &wgpu::Device,
@@ -189,6 +204,7 @@ impl SurfaceMcCompute {
         owner_view: &wgpu::TextureView,
         vertex_buf: &wgpu::Buffer,
         count_buf: &wgpu::Buffer,
+        overflow_mask: &wgpu::Buffer,
     ) -> SurfaceMcInputs {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_mc.params"),
@@ -220,6 +236,10 @@ impl SurfaceMcCompute {
                     resource: count_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: overflow_mask.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 5,
                     resource: vertex_buf.as_entire_binding(),
                 },
@@ -234,23 +254,42 @@ impl SurfaceMcCompute {
 
     /// Zero the vertex counter. Must be called before each dispatch.
     pub fn reset_counter(&self, queue: &wgpu::Queue, count_buf: &wgpu::Buffer) {
-        queue.write_buffer(count_buf, 0, bytemuck::bytes_of(&0u32));
+        queue.write_buffer(count_buf, 0, bytemuck::cast_slice(&[0u32; 2]));
     }
 
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, inputs: &SurfaceMcInputs) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("patinae.surface_mc.pass"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &inputs.bind_group, &[]);
-        // The shader processes (dims-1)³ cubes; round up by WORKGROUP. Cubes
-        // beyond `dims-1` early-return, so over-dispatching is safe.
-        pass.dispatch_workgroups(
-            inputs.dims[0].div_ceil(WORKGROUP),
-            inputs.dims[1].div_ceil(WORKGROUP),
-            inputs.dims[2].div_ceil(WORKGROUP),
-        );
+        super::surface_density::dispatch_surface_grid(&mut pass, inputs.dims, None);
+    }
+
+    pub(crate) fn prepare_retry(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &SurfaceMcInputs,
+        counts: &wgpu::Buffer,
+        args: &wgpu::Buffer,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.prepare_retry_pipeline);
+        pass.set_bind_group(0, &inputs.bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        drop(pass);
+        // Keep the indirect arguments separate from the bound writable counters.
+        encoder.copy_buffer_to_buffer(counts, 8, args, 0, 12);
+    }
+
+    pub(crate) fn retry(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &SurfaceMcInputs,
+        args: &wgpu::Buffer,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.budgeted_pipeline);
+        pass.set_bind_group(0, &inputs.bind_group, &[]);
+        pass.dispatch_workgroups_indirect(args, 0);
     }
 }
 
@@ -274,11 +313,11 @@ pub fn create_vertex_buffer(device: &wgpu::Device, max_vertices: u32) -> wgpu::B
     })
 }
 
-/// Convenience: allocate the atomic counter buffer (4 B). Single u32.
+/// Emitted and half-resolution counts, followed by three indirect dispatch dimensions.
 pub fn create_counter_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patinae.surface_mc.counter"),
-        size: 4,
+        size: 20,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,

@@ -28,9 +28,9 @@ struct McParams {
     invert_inside: u32,
     emit_lines:    u32,
     _pad1: u32,
-    emit_core_min: vec3<f32>,
+    emit_core_min: vec3<u32>,
     _pad2: f32,
-    emit_core_max: vec3<f32>,
+    emit_core_max: vec3<u32>,
     _pad3: f32,
 };
 
@@ -57,7 +57,15 @@ const TRI_COUNT_OFFSET: u32 = EDGE_VERTICES_OFFSET + 24u;  // 4376
 @group(0) @binding(1) var field_3d: texture_storage_3d<rgba16float, read>;
 @group(0) @binding(2) var owner_3d: texture_storage_3d<r32uint, read>;
 @group(0) @binding(3) var<storage, read> mc_tables: array<u32>;
-@group(0) @binding(4) var<storage, read_write> vertex_count: atomic<u32>;
+struct Counts {
+    emitted: atomic<u32>,
+    half: atomic<u32>,
+    retry_x: u32,
+    retry_y: u32,
+    retry_z: u32,
+};
+@group(0) @binding(4) var<storage, read_write> counts: Counts;
+@group(0) @binding(6) var<storage, read_write> overflow_mask: atomic<u32>;
 @group(0) @binding(5) var<storage, read_write> vertices: array<StdVertex>;
 
 fn sample_scalar(i: i32, j: i32, k: i32) -> f32 {
@@ -114,29 +122,7 @@ fn interp_gradient(g_a: vec3<f32>, g_b: vec3<f32>, va: f32, vb: f32) -> vec3<f32
     return g_a + t * (g_b - g_a);
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x + 1u >= params.dims.x || gid.y + 1u >= params.dims.y || gid.z + 1u >= params.dims.z) {
-        return;
-    }
-    let cube_center = params.bbox_min + (vec3<f32>(gid) + vec3<f32>(0.5, 0.5, 0.5)) * params.voxel_size;
-    if (cube_center.x < params.emit_core_min.x ||
-        cube_center.y < params.emit_core_min.y ||
-        cube_center.z < params.emit_core_min.z ||
-        cube_center.x >= params.emit_core_max.x ||
-        cube_center.y >= params.emit_core_max.y ||
-        cube_center.z >= params.emit_core_max.z) {
-        return;
-    }
-
-    // 8 cube corners — order matches CORNER_OFFSETS in mc_tables.rs.
-    var corner_val: array<f32, 8>;
-    var corner_pos: array<vec3<f32>, 8>;
-    var corner_grad: array<vec3<f32>, 8>;
-    var corner_owner: array<u32, 8>;
-
-    let base = vec3<i32>(i32(gid.x), i32(gid.y), i32(gid.z));
-    let offsets = array<vec3<u32>, 8>(
+const OFFSETS = array<vec3<u32>, 8>(
         vec3<u32>(0u, 0u, 0u),
         vec3<u32>(1u, 0u, 0u),
         vec3<u32>(1u, 1u, 0u),
@@ -147,25 +133,91 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec3<u32>(0u, 1u, 1u),
     );
 
-    var case_idx: u32 = 0u;
-    for (var c: u32 = 0u; c < 8u; c = c + 1u) {
-        let off = offsets[c];
-        let ix = base.x + i32(off.x);
-        let iy = base.y + i32(off.y);
-        let iz = base.z + i32(off.z);
-        let v = sample_scalar(ix, iy, iz);
-        corner_val[c] = v;
-        corner_pos[c] = params.bbox_min + vec3<f32>(f32(ix), f32(iy), f32(iz)) * params.voxel_size;
-        corner_grad[c] = central_gradient(ix, iy, iz);
-        corner_owner[c] = sample_owner(u32(ix), u32(iy), u32(iz));
-        if (corner_inside(v)) {
-            case_idx = case_idx | (1u << c);
+fn owns_cube(lo: vec3<u32>, hi: vec3<u32>) -> bool {
+    let center = (lo + hi) / 2u;
+    return all(center >= params.emit_core_min) && all(center < params.emit_core_max);
+}
+
+struct Cube {
+    values: array<f32, 8>,
+    mask: u32,
+};
+
+fn classify(lo: vec3<u32>, hi: vec3<u32>) -> Cube {
+    var cube: Cube;
+    for (var c = 0u; c < 8u; c++) {
+        let q = select(lo, hi, OFFSETS[c] != vec3<u32>(0u));
+        cube.values[c] = textureLoad(field_3d, vec3<i32>(q)).w;
+        if (corner_inside(cube.values[c])) { cube.mask |= 1u << c; }
+    }
+    return cube;
+}
+
+fn count_half(gid: vec3<u32>) {
+    let lo = gid * 2u;
+    let end = params.dims - 1u;
+    if (any(lo >= end)) { return; }
+    let hi = min(lo + 2u, end);
+    if (!owns_cube(lo, hi)) { return; }
+    let mask = classify(lo, hi).mask;
+    let n = mc_tables[TRI_COUNT_OFFSET + mask] * select(3u, 6u, params.emit_lines == 1u);
+    if (n > 0u) {
+        let old = atomicAdd(&counts.half, n);
+        if (old <= params.max_vertices && old + n > params.max_vertices) {
+            atomicOr(&overflow_mask, 2u);
         }
     }
+}
+
+// All tiles have emitted their full-detail mesh. Retry the whole part on
+// one shared coarser lattice only if at least one tile exceeded its cap.
+@compute @workgroup_size(1)
+fn cs_prepare_retry() {
+    let retry = (atomicLoad(&overflow_mask) & 1u) != 0u;
+    let groups = select(vec3<u32>(0u), (params.dims + 3u) / 4u, retry);
+    counts.retry_x = groups.x;
+    counts.retry_y = groups.y;
+    counts.retry_z = groups.z;
+    if (retry) { atomicStore(&counts.emitted, 0u); }
+}
+
+@compute @workgroup_size(4,4,4)
+fn cs_budgeted(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let mask = atomicLoad(&overflow_mask);
+    let stride = select(1u, select(2u, 4u, (mask & 2u) != 0u), (mask & 1u) != 0u);
+    emit_cube(gid, stride);
+}
+
+@compute @workgroup_size(4,4,4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    count_half(gid);
+    emit_cube(gid, 1u);
+}
+
+fn emit_cube(gid: vec3<u32>, stride: u32) {
+    let lo = gid * stride;
+    let end = params.dims - 1u;
+    if (any(lo >= end)) { return; }
+    let hi = min(lo + stride, end);
+    if (!owns_cube(lo, hi)) { return; }
+    let cube = classify(lo, hi);
+    let case_idx = cube.mask;
+    let corner_val = cube.values;
+    var corner_pos: array<vec3<f32>, 8>;
+    var corner_grad: array<vec3<f32>, 8>;
+    var corner_owner: array<u32, 8>;
 
     let edge_mask = mc_tables[EDGE_TABLE_OFFSET + case_idx];
     if (edge_mask == 0u) {
         return;
+    }
+
+    // Empty and interior cubes do not need owner or gradient texture loads.
+    for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+        let q = vec3<i32>(select(lo, hi, OFFSETS[c] != vec3<u32>(0u)));
+        corner_pos[c] = params.bbox_min + vec3<f32>(q) * params.voxel_size;
+        corner_grad[c] = central_gradient(q.x, q.y, q.z);
+        corner_owner[c] = sample_owner(u32(q.x), u32(q.y), u32(q.z));
     }
 
     // Interpolate vertex positions + gradients on each crossed edge.
@@ -197,9 +249,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // reservation back so the indirect draw never exceeds the allocated
     // vertex buffer even when many cubes race near the cap.
     let needed = n_tri * n_per_tri;
-    let base_idx = atomicAdd(&vertex_count, needed);
+    let base_idx = atomicAdd(&counts.emitted, needed);
     if (base_idx + needed > params.max_vertices) {
-        atomicSub(&vertex_count, needed);
+        atomicOr(&overflow_mask, 1u);
+        atomicSub(&counts.emitted, needed);
         return;
     }
 
@@ -232,7 +285,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             tri_owner_count = tri_owner_count + 1u;
         }
 
-        let fallback_owner = sample_owner(gid.x, gid.y, gid.z);
+        let fallback_owner = corner_owner[0];
         var primary_owner = fallback_owner;
         var secondary_owner = fallback_owner;
         var primary_count = 0u;

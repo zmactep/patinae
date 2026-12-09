@@ -47,7 +47,7 @@ struct SurfaceAccelParams {
     origin: vec3<f32>,
     cell_size: f32,
     dims: vec3<u32>,
-    _pad: u32,
+    max_radius: f32,
 };
 
 @group(1) @binding(0) var<uniform> params: SdfParams;

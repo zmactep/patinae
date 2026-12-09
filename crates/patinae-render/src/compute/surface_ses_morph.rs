@@ -19,11 +19,10 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::surface_density::WORKGROUP;
 use crate::shader_source;
 
 /// Mirrors `MorphParams` in `surface_ses_morph.wgsl`. 32 B
-/// (`vec3<u32>` + f32 + f32 + u32 + 2×u32 padding).
+/// (`vec3<u32>` + f32 + f32 + u32 + f32 + u32 padding).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MorphParams {
@@ -31,7 +30,8 @@ pub struct MorphParams {
     pub voxel_size: f32,
     pub probe_radius: f32,
     pub stencil_radius_voxels: u32,
-    pub _pad0: u32,
+    /// Distances below this limit are exact after the 27-bin atom lookup.
+    pub reliable_distance: f32,
     pub _pad1: u32,
 }
 
@@ -40,8 +40,7 @@ impl MorphParams {
 }
 
 /// Compute the integer ball-stencil radius (in voxels) that fully contains a
-/// sphere of radius `probe_radius` centred on a voxel. `ceil(probe / voxel)`
-/// — the WGSL pass uses `<=` against `r²` so the boundary cubes are sampled.
+/// sphere of radius `probe_radius`. The shader weights samples by physical distance.
 pub fn stencil_radius_voxels(probe_radius: f32, voxel_size: f32) -> u32 {
     if voxel_size <= 0.0 {
         return 0;
@@ -160,17 +159,22 @@ impl SurfaceSesMorphCompute {
     }
 
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, inputs: &SurfaceSesMorphInputs) {
+        self.record(encoder, inputs, None);
+    }
+
+    pub(crate) fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &SurfaceSesMorphInputs,
+        indirect: Option<&wgpu::Buffer>,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("patinae.surface_ses_morph.pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &inputs.bind_group, &[]);
-        pass.dispatch_workgroups(
-            inputs.dims[0].div_ceil(WORKGROUP),
-            inputs.dims[1].div_ceil(WORKGROUP),
-            inputs.dims[2].div_ceil(WORKGROUP),
-        );
+        super::surface_density::dispatch_surface_grid(&mut pass, inputs.dims, indirect);
     }
 }
 

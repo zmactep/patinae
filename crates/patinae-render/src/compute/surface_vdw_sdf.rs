@@ -21,7 +21,7 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::surface_density::{SurfaceAccelParams, WORKGROUP};
+use super::surface_density::SurfaceAccelParams;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source;
 
@@ -198,6 +198,17 @@ impl SurfaceVdwSdfCompute {
         obj_dynamic_offset: u32,
         inputs: &SurfaceVdwSdfInputs,
     ) {
+        self.record(encoder, scene_bg, obj_dynamic_offset, inputs, None);
+    }
+
+    pub(crate) fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_bg: &wgpu::BindGroup,
+        obj_dynamic_offset: u32,
+        inputs: &SurfaceVdwSdfInputs,
+        indirect: Option<&wgpu::Buffer>,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("patinae.surface_vdw_sdf.pass"),
             timestamp_writes: None,
@@ -205,11 +216,7 @@ impl SurfaceVdwSdfCompute {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, scene_bg, &[obj_dynamic_offset]);
         pass.set_bind_group(1, &inputs.bind_group, &[]);
-        pass.dispatch_workgroups(
-            inputs.dims[0].div_ceil(WORKGROUP),
-            inputs.dims[1].div_ceil(WORKGROUP),
-            inputs.dims[2].div_ceil(WORKGROUP),
-        );
+        super::surface_density::dispatch_surface_grid(&mut pass, inputs.dims, indirect);
     }
 }
 
