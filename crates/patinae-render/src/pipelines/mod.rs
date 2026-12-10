@@ -63,6 +63,23 @@ pub(crate) fn build_draw_pair(
     vertex_layout: wgpu::VertexBufferLayout<'static>,
     topology: wgpu::PrimitiveTopology,
 ) -> DrawPipelinePair {
+    build_draw_pair_with_shader(ctx, label_prefix, wgsl, bgls, vertex_layout, topology).0
+}
+
+struct DrawShader {
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+}
+
+// A representation with additional opaque variants can reuse the compiled module and layout.
+fn build_draw_pair_with_shader(
+    ctx: &RenderContext,
+    label_prefix: &str,
+    wgsl: &str,
+    bgls: &[&wgpu::BindGroupLayout],
+    vertex_layout: wgpu::VertexBufferLayout<'static>,
+    topology: wgpu::PrimitiveTopology,
+) -> (DrawPipelinePair, DrawShader) {
     let device = &ctx.device;
 
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -113,12 +130,40 @@ pub(crate) fn build_draw_pair(
         cache: None,
     });
 
+    let shader = DrawShader { module, layout };
+    let opaque = build_opaque_draw_pipeline(
+        ctx,
+        &format!("{label_prefix}.pipeline_opaque"),
+        &shader,
+        vertex_buffers,
+        topology,
+        "fs_opaque",
+    );
+    (
+        DrawPipelinePair {
+            translucent,
+            opaque,
+        },
+        shader,
+    )
+}
+
+fn build_opaque_draw_pipeline(
+    ctx: &RenderContext,
+    label: &str,
+    shader: &DrawShader,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    topology: wgpu::PrimitiveTopology,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
+    let device = &ctx.device;
+    let DrawShader { module, layout } = shader;
     let opaque_targets = opaque_color_target(ctx.color_format);
-    let opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("{label_prefix}.pipeline_opaque")),
-        layout: Some(&layout),
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: vertex_buffers,
@@ -137,19 +182,14 @@ pub(crate) fn build_draw_pair(
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_opaque"),
+            module,
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &opaque_targets,
         }),
         multiview_mask: None,
         cache: None,
-    });
-
-    DrawPipelinePair {
-        translucent,
-        opaque,
-    }
+    })
 }
 
 /// Single-target overlay pipeline. Used by visual surface samples such as

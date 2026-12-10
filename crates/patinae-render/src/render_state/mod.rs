@@ -5,6 +5,7 @@
 
 mod artifact_flow;
 mod capture_flow;
+mod cartoon_occlusion_flow;
 mod compute_build_flow;
 mod construction;
 mod culling_flow;

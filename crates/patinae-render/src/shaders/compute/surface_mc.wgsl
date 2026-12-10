@@ -34,18 +34,7 @@ struct McParams {
     _pad3: f32,
 };
 
-// 24 B packed mirror of `StdVertex` (mesh.rs / mesh.wgsl). Position is split
-// into three scalars so the storage layout is 4-B aligned (a `vec3<f32>` field
-// would force 16-B struct alignment → 32 B total, breaking the vertex-buffer
-// stride contract).
-struct StdVertex {
-    px: f32,
-    py: f32,
-    pz: f32,
-    normal_oct: u32,
-    group_id: u32,
-    flags: u32,
-};
+// {{INCLUDE_STD_VERTEX}}
 
 // MC table layout — must mirror GpuMcTablesLayout in mc_tables.rs.
 const EDGE_TABLE_OFFSET: u32 = 0u;

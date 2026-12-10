@@ -4,6 +4,7 @@
 //! encoder it already holds — no separate buffer marshalling.
 
 pub mod cartoon_extrude;
+pub(crate) mod cartoon_occlusion;
 pub mod cull;
 pub mod dot_build;
 pub mod ellipsoid_build;

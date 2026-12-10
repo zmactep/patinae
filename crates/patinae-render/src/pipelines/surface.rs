@@ -16,7 +16,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::{build_draw_pair_with_shader, build_opaque_draw_pipeline, DrawShader};
 use crate::representations::mesh::StdVertex;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::SURFACE_WGSL;
@@ -72,6 +72,8 @@ impl SurfaceParamsLayout {
 pub struct SurfacePipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub pipeline_opaque: wgpu::RenderPipeline,
+    shader: DrawShader,
+    unfiltered: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 impl SurfacePipeline {
@@ -80,7 +82,7 @@ impl SurfacePipeline {
         scene_layout: &SceneStoreLayout,
         surface_layout: &SurfaceParamsLayout,
     ) -> Self {
-        let pair = build_draw_pair(
+        let (pair, shader) = build_draw_pair_with_shader(
             ctx,
             "patinae.surface",
             SURFACE_WGSL,
@@ -96,6 +98,21 @@ impl SurfacePipeline {
         Self {
             pipeline: pair.translucent,
             pipeline_opaque: pair.opaque,
+            shader,
+            unfiltered: Default::default(),
         }
+    }
+
+    pub(crate) fn unfiltered(&self, ctx: &RenderContext) -> &wgpu::RenderPipeline {
+        self.unfiltered.get_or_init(|| {
+            build_opaque_draw_pipeline(
+                ctx,
+                "patinae.surface.opaque_unfiltered",
+                &self.shader,
+                &[Some(StdVertex::vertex_layout())],
+                wgpu::PrimitiveTopology::TriangleList,
+                "fs_opaque_unfiltered",
+            )
+        })
     }
 }

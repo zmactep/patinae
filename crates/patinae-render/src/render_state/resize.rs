@@ -6,6 +6,7 @@ use crate::picking::PickingMode;
 impl RenderState {
     pub fn resize(&mut self, viewport: (u32, u32)) {
         self.discard_capture_targets();
+        self.release_cartoon_occlusion_targets();
         let lazy_manual_picking = uses_lazy_manual_picking(self.memory.policy);
         let with_picking =
             self.picking.picking_mode != PickingMode::Disabled && !lazy_manual_picking;

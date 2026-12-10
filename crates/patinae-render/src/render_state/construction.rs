@@ -392,6 +392,7 @@ impl RenderState {
             },
 
             screen: ScreenRuntime {
+                cartoon_occlusion: None,
                 bindings: FrameBindings {
                     composite_bind_group,
                     silhouette_bind_group,

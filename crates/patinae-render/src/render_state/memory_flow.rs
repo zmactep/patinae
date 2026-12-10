@@ -74,6 +74,9 @@ impl RenderState {
         let mut ledger = GpuMemoryLedger::new();
 
         self.targets.record_memory(&mut ledger);
+        if let Some(occlusion) = &self.screen.cartoon_occlusion {
+            ledger.add_usage(GpuMemoryCategory::FrameTargets, occlusion.memory_usage());
+        }
         ledger.add_usage(GpuMemoryCategory::ViewportHandoff, self.memory.handoff);
         ledger.add_usage(GpuMemoryCategory::Postprocess, self.screen.aa.fixed_usage());
         self.capture.record_memory(&mut ledger);

@@ -41,7 +41,7 @@ impl RenderState {
         #[cfg(feature = "stats")]
         let opaque_ts = self.stats.render_pass_timestamp_writes(StatsPass::Opaque);
         #[cfg(not(feature = "stats"))]
-        let opaque_ts = None;
+        let opaque_ts: Option<wgpu::RenderPassTimestampWrites<'_>> = None;
 
         let clear = self.screen.aa.scene_clear_color(frame.background);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -63,7 +63,12 @@ impl RenderState {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: opaque_ts,
+            timestamp_writes: opaque_ts.clone().map(|mut ts| {
+                if frame.deferred_cartoons != 0 {
+                    ts.end_of_pass_write_index = None;
+                }
+                ts
+            }),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -71,7 +76,8 @@ impl RenderState {
         pass.set_bind_group(0, frame.uniform_bind_group, &[]);
         pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
         let mut current = None;
-        for key in &self.scene.draw_order {
+        let (cartoons, ordinary) = self.scene.draw_order.split_at(frame.deferred_cartoons);
+        for key in ordinary {
             let Some(entry) = self.scene.reps.get(key) else {
                 continue;
             };
@@ -85,6 +91,12 @@ impl RenderState {
                     rep.color_pipeline(&self.geometry, DrawPhase::Opaque, native_lines)
                 }) else {
                     continue;
+                };
+                let pipeline = if kind == crate::picking::RepKind::Surface && !cartoons.is_empty() {
+                    // This pass contains only fully visible, opaque surfaces.
+                    self.geometry.surface_pipeline.unfiltered(&self.ctx)
+                } else {
+                    pipeline
                 };
                 pass.set_pipeline(pipeline);
                 current = Some((kind, native_lines));
@@ -103,6 +115,19 @@ impl RenderState {
             }
         }
         self.record_maps_opaque(&mut pass);
+        drop(pass);
+        if !cartoons.is_empty() {
+            self.record_occluded_cartoons(
+                frame,
+                encoder,
+                target,
+                cartoons,
+                opaque_ts.map(|mut ts| {
+                    ts.beginning_of_pass_write_index = None;
+                    ts
+                }),
+            );
+        }
     }
 
     pub(super) fn record_translucent_pass(

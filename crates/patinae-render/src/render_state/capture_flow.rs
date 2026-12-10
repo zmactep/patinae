@@ -281,6 +281,7 @@ impl RenderState {
         self.render_frame(
             &mut encoder,
             RenderFrame {
+                deferred_cartoons: 0,
                 targets: &targets.frame,
                 bindings: &targets.bindings,
                 uniform_bind_group: &targets.uniforms.bind_group,

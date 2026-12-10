@@ -38,6 +38,8 @@ mod nucleic;
 pub mod tessellation;
 pub mod utils;
 
+use crate::passes::cartoon_occlusion::{CartoonClusters, CartoonOcclusionPass};
+
 use bytemuck::{Pod, Zeroable};
 use patinae_settings::{groups::RibbonSettings, ResolvedSettings};
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,6 +156,7 @@ fn cartoon_estimate_buffer_bytes(
 /// Lazy-allocated GPU resources for one rebuild. Buffers are reused
 /// across rebuilds when capacity permits.
 struct CartoonResources {
+    clusters: Option<CartoonClusters>,
     /// Vertex count emitted by compute before the CPU nucleotide tail.
     backbone_vertex_count: u32,
     params_buf: wgpu::Buffer,
@@ -235,6 +238,36 @@ impl CartoonRep {
             needs_dispatch: false,
             is_opaque_cache: true,
         }
+    }
+
+    pub(crate) fn clear_clusters(&mut self) {
+        if let Some(resources) = self.resources.as_mut() {
+            resources.clusters = None;
+        }
+    }
+
+    pub(crate) fn clusters(&self) -> Option<&CartoonClusters> {
+        self.resources.as_ref()?.clusters.as_ref()
+    }
+
+    pub(crate) fn prepare_clusters(
+        &mut self,
+        pass: &CartoonOcclusionPass,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+    ) -> bool {
+        let Some(resources) = self.resources.as_mut() else {
+            return false;
+        };
+        !self.needs_dispatch
+            && pass.prepare_clusters(
+                encoder,
+                device,
+                &resources.vertex_buf,
+                self.vertex_count,
+                &self.render_params_buffer,
+                &mut resources.clusters,
+            )
     }
 
     pub fn ensure_render_bind_group(
@@ -949,6 +982,7 @@ impl Representation for CartoonRep {
             // Bind group will be (re)built in `dispatch_compute_build`
             // against the shared compute pipeline.
             self.resources = Some(CartoonResources {
+                clusters: None,
                 backbone_vertex_count,
                 params_buf,
                 extrude_points_buf,
@@ -980,6 +1014,7 @@ impl Representation for CartoonRep {
                 bytemuck::cast_slice(&[total_vertices, 1u32, 0u32, 0u32]),
             );
             r.backbone_vertex_count = backbone_vertex_count;
+            r.clusters = None;
         }
 
         if !nucleic_vertices.is_empty() {
@@ -1011,6 +1046,9 @@ impl Representation for CartoonRep {
             usage.add(buffer_usage(&resources.runs_buf));
             usage.add(buffer_usage(&resources.vertex_buf));
             usage.add(buffer_usage(&resources.indirect_buf));
+        }
+        if let Some(occ) = self.clusters() {
+            usage.add(occ.memory_usage());
         }
         usage
     }

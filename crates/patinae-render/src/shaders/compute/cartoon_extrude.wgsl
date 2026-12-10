@@ -72,14 +72,7 @@ struct RunDescriptor {
     _pad: u32,
 };
 
-struct StdVertex {
-    px: f32,
-    py: f32,
-    pz: f32,
-    normal_oct: u32,
-    group_id: u32,
-    flags: u32,
-};
+// {{INCLUDE_STD_VERTEX}}
 
 @group(0) @binding(0) var<uniform> params: ExtrudeParams;
 @group(0) @binding(1) var<storage, read> extrude_points: array<ExtrudePoint>;

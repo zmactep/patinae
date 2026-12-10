@@ -77,9 +77,11 @@ impl RenderState {
         if self.screen.ssao_enabled {
             self.screen.ssao_frame_counter = self.screen.ssao_frame_counter.wrapping_add(1);
         }
+        let deferred_cartoons = self.prepare_cartoon_occlusion(encoder);
         self.render_frame(
             encoder,
             RenderFrame {
+                deferred_cartoons,
                 targets: &self.targets,
                 bindings: &self.screen.bindings,
                 uniform_bind_group: &self.ctx.frame.bind_group,

@@ -27,6 +27,7 @@ const WBOIT_WGSL: &str = include_str!("shaders/common/wboit.wgsl");
 const LIGHTING_WGSL: &str = include_str!("shaders/common/lighting.wgsl");
 const SCENE_WGSL: &str = include_str!("shaders/common/scene.wgsl");
 const PICKING_WGSL: &str = include_str!("shaders/picking/common.wgsl");
+const STD_VERTEX_WGSL: &str = include_str!("shaders/common/std_vertex.wgsl");
 const OCTAHEDRAL_WGSL: &str = include_str!("shaders/common/octahedral.wgsl");
 const CULL_COMMON_WGSL: &str = include_str!("shaders/compute/cull_common.wgsl");
 
@@ -69,6 +70,8 @@ pub const SURFACE_DENSITY_WGSL: &str = include_str!("shaders/compute/surface_den
 pub const SURFACE_VDW_SDF_WGSL: &str = include_str!("shaders/compute/surface_vdw_sdf.wgsl");
 pub const SURFACE_SES_MORPH_WGSL: &str = include_str!("shaders/compute/surface_ses_morph.wgsl");
 pub(crate) const SURFACE_INDEX_WGSL: &str = include_str!("shaders/compute/surface_index.wgsl");
+pub(crate) const CARTOON_OCCLUSION_WGSL: &str =
+    include_str!("shaders/compute/cartoon_occlusion.wgsl");
 pub const SURFACE_MC_WGSL: &str = include_str!("shaders/compute/surface_mc.wgsl");
 pub const PICKING_REPROJECT_WGSL: &str = include_str!("shaders/compute/picking_reproject.wgsl");
 pub const RAY_BUFFER_TO_TEXTURE_WGSL: &str =
@@ -161,6 +164,10 @@ pub fn expand(src: &str) -> String {
             }
             "// {{INCLUDE_PICKING}}" => {
                 out.push_str(PICKING_WGSL);
+                out.push('\n');
+            }
+            "// {{INCLUDE_STD_VERTEX}}" => {
+                out.push_str(STD_VERTEX_WGSL);
                 out.push('\n');
             }
             "// {{INCLUDE_OCTAHEDRAL}}" => {
@@ -268,6 +275,7 @@ mod tests {
             ("patinae.surface_vdw_sdf", SURFACE_VDW_SDF_WGSL),
             ("patinae.surface_ses_morph", SURFACE_SES_MORPH_WGSL),
             ("patinae.surface_index", SURFACE_INDEX_WGSL),
+            ("patinae.cartoon_occlusion", CARTOON_OCCLUSION_WGSL),
             ("patinae.surface_mc", SURFACE_MC_WGSL),
             ("patinae.picking_reproject", PICKING_REPROJECT_WGSL),
             ("patinae.ray_buffer_to_texture", RAY_BUFFER_TO_TEXTURE_WGSL),

@@ -132,6 +132,7 @@ fn write_atoms_for_object(
     let base = slot.atom_offset as usize;
     let mut idx = 0usize;
     let count = slot.atom_count as usize;
+    let mut common = RepMask::ALL;
     for atom in input.molecule.atoms() {
         if idx >= count {
             break;
@@ -162,8 +163,18 @@ fn write_atoms_for_object(
             alpha_pack_b,
         };
         store.atoms.set(base + idx, entry);
+        common = common.intersection(atom.repr.visible_reps);
         idx += 1;
     }
+    store
+        .slots
+        .get_mut(&input.object_id.0)
+        .expect("allocated source slot")
+        .fully_visible_reps = if idx == count && count != 0 {
+        common
+    } else {
+        RepMask::NONE
+    };
     // Trailing slots that weren't visited (atom_count > iter length) keep
     // their zeroed default — matches REPR=0 (invisible).
     debug_assert_eq!(
@@ -609,6 +620,8 @@ mod tests {
             store.sync_object(&input, DirtyFlags::ALL)
         };
         let atom_offset = slot.atom_offset as usize;
+        assert!(store.can_draw_unfiltered(ObjectId(7), RepMask::CARTOON));
+        assert!(!store.can_draw_unfiltered(ObjectId(7), RepMask::SURFACE));
         assert_eq!(
             store.atoms.cpu()[atom_offset].repr_flags,
             RepMask::CARTOON.0
@@ -624,6 +637,8 @@ mod tests {
             store.atoms.cpu()[atom_offset].repr_flags,
             RepMask::SURFACE.0
         );
+        assert!(!store.can_draw_unfiltered(ObjectId(7), RepMask::CARTOON));
+        assert!(store.can_draw_unfiltered(ObjectId(7), RepMask::SURFACE));
         assert_eq!(store.mask_lut.cpu()[0] & 1, 1);
 
         mol.get_atom_mut(AtomIndex(0)).unwrap().repr.visible_reps = RepMask::NONE;

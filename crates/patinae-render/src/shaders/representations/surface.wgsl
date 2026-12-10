@@ -117,6 +117,15 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     if !scene_atom_in_rep(scene_atom(global_id), REP_BIT_SURFACE) {
         discard;
     }
+    return opaque_color(input, global_id);
+}
+
+@fragment
+fn fs_opaque_unfiltered(input: VsOut) -> @location(0) vec4<f32> {
+    return opaque_color(input, obj.atom_offset + input.group);
+}
+
+fn opaque_color(input: VsOut, global_id: u32) -> vec4<f32> {
     let n = normalize(input.view_normal);
     let base = surface_blended_color(global_id, input.flags, input.world_pos);
     let view_dir = -input.view_pos;

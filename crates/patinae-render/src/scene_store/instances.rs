@@ -27,7 +27,8 @@ impl SceneStore {
         // group, irrespective of the number of copies using that group.
         let mut mask_tail = Vec::<u32>::new();
         let source_words = (self.next_atom_offset as usize).div_ceil(32);
-        for (&id, &slot) in &self.slots {
+        for (&id, object) in &self.slots {
+            let slot = object.slot;
             let source = self.object_entry(slot);
             let Some(table) = self.instance_tables.get(&id) else {
                 self.draw_offsets.insert(id, vec![slot.dynamic_offset()]);

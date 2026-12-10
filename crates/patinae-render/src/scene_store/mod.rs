@@ -164,6 +164,13 @@ pub struct ObjectSlot {
     pub table_index: u32,
 }
 
+#[derive(Clone, Copy)]
+struct SourceObject {
+    slot: ObjectSlot,
+    /// Intersection of the representation flags uploaded for this object's atoms.
+    fully_visible_reps: patinae_mol::RepMask,
+}
+
 impl ObjectSlot {
     pub fn dynamic_offset(&self) -> u32 {
         self.table_index * ObjectEntry::STRIDE as u32
@@ -583,7 +590,7 @@ pub struct SceneStore {
 
     /// Savings from reallocating inherited buffers, measured on each flush after a scene swap.
     reused_capacity_savings: Option<u64>,
-    slots: HashMap<u32, ObjectSlot>,
+    slots: HashMap<u32, SourceObject>,
     geometry_aliases: HashMap<u32, ObjectSlot>,
     instance_tables: HashMap<u32, patinae_mol::instancing::InstanceTable>,
     draw_offsets: HashMap<u32, Vec<u32>>,
@@ -644,11 +651,19 @@ impl SceneStore {
     pub fn slot(&self, object_id: ObjectId) -> Option<&ObjectSlot> {
         self.slots
             .get(&object_id.0)
+            .map(|source| &source.slot)
             .or_else(|| self.geometry_aliases.get(&object_id.0))
     }
 
     pub fn has_slot(&self, object_id: ObjectId) -> bool {
         self.slots.contains_key(&object_id.0)
+    }
+
+    pub(crate) fn can_draw_unfiltered(&self, object: ObjectId, rep: patinae_mol::RepMask) -> bool {
+        self.slots
+            .get(&object.0)
+            .is_some_and(|source| source.fully_visible_reps.is_visible(rep))
+            && !self.needs_raw_draw(object)
     }
 
     pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {
@@ -670,7 +685,7 @@ impl SceneStore {
     pub fn iter_atom_offsets(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.slots
             .iter()
-            .map(|(&object_id, slot)| (object_id, slot.atom_offset))
+            .map(|(&object_id, source)| (object_id, source.slot.atom_offset))
     }
 
     /// Returns byte-level SceneStore memory statistics.
@@ -772,12 +787,12 @@ impl SceneStore {
         let live_atoms = self
             .slots
             .values()
-            .map(|slot| u64::from(slot.atom_count))
+            .map(|source| u64::from(source.slot.atom_count))
             .sum();
         let live_bonds = self
             .slots
             .values()
-            .map(|slot| u64::from(slot.bond_count))
+            .map(|source| u64::from(source.slot.bond_count))
             .sum();
         SceneStoreFragmentationStats {
             live_atoms,
@@ -833,8 +848,8 @@ impl SceneStore {
         for object_id in removed {
             self.instance_tables.remove(&object_id);
             self.draw_offsets.remove(&object_id);
-            if let Some(slot) = self.slots.remove(&object_id) {
-                self.record_orphaned_slot(slot);
+            if let Some(source) = self.slots.remove(&object_id) {
+                self.record_orphaned_slot(source.slot);
             }
         }
         true
@@ -867,7 +882,7 @@ impl SceneStore {
         atom_count: u32,
         bond_count: u32,
     ) -> ObjectSlot {
-        if let Some(existing) = self.slots.get(&object_id.0).copied() {
+        if let Some(existing) = self.slots.get(&object_id.0).map(|source| source.slot) {
             if existing.atom_count == atom_count && existing.bond_count == bond_count {
                 return existing;
             }
@@ -918,7 +933,13 @@ impl SceneStore {
         // two atoms). Capacity grows; actual size set at write time.
         self.csr_indices.resize(2 * bond_total, 0);
 
-        self.slots.insert(object_id.0, slot);
+        self.slots.insert(
+            object_id.0,
+            SourceObject {
+                slot,
+                fully_visible_reps: patinae_mol::RepMask::NONE,
+            },
+        );
         self.grow_obj_table(self.next_table_index as usize);
         slot
     }
@@ -975,20 +996,20 @@ impl SceneStore {
             };
         }
 
-        let mut live_slots: Vec<(u32, ObjectSlot)> = self
+        let mut live_slots: Vec<_> = self
             .slots
             .iter()
-            .map(|(&object_id, &slot)| (object_id, slot))
+            .map(|(&object_id, &source)| (object_id, source))
             .collect();
-        live_slots.sort_by_key(|(_, slot)| slot.table_index);
+        live_slots.sort_by_key(|(_, source)| source.slot.table_index);
 
         let live_atom_count: usize = live_slots
             .iter()
-            .map(|(_, slot)| slot.atom_count as usize)
+            .map(|(_, source)| source.slot.atom_count as usize)
             .sum();
         let live_bond_count: usize = live_slots
             .iter()
-            .map(|(_, slot)| slot.bond_count as usize)
+            .map(|(_, source)| source.slot.bond_count as usize)
             .sum();
         let mut atoms = vec![AtomGpu::zeroed(); live_atom_count];
         let mut coords = vec![[0.0; 4]; live_atom_count];
@@ -1008,7 +1029,8 @@ impl SceneStore {
         let mut next_atom_offset = 0_u32;
         let mut next_bond_offset = 0_u32;
         let mut moved_objects = 0_u64;
-        for (table_index, (object_id, old_slot)) in live_slots.into_iter().enumerate() {
+        for (table_index, (object_id, source)) in live_slots.into_iter().enumerate() {
+            let old_slot = source.slot;
             let new_slot = ObjectSlot {
                 atom_offset: next_atom_offset,
                 atom_count: old_slot.atom_count,
@@ -1050,7 +1072,13 @@ impl SceneStore {
             entry.object_id = object_id;
             write_object_entry_bytes(&mut obj_table_cpu, new_slot.table_index, entry);
 
-            new_slots.insert(object_id, new_slot);
+            new_slots.insert(
+                object_id,
+                SourceObject {
+                    slot: new_slot,
+                    ..source
+                },
+            );
             next_atom_offset = next_atom_offset
                 .checked_add(new_slot.atom_count)
                 .expect("scene_store: compacted atom offset overflow");

@@ -248,6 +248,8 @@ pub(super) enum FramePurpose {
 
 /// Attachments and parameters for one invocation of the shared color passes.
 pub(super) struct RenderFrame<'a> {
+    /// Opaque cartoon draws moved after the surface depth pass for this viewport.
+    pub(super) deferred_cartoons: usize,
     pub(super) targets: &'a FrameTargets,
     pub(super) bindings: &'a FrameBindings,
     pub(super) uniform_bind_group: &'a wgpu::BindGroup,
@@ -277,6 +279,7 @@ pub(super) struct FrameBindings {
 }
 
 pub(super) struct ScreenRuntime {
+    pub(super) cartoon_occlusion: Option<crate::passes::cartoon_occlusion::CartoonOcclusionPass>,
     pub(super) bindings: FrameBindings,
     pub(super) composite: WboitComposite,
     /// Lazily created when silhouettes are enabled. Silhouettes read the
