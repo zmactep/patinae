@@ -25,6 +25,13 @@ use crate::GpuMemoryUsage;
 use patinae_mol::DirtyFlags;
 use patinae_settings::ResolvedSettings;
 
+/// Only scene sync owns its submissions and may wait for intermediate GPU results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildStage {
+    SceneSync,
+    Frame,
+}
+
 /// Resources every per-rep `record_compute_build` needs to record its GPU
 /// build dispatch. Bundled to keep the trait signature short and to let
 /// reps reach the shared `GeometryRuntime` (per-rep compute pipelines,
@@ -34,6 +41,7 @@ use patinae_settings::ResolvedSettings;
 /// instances cannot be constructed outside this crate
 /// (`GeometryRuntime`'s fields are crate-private).
 pub struct BuildCtx<'a> {
+    pub(crate) stage: BuildStage,
     pub(crate) encoder: &'a mut wgpu::CommandEncoder,
     pub(crate) scene_bg: &'a wgpu::BindGroup,
     pub(crate) object_coords_scene_bg: Option<&'a wgpu::BindGroup>,

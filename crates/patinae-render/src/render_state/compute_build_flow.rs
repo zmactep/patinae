@@ -1,6 +1,6 @@
 use super::state::*;
 use crate::picking::ObjectId;
-use crate::representations::BuildCtx;
+use crate::representations::{BuildCtx, BuildStage};
 
 impl RenderState {
     pub(super) fn dispatch_pending_compute_builds(&mut self) -> bool {
@@ -11,7 +11,7 @@ impl RenderState {
                 label: Some("patinae.sync.compute_build"),
             });
 
-        let dispatched = self.record_pending_compute_builds(&mut encoder);
+        let dispatched = self.record_pending_compute_builds(&mut encoder, BuildStage::SceneSync);
         if dispatched {
             self.ctx.queue.submit(std::iter::once(encoder.finish()));
         }
@@ -21,6 +21,7 @@ impl RenderState {
     pub(super) fn record_pending_compute_builds(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        stage: BuildStage,
     ) -> bool {
         let scene_bg = match self.scene.scene_store.bind_group() {
             Some(bg) => bg.clone(),
@@ -36,6 +37,7 @@ impl RenderState {
                 None => continue,
             };
             let mut ctx = BuildCtx {
+                stage,
                 encoder: &mut *encoder,
                 scene_bg: &scene_bg,
                 object_coords_scene_bg: object_coords_scene_bg.as_ref(),

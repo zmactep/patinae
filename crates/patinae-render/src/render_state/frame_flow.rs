@@ -186,7 +186,8 @@ impl RenderState {
         uniforms: &crate::FrameUniforms,
     ) -> u64 {
         let hash = hash_view_proj(&uniforms.view_proj);
-        let rebuilt = self.record_pending_compute_builds(encoder);
+        let rebuilt =
+            self.record_pending_compute_builds(encoder, crate::representations::BuildStage::Frame);
         self.prepare_instance_draws(encoder);
         self.dispatch_cull(encoder, uniforms, hash, rebuilt);
         hash

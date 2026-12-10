@@ -68,6 +68,7 @@ pub const BUILD_ELLIPSOID_WGSL: &str = include_str!("shaders/compute/build_ellip
 pub const SURFACE_DENSITY_WGSL: &str = include_str!("shaders/compute/surface_density.wgsl");
 pub const SURFACE_VDW_SDF_WGSL: &str = include_str!("shaders/compute/surface_vdw_sdf.wgsl");
 pub const SURFACE_SES_MORPH_WGSL: &str = include_str!("shaders/compute/surface_ses_morph.wgsl");
+pub(crate) const SURFACE_INDEX_WGSL: &str = include_str!("shaders/compute/surface_index.wgsl");
 pub const SURFACE_MC_WGSL: &str = include_str!("shaders/compute/surface_mc.wgsl");
 pub const PICKING_REPROJECT_WGSL: &str = include_str!("shaders/compute/picking_reproject.wgsl");
 pub const RAY_BUFFER_TO_TEXTURE_WGSL: &str =
@@ -266,6 +267,7 @@ mod tests {
             ("patinae.surface_density", SURFACE_DENSITY_WGSL),
             ("patinae.surface_vdw_sdf", SURFACE_VDW_SDF_WGSL),
             ("patinae.surface_ses_morph", SURFACE_SES_MORPH_WGSL),
+            ("patinae.surface_index", SURFACE_INDEX_WGSL),
             ("patinae.surface_mc", SURFACE_MC_WGSL),
             ("patinae.picking_reproject", PICKING_REPROJECT_WGSL),
             ("patinae.ray_buffer_to_texture", RAY_BUFFER_TO_TEXTURE_WGSL),

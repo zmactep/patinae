@@ -635,6 +635,7 @@ impl RenderState {
             return RepSyncOutcome::Unchanged;
         }
 
+        let exact_surface = self.unbudgeted_metal();
         let line_half_width = self.line_hit_half_width();
         let entry = self.scene.reps.entry(key).or_insert_with(|| {
             let rep = rep_catalog.construct(&self.ctx.device);
@@ -682,6 +683,17 @@ impl RenderState {
         } else {
             patinae_mol::DirtyFlags::ALL
         };
+
+        if kind == RepKind::Surface {
+            // The exact surface build is a renderer policy; apply it before every build.
+            if let Some(surface) = entry
+                .rep
+                .as_any_mut()
+                .downcast_mut::<crate::representations::surface::SurfaceRep>()
+            {
+                surface.set_exact_build_enabled(exact_surface);
+            }
+        }
 
         entry.rep.build(
             obj,

@@ -160,6 +160,7 @@ pub struct GeometryRuntime {
     pub(crate) surface_density_compute: SurfaceDensityCompute,
     pub(crate) surface_vdw_sdf_compute: SurfaceVdwSdfCompute,
     pub(crate) surface_ses_morph_compute: SurfaceSesMorphCompute,
+    pub(crate) surface_index_compute: crate::compute::surface_index::SurfaceIndexCompute,
     pub(crate) surface_mc_compute: SurfaceMcCompute,
     pub(crate) sphere_pipeline: SpherePipeline,
     pub(crate) stick_pipeline: StickPipeline,
@@ -353,6 +354,7 @@ pub(super) struct MemoryRuntime {
 }
 
 pub struct RenderState {
+    pub(super) backend: wgpu::Backend,
     pub(super) capture: super::capture_flow::CaptureCache,
     pub ctx: RenderContext,
     pub targets: FrameTargets,
@@ -371,6 +373,16 @@ pub struct RenderState {
     /// when the adapter doesn't expose `TIMESTAMP_QUERY`.
     #[cfg(feature = "stats")]
     pub(super) stats: FrameStatsCollector,
+}
+
+impl RenderState {
+    /// Large geometry optimizations were measured on native Metal.
+    /// Budgeted profiles keep their original allocation policy.
+    pub(super) fn unbudgeted_metal(&self) -> bool {
+        cfg!(target_vendor = "apple")
+            && self.backend == wgpu::Backend::Metal
+            && self.memory.policy.budget_bytes.is_none()
+    }
 }
 
 /// GPU resources prepared independently of the thread-local scene representations.

@@ -30,6 +30,7 @@
 
 mod constants;
 pub mod mc_tables;
+mod tiled_build;
 
 use bytemuck::{Pod, Zeroable};
 use patinae_settings::{ResolvedSettings, SurfaceMode as SettingSurfaceMode};
@@ -38,6 +39,7 @@ use wgpu::util::DeviceExt;
 use crate::compute::surface_density::{
     DensityParams, SurfaceAccelParams, SurfaceDensityCompute, SurfaceDensityInputs,
 };
+use crate::compute::surface_index::PackedSurface;
 use crate::compute::surface_mc::{
     create_counter_buffer, create_vertex_buffer, McParams, SurfaceMcInputs,
 };
@@ -141,10 +143,17 @@ pub struct SurfaceRep {
     needs_dispatch: bool,
     is_opaque_cache: bool,
     budget_coarsened: bool,
+
+    /// Exact-size buffers allowed by the renderer (backend and memory profile).
+    exact_enabled: bool,
+    /// One indexed draw over all tiles, present only for large exact builds.
+    packed: Option<PackedSurface>,
 }
 
 struct SurfacePart {
     chunks: Vec<SurfaceDrawChunk>,
+    /// Tiles of this part are emitted by `try_build_in_slots` into exact-size buffers.
+    slot_emission: bool,
 }
 
 struct SurfaceDrawChunk {
@@ -206,6 +215,23 @@ struct BuildSignature {
 }
 
 impl SurfaceRep {
+    fn record_geometry<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        packed: Option<&'a PackedSurface>,
+    ) {
+        if let Some(packed) = packed {
+            pass.set_vertex_buffer(0, packed.vertices.slice(..));
+            pass.set_index_buffer(packed.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..packed.index_count, 0, 0..1);
+            return;
+        }
+        for chunk in self.parts.iter().flat_map(|part| &part.chunks) {
+            pass.set_vertex_buffer(0, chunk.draw.vertex_buf.slice(..));
+            pass.draw_indirect(&chunk.draw.indirect_buf, 0);
+        }
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         Self::with_mode(device, SurfaceMode::Surface)
     }
@@ -233,7 +259,27 @@ impl SurfaceRep {
             needs_dispatch: false,
             is_opaque_cache: true,
             budget_coarsened: false,
+            exact_enabled: false,
+            packed: None,
         }
+    }
+
+    /// Allows or forbids exact-size buffers and the packed index for this surface.
+    ///
+    /// The renderer passes its policy (backend and memory profile) before every build.
+    /// Enabling takes effect at the next geometry rebuild; existing buffers stay valid.
+    /// Disabling releases the packed index at once and sends parts that are still pending to
+    /// the regular path; exact flat tiles of a finished build stay valid and are drawn instead.
+    pub(crate) fn set_exact_build_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.packed = None;
+        }
+        self.exact_enabled = enabled;
+    }
+
+    /// Packed opaque draw used by the color pass and by cartoon occlusion.
+    pub(crate) fn packed_opaque_draw(&self) -> Option<&PackedSurface> {
+        self.packed.as_ref().filter(|_| self.is_opaque_cache)
     }
 
     pub fn ensure_render_bind_group(
@@ -1028,7 +1074,8 @@ fn create_retry_dispatch_args(device: &wgpu::Device) -> wgpu::Buffer {
 
 fn allocate_draw_resources(device: &wgpu::Device, args: DrawAllocArgs) -> DrawResources {
     let max_vertices = args.max_vertices;
-    let vertex_buf = create_vertex_buffer(device, max_vertices);
+    // A zero logical size is the placeholder of exact slot emission; keep a valid 1-vertex buffer.
+    let vertex_buf = create_vertex_buffer(device, max_vertices.max(1));
     let counter_buf = create_counter_buffer(device);
     let indirect_buf = make_indirect_buf(device);
 
@@ -1286,13 +1333,6 @@ impl Representation for SurfaceRep {
                 (!tiles.is_empty()).then_some(tiles)
             })
             .collect();
-        if part_preps.is_empty() {
-            self.parts.clear();
-            self.last_build = None;
-            self.needs_dispatch = false;
-            return;
-        }
-
         let sig = BuildSignature {
             settings_hash,
             parts_hash: surface_parts_hash(&part_preps),
@@ -1300,21 +1340,45 @@ impl Representation for SurfaceRep {
         if self.last_build == Some(sig) {
             return;
         }
+        // The geometry changes from here on (rebuilt or cleared): the packed index is stale.
+        self.packed = None;
+        if part_preps.is_empty() {
+            self.parts.clear();
+            self.last_build = None;
+            self.needs_dispatch = false;
+            return;
+        }
         self.last_build = Some(sig);
 
         for (part_index, tiles) in part_preps.iter().enumerate() {
             if part_index >= self.parts.len() {
-                self.parts.push(SurfacePart { chunks: Vec::new() });
+                self.parts.push(SurfacePart {
+                    chunks: Vec::new(),
+                    slot_emission: false,
+                });
             }
 
             let part = &mut self.parts[part_index];
+            // Decided once per build; allocation here and emission later read the same flag.
+            let slot_emission = tiled_build::uses_slot_emission(
+                self.exact_enabled,
+                self.mode == SurfaceMode::Surface,
+                input.molecule.atom_count(),
+                tiles.len(),
+            );
+            part.slot_emission = slot_emission;
             for (tile_index, prep) in tiles.iter().enumerate() {
                 let max_vertices = max_vertices_for_tile(self.mode, prep);
-                let need_realloc = part
-                    .chunks
-                    .get(tile_index)
-                    .map(|chunk| chunk.draw.max_vertices < max_vertices)
-                    .unwrap_or(true);
+                // Physical size decides: exact buffers are smaller than the logical limit.
+                let need_realloc = slot_emission
+                    || part
+                        .chunks
+                        .get(tile_index)
+                        .map(|chunk| chunk.draw.vertex_buf.size() < u64::from(max_vertices) * 24)
+                        .unwrap_or(true);
+                let alloc = DrawAllocArgs {
+                    max_vertices: if slot_emission { 0 } else { max_vertices },
+                };
 
                 let dims = prep.dims;
                 let bbox_min = prep.bbox_min;
@@ -1352,13 +1416,13 @@ impl Representation for SurfaceRep {
                 };
 
                 if tile_index >= part.chunks.len() {
-                    let draw = allocate_draw_resources(device, DrawAllocArgs { max_vertices });
+                    let draw = allocate_draw_resources(device, alloc);
                     part.chunks.push(SurfaceDrawChunk {
                         draw,
                         pending: Some(pending),
                     });
                 } else if need_realloc {
-                    let draw = allocate_draw_resources(device, DrawAllocArgs { max_vertices });
+                    let draw = allocate_draw_resources(device, alloc);
                     part.chunks[tile_index] = SurfaceDrawChunk {
                         draw,
                         pending: Some(pending),
@@ -1395,6 +1459,10 @@ impl Representation for SurfaceRep {
                 usage.add(buffer_usage(&chunk.draw.indirect_buf));
             }
         }
+        if let Some(packed) = &self.packed {
+            usage.add(buffer_usage(&packed.vertices));
+            usage.add(buffer_usage(&packed.indices));
+        }
         usage
     }
 
@@ -1404,23 +1472,12 @@ impl Representation for SurfaceRep {
             None => return,
         };
         pass.set_bind_group(3, bg, &[]);
-        for part in &self.parts {
-            for chunk in &part.chunks {
-                let draw = &chunk.draw;
-                pass.set_vertex_buffer(0, draw.vertex_buf.slice(..));
-                pass.draw_indirect(&draw.indirect_buf, 0);
-            }
-        }
+        // Weighted blended transparency accumulates in the original per-tile draw order.
+        self.record_geometry(pass, self.packed_opaque_draw());
     }
 
     fn record_picking<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        for part in &self.parts {
-            for chunk in &part.chunks {
-                let draw = &chunk.draw;
-                pass.set_vertex_buffer(0, draw.vertex_buf.slice(..));
-                pass.draw_indirect(&draw.indirect_buf, 0);
-            }
-        }
+        self.record_geometry(pass, self.packed.as_ref());
     }
 
     /// Record the producer + MC dispatch chain into the shared encoder.
@@ -1433,6 +1490,11 @@ impl Representation for SurfaceRep {
         );
         if !self.needs_dispatch {
             return false;
+        }
+        if ctx.stage == crate::representations::BuildStage::SceneSync
+            && self.try_build_in_slots(ctx)
+        {
+            return true;
         }
         let density_compute = &ctx.pipelines.surface_density_compute;
         let vdw_sdf_compute = &ctx.pipelines.surface_vdw_sdf_compute;
@@ -1455,7 +1517,20 @@ impl Representation for SurfaceRep {
             )
         });
         let fields = SurfaceFields::new(ctx.device, dims, ses);
+        // New regular emission replaces geometry, so a packed index of the previous build is stale.
+        self.packed = None;
         for part in &mut self.parts {
+            if part.slot_emission && part.chunks.iter().any(|chunk| chunk.pending.is_some()) {
+                // The exact step did not run for this build: regular path at the logical reserve.
+                for chunk in &mut part.chunks {
+                    if let Some(pending) = &chunk.pending {
+                        chunk.draw.vertex_buf =
+                            create_vertex_buffer(ctx.device, pending.mc_params.max_vertices);
+                        chunk.draw.max_vertices = pending.mc_params.max_vertices;
+                    }
+                }
+                part.slot_emission = false;
+            }
             let overflow = make_storage_buffer(ctx.device, "patinae.surface.overflow", &[0u32]);
             let mut deferred = Vec::new();
             for chunk in &mut part.chunks {
@@ -1734,6 +1809,98 @@ fn assert_closed_mesh(vertices: &[[f32; 3]], tolerance: f32) {
     assert!(
         edges.values().all(|&count| count == 2),
         "open or non-manifold mesh"
+    );
+}
+
+#[cfg(test)]
+fn test_packed_triangle(device: &wgpu::Device) -> PackedSurface {
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 24,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    PackedSurface {
+        vertices: buffer(wgpu::BufferUsages::VERTEX),
+        indices: buffer(wgpu::BufferUsages::INDEX),
+        index_count: 3,
+    }
+}
+
+#[test]
+#[ignore = "requires real GPU"]
+fn gpu_withdrawn_exact_policy_stops_the_packed_draw_until_a_rebuild() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .expect("GPU adapter required; do not silently skip");
+    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut rep = SurfaceRep::new(&device);
+    rep.set_exact_build_enabled(true);
+    rep.packed = Some(test_packed_triangle(&device));
+    rep.set_exact_build_enabled(true);
+    assert!(
+        rep.packed_opaque_draw().is_some(),
+        "an unchanged policy keeps the packed index"
+    );
+    rep.set_exact_build_enabled(false);
+    assert!(
+        rep.packed_opaque_draw().is_none(),
+        "a budgeted or non-Metal policy must not keep the packed index"
+    );
+    rep.set_exact_build_enabled(true);
+    assert!(
+        rep.packed_opaque_draw().is_none(),
+        "re-enabling waits for the next exact build instead of reviving a dropped index"
+    );
+}
+
+#[test]
+#[ignore = "requires real GPU"]
+fn gpu_rebuild_without_surface_atoms_drops_the_packed_index() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .expect("GPU adapter required; do not silently skip");
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut rep = SurfaceRep::new(&device);
+    rep.packed = Some(test_packed_triangle(&device));
+    assert!(rep.packed_opaque_draw().is_some());
+
+    let mut hidden = patinae_mol::AtomBuilder::new()
+        .name("C")
+        .element_symbol("C")
+        .build();
+    hidden.repr.visible_reps = RepMask::NONE;
+    let molecule = patinae_mol::MoleculeBuilder::new("hidden")
+        .add_atom(hidden, lin_alg::f32::Vec3::new(0.0, 0.0, 0.0))
+        .build();
+    let coord_set = molecule.current_coord_set().expect("coord set");
+    let input = RenderObjectInput {
+        instances: None,
+        object_id: crate::ObjectId(1),
+        molecule: &molecule,
+        coord_set,
+        transform: crate::render_input::IDENTITY_TRANSFORM,
+        visible_reps: RepMask::SURFACE,
+        draw_reps: RepMask::SURFACE,
+        object_settings: None,
+        colors: crate::RenderAtomColors::Separate {
+            base: &[],
+            reps: &[],
+        },
+        atom_markers: &[],
+        recent_atom_markers: None,
+        marker_updates: &[],
+        has_markers: false,
+        lod: SceneLod::Auto,
+        dirty: DirtyFlags::ALL,
+    };
+    let settings = ResolvedSettings::resolve(&patinae_settings::Settings::default(), None);
+    rep.build(&input, &settings, DirtyFlags::ALL, &device, &queue);
+    assert!(
+        rep.packed_opaque_draw().is_none(),
+        "a surface without atoms must not keep drawing or picking the previous packed index"
     );
 }
 

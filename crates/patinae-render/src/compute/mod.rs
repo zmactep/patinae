@@ -14,6 +14,7 @@ pub mod ssao;
 pub mod stick_build;
 pub mod stick_lod_count;
 pub mod surface_density;
+pub(crate) mod surface_index;
 pub mod surface_mc;
 pub mod surface_ses_morph;
 pub mod surface_vdw_sdf;
@@ -153,4 +154,29 @@ pub(crate) fn make_compute_build_pipeline(
         pipeline,
         build_layout,
     }
+}
+
+/// Maps `buffer` after everything submitted so far and returns its words; `None` on failure.
+pub(crate) fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<Vec<u32>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+    rx.recv().ok()?.ok()?;
+    let words =
+        bytemuck::cast_slice::<u8, u32>(&buffer.slice(..).get_mapped_range().ok()?).to_vec();
+    buffer.unmap();
+    Some(words)
+}
+
+pub(crate) fn readback_buffer(device: &wgpu::Device, label: &str, words: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (words.max(1) * 4) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }

@@ -358,6 +358,7 @@ impl RenderState {
                 surface_vdw_sdf_compute,
                 surface_ses_morph_compute,
                 surface_mc_compute,
+                surface_index_compute: Default::default(),
                 sphere_pipeline,
                 stick_pipeline,
                 line_pipeline,
@@ -480,6 +481,7 @@ impl PreparedRenderState {
             stats,
         } = self;
         RenderState {
+            backend: ctx.device.adapter_info().backend,
             capture: Default::default(),
             ctx,
             targets,
