@@ -384,12 +384,9 @@ fn gpu_png_preserves_straight_colors_and_composites_antialiased_edges() {
         std::process::id()
     ));
     let background = [189u8, 111, 223];
-    let mut frame = FrameUniforms::default();
-    frame.proj[2][2] = -1.0;
-    frame.proj_inv = frame.proj;
-    frame.view_proj = frame.proj;
-    frame.light_intensity = [1.0, 0.0, 0.0, 0.0];
-    frame.light_counts[0] = 1.0;
+    let frame = FrameUniforms::default()
+        .with_test_camera(0.0, 1.0, false, (0.0, 1.0))
+        .with_flat_lighting();
 
     for mode in [
         crate::RasterAntialias::Off,

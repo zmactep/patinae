@@ -244,7 +244,7 @@ impl ResiSpec {
 }
 
 /// A single item in a residue specification
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResiItem {
     /// Single residue number (e.g., `100`)
     Single(i32),
@@ -259,30 +259,31 @@ pub enum ResiItem {
     InsCodeRange(i32, char, i32, char),
 }
 
-impl ResiItem {
-    /// Check if a residue matches this item
-    pub fn matches(&self, resv: i32, inscode: char) -> bool {
+impl std::fmt::Display for ResiItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResiItem::Single(v) => resv == *v,
-            ResiItem::Range(start, end) => resv >= *start && resv <= *end,
-            ResiItem::InsCode(v, code) => {
-                resv == *v && (inscode == *code || (*code == ' ' && inscode == ' '))
-            }
-            ResiItem::InsCodeRange(start_v, start_c, end_v, end_c) => {
-                // This simplified implementation compares residue numbers
-                // first and insertion codes only for exact endpoints.
-                if resv < *start_v || resv > *end_v {
-                    return false;
-                }
-                if resv == *start_v && inscode < *start_c {
-                    return false;
-                }
-                if resv == *end_v && inscode > *end_c {
-                    return false;
-                }
-                true
-            }
+            Self::Single(n) => write!(f, "{n}"),
+            Self::Range(start, end) => write!(f, "{start}-{end}"),
+            Self::InsCode(n, code) => write!(f, "{n}{code}"),
+            Self::InsCodeRange(start, first, end, last) => write!(f, "{start}{first}-{end}{last}"),
         }
+    }
+}
+
+impl ResiItem {
+    pub(crate) fn bounds(&self) -> ((i32, char), (i32, char)) {
+        match *self {
+            Self::Single(n) => ((n, '\0'), (n, char::MAX)),
+            Self::Range(start, end) => ((start, '\0'), (end, char::MAX)),
+            Self::InsCode(n, code) => ((n, code), (n, code)),
+            Self::InsCodeRange(start, first, end, last) => ((start, first), (end, last)),
+        }
+    }
+
+    /// Check if a residue matches this item.
+    pub fn matches(&self, resv: i32, inscode: char) -> bool {
+        let (lo, hi) = self.bounds();
+        (lo..=hi).contains(&(resv, inscode))
     }
 }
 

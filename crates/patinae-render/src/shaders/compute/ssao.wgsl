@@ -72,7 +72,7 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = vec2<i32>(gid.xy);
     let depth = textureLoad(depth_tex, px, 0);
-    if (depth >= 1.0) {
+    if (depth_is_background(depth)) {
         // Background — no occlusion.
         textureStore(out_ssao, px, vec4<f32>(1.0, 0.0, 0.0, 1.0));
         return;
@@ -134,7 +134,7 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let sample_px = vec2<i32>(sample_uv * dim_f);
         let scene_depth = textureLoad(depth_tex, sample_px, 0);
-        if (scene_depth >= 1.0) {
+        if (depth_is_background(scene_depth)) {
             continue;
         }
         // Reconstruct the actual scene point at that UV; compare its

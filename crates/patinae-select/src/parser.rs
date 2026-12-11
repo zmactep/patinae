@@ -6,13 +6,97 @@
 use crate::ast::{CompareOp, MacroSpec, PropertyValue, SelectionExpr};
 use crate::error::ParseError;
 use crate::keywords::{lookup, Keyword, KeywordType};
-use crate::lexer::{Token, TokenStream};
+use crate::lexer::{tokenize, tokenize_into, Token};
 use crate::pattern::{IntItem, IntSpec, Pattern, ResiItem, ResiSpec};
 
-/// Parse a selection string into an AST
-pub fn parse_selection(input: &str) -> Result<SelectionExpr, ParseError> {
-    let mut stream = TokenStream::from_str(input)?;
-    let expr = parse_expr(&mut stream, 0)?;
+pub(super) type SelectionReferences = Vec<(std::ops::Range<usize>, String)>;
+
+/// The parser cursor owns speculative reads and the references accepted by the grammar.
+struct TokenStream {
+    tokens: Vec<Token>,
+    pos: usize,
+    spans: Vec<std::ops::Range<usize>>,
+    references: SelectionReferences,
+}
+
+impl TokenStream {
+    fn new(input: &str, record_references: bool) -> Result<Self, ParseError> {
+        let mut spans = Vec::new();
+        let tokens = if record_references {
+            tokenize_into(input, Some(&mut spans))?
+        } else {
+            tokenize(input)?
+        };
+        Ok(Self {
+            tokens,
+            pos: 0,
+            spans,
+            references: Vec::new(),
+        })
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_n(&self, n: usize) -> Option<&Token> {
+        self.tokens.get(self.pos + n)
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        let token = self.peek()?.clone();
+        self.pos += 1;
+        Some(token)
+    }
+
+    fn is_eof(&self) -> bool {
+        matches!(self.peek(), Some(Token::Eof) | None)
+    }
+
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn set_position(&mut self, pos: usize) {
+        if let Some(next) = self.spans.get(pos) {
+            while self
+                .references
+                .last()
+                .is_some_and(|(span, _)| span.end > next.start)
+            {
+                self.references.pop();
+            }
+        }
+        self.pos = pos;
+    }
+
+    fn selection_reference(&mut self, first: usize, name: String) -> SelectionExpr {
+        if let Some(start) = self.spans.get(first) {
+            debug_assert!(self
+                .references
+                .last()
+                .is_none_or(|(span, _)| span.end <= start.start));
+            self.references
+                .push((start.start..self.spans[self.pos - 1].end, name.clone()));
+        }
+        SelectionExpr::Selection(name)
+    }
+}
+
+pub(super) fn parse_selection(input: &str) -> Result<SelectionExpr, ParseError> {
+    parse_stream(&mut TokenStream::new(input, false)?)
+}
+
+pub(super) fn parse_with_references(
+    input: &str,
+) -> Result<(SelectionExpr, SelectionReferences), ParseError> {
+    let mut stream = TokenStream::new(input, true)?;
+    let expr = parse_stream(&mut stream)?;
+    Ok((expr, stream.references))
+}
+
+fn parse_stream(stream: &mut TokenStream) -> Result<SelectionExpr, ParseError> {
+    let expr = parse_expr(stream, 0)?;
 
     // Ensure we consumed all input
     if !stream.is_eof() {
@@ -299,18 +383,20 @@ fn parse_primary(stream: &mut TokenStream) -> Result<SelectionExpr, ParseError> 
         }
         Token::Slash => parse_macro(stream),
         Token::Percent => {
+            let start = stream.position();
             stream.next();
             // Selection reference
             match stream.next() {
-                Some(Token::Ident(name)) => Ok(SelectionExpr::Selection(name)),
+                Some(Token::Ident(name)) => Ok(stream.selection_reference(start, name)),
                 _ => Err(ParseError::MissingArgument("selection name".to_string())),
             }
         }
         Token::Ident(ref s) => {
+            let start = stream.position();
             if s == "pk" && matches!(stream.peek_n(1), Some(Token::Asterisk)) {
                 stream.next();
                 stream.next();
-                return Ok(SelectionExpr::Selection("pk*".to_string()));
+                return Ok(stream.selection_reference(start, "pk*".to_owned()));
             }
 
             if let Some(kw) = lookup(s) {
@@ -342,13 +428,18 @@ fn parse_primary(stream: &mut TokenStream) -> Result<SelectionExpr, ParseError> 
                             stream.set_position(stream.position() - 1);
                             parse_macro(stream)
                         } else {
-                            Ok(SelectionExpr::Selection(s.clone()))
+                            Ok(stream.selection_reference(saved_pos, s.clone()))
                         }
                     }
                 }
             } else {
                 stream.next();
-                try_macro_or_fallback(stream, SelectionExpr::Selection(s.clone()))
+                if is_macro_ahead(stream) {
+                    stream.set_position(start);
+                    parse_macro(stream)
+                } else {
+                    Ok(stream.selection_reference(start, s.clone()))
+                }
             }
         }
         Token::Integer(n) => {
@@ -522,10 +613,14 @@ fn parse_sel1(stream: &mut TokenStream, kw: Keyword) -> Result<SelectionExpr, Pa
             let pattern = parse_pattern(stream)?;
             Ok(SelectionExpr::Stereo(pattern))
         }
-        Keyword::Selection => match stream.next() {
-            Some(Token::Ident(name)) => Ok(SelectionExpr::Selection(name)),
-            _ => Err(ParseError::MissingArgument("selection name".to_string())),
-        },
+        Keyword::Selection => {
+            // The keyword token was consumed just before its argument.
+            let name_position = stream.position();
+            match stream.next() {
+                Some(Token::Ident(name)) => Ok(stream.selection_reference(name_position - 1, name)),
+                _ => Err(ParseError::MissingArgument("selection name".to_string())),
+            }
+        }
         _ => Err(ParseError::UnknownKeyword(format!("{:?}", kw))),
     }
 }
@@ -894,28 +989,22 @@ fn parse_resi_with_inscode(s: &str) -> Result<(i32, Option<char>), ParseError> {
 /// Look ahead (without consuming) to check if a `/` appears before any non-macro token.
 /// This detects patterns like `1/CA`, `1+5/CA`, `100-200/CA` as macro notation
 /// rather than `resi 1 or 5/CA`.
-fn is_macro_ahead(stream: &mut TokenStream) -> bool {
-    let saved = stream.position();
-    let result = loop {
-        match stream.peek() {
-            Some(Token::Slash) => break true,
-            Some(
-                Token::Integer(_)
-                | Token::Plus
-                | Token::Minus
-                | Token::Colon
-                | Token::Ident(_)
-                | Token::Asterisk
-                | Token::Question
-                | Token::Backtick,
-            ) => {
-                stream.next();
-            }
-            _ => break false,
+fn is_macro_ahead(stream: &TokenStream) -> bool {
+    for token in &stream.tokens[stream.position()..] {
+        match token {
+            Token::Slash => return true,
+            Token::Integer(_)
+            | Token::Plus
+            | Token::Minus
+            | Token::Colon
+            | Token::Ident(_)
+            | Token::Asterisk
+            | Token::Question
+            | Token::Backtick => {}
+            _ => break,
         }
-    };
-    stream.set_position(saved);
-    result
+    }
+    false
 }
 
 /// Parse slash macro notation
@@ -1588,4 +1677,19 @@ mod tests {
             panic!("Expected Macro, got {:?}", expr);
         }
     }
+}
+
+#[test]
+fn test_token_stream() {
+    let mut stream = TokenStream::new("name CA", false).unwrap();
+    assert_eq!(stream.next(), Some(Token::Ident("name".to_string())));
+    assert_eq!(stream.next(), Some(Token::Ident("CA".to_string())));
+    assert_eq!(stream.next(), Some(Token::Eof));
+}
+
+#[test]
+fn test_token_stream_peek() {
+    let stream = TokenStream::new("name CA", false).unwrap();
+    assert_eq!(stream.peek(), Some(&Token::Ident("name".to_string())));
+    assert_eq!(stream.peek_n(1), Some(&Token::Ident("CA".to_string())));
 }

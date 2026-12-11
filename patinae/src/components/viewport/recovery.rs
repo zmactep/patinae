@@ -160,7 +160,7 @@ impl ViewportRenderer {
 
     pub(super) fn drop_transient_resources(&mut self) {
         self.pending_hover = None;
-        self.last_hover_submit = None;
+        self.last_completed_hover_key = None;
         self.viewport_gpu_image.clear();
         self.color_textures.clear();
         self.state.set_viewport_handoff(&[]);

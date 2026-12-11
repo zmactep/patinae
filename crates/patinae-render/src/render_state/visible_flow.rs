@@ -58,7 +58,7 @@ impl RenderState {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &frame.targets.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: crate::frame::MAIN_DEPTH.clear(),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

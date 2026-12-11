@@ -16,18 +16,15 @@ use wasm_bindgen::prelude::*;
 use patinae_cmd::CommandExecutor;
 use patinae_render::picking::readback::{PendingPick, PickReadbackTarget};
 use patinae_render::{
-    render_memory_policy_from_settings, FrameStatsHistory, PickingMode, RenderConfig,
-    RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryStage,
+    render_memory_policy_from_settings, FrameStatsHistory, PickOutcome, PickingMode,
+    PickingStateKey, RenderConfig, RenderMemoryPolicy, RenderMemoryProfile,
+    RenderMemoryRecoveryStage,
 };
-use patinae_scene::bridge::{
-    resolve_pick, CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
-};
+use patinae_scene::bridge::{CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels};
 use patinae_scene::{
-    expand_pick_to_selection, label_object_view, pick_expression_for_hit,
-    resolve_annotation_bundles, AnnotationColorSummary, CameraDelta, InputState, MeasurementKind,
-    Object, PickHit, ResolvedAnnotationBundle, Session, SessionAdapter,
+    label_object_view, resolve_annotation_bundles, AnnotationColorSummary, CameraDelta, InputState,
+    MeasurementKind, Object, PickHit, ResolvedAnnotationBundle, Session, SessionAdapter,
 };
-use patinae_select::{build_sele_command, select};
 
 use crate::picking::PickHitInfo;
 
@@ -40,11 +37,6 @@ mod png;
 #[path = "tasks.rs"]
 mod tasks;
 use tasks::browser_task_runner;
-
-/// Browser WebGPU readbacks can disturb frame pacing when every mousemove
-/// submits a hover pick. Only large Auto-LOD scenes use this cap; small scenes
-/// and cartoon-only hover keep the immediate path.
-const LARGE_LOD_HOVER_PICK_INTERVAL_MS: f64 = 33.0;
 
 // ---------------------------------------------------------------------------
 // Serializable types returned to JS
@@ -226,14 +218,6 @@ struct WebPerformanceSnapshot {
 }
 
 /// True when the hover state should be re-applied (the hit identity changed).
-fn hover_changed(prev: &Option<PickHit>, next: &Option<PickHit>) -> bool {
-    match (prev, next) {
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => true,
-        (Some(a), Some(b)) => a.object_name != b.object_name || a.atom_index != b.atom_index,
-    }
-}
-
 fn performance_now_ms() -> f64 {
     web_sys::window()
         .and_then(|window| window.performance())
@@ -264,7 +248,7 @@ async fn create_web_viewer(
 ) -> Result<WebViewer, JsValue> {
     let render_config = RenderConfig {
         picking: if picking_enabled {
-            PickingMode::Reprojected
+            PickingMode::FullTarget
         } else {
             PickingMode::Disabled
         },
@@ -275,68 +259,16 @@ async fn create_web_viewer(
         .await
         .map_err(|e| JsValue::from_str(&e))?;
 
-    let width = gpu.surface_config.width;
-    let height = gpu.surface_config.height;
-
-    let mut session = Session::new();
-    session.camera.set_aspect(width as f32 / height as f32);
-
-    let recovery = RenderMemoryRecoveryStage::normal(gpu.config.memory.profile);
-    let auto_memory_policy = gpu.config.memory;
-    let last_registry_generation = session.registry.generation();
-    let mut executor = CommandExecutor::new();
-    patinae_cmd::commands::io::register_download_handler(
-        executor.registry_mut(),
-        tasks::download_file,
+    let size = (gpu.surface_config.width, gpu.surface_config.height);
+    let mut state = WebState::new(
+        size,
+        gpu.config.memory,
+        picking_enabled,
+        browser_task_runner(),
     );
-
+    state.gpu = Some(gpu);
     Ok(WebViewer {
-        state: std::rc::Rc::new(RefCell::new(WebState {
-            session,
-            executor,
-            gpu: Some(gpu),
-            auto_memory_policy,
-            recovery,
-            last_registry_generation,
-            render_scene: CachedRenderScene::default(),
-            projected_labels: RefCell::new(ProjectedSceneLabels::default()),
-            input: InputState::new(),
-            manipulation: ViewportManipulation::default(),
-            interaction_macos: false,
-            display_scale: 1.0,
-            needs_redraw: true,
-            width,
-            height,
-            picking_enabled,
-            hover_hit: None,
-            pending_hover: None,
-            hover_epoch: 0,
-            pending_hover_epoch: None,
-            queued_hover: None,
-            pending_click: None,
-            last_completed_click: None,
-            perf_history: FrameStatsHistory::with_default_capacity(),
-            last_render_ms: 0.0,
-            last_poll_picks_ms: 0.0,
-            last_render_timings: render_loop::WebRenderTimings::default(),
-            render_count: 0,
-            hover_submitted: 0,
-            hover_completed: 0,
-            hover_stale: 0,
-            hover_queued: 0,
-            hover_deferred: 0,
-            hover_cancelled: 0,
-            click_submitted: 0,
-            click_completed: 0,
-            last_hover_submit_ms: f64::NEG_INFINITY,
-            pending_warnings: Vec::new(),
-            pending_output: Vec::new(),
-            tasks: browser_task_runner(),
-            aborts: HashMap::new(),
-            task_listener: None,
-            png_in_progress: false,
-            closed: false,
-        })),
+        state: std::rc::Rc::new(RefCell::new(state)),
     })
 }
 
@@ -377,12 +309,13 @@ struct WebState {
     /// `queued_hover`, so the GPU readback pipeline never has more than one
     /// hover request in flight.
     pending_hover: Option<PendingPick>,
-    /// Monotonic token for hover cancellation. Pending readbacks with older
-    /// epochs are discarded after cursor leave/out-of-bounds clears hover.
-    hover_epoch: u64,
-    pending_hover_epoch: Option<u64>,
     /// Latest hover position received while a readback is in flight.
     queued_hover: Option<(u32, u32)>,
+    /// Last in-viewport hover cursor position, used to re-query when the
+    /// camera, scene, LOD, or viewport changes under a stationary pointer.
+    last_hover_pos: Option<(u32, u32)>,
+    /// Renderer picking state key captured when the last hover pick submitted.
+    last_hover_state: Option<PickingStateKey>,
     /// In-flight GPU click pick. Same drop-while-busy rule.
     pending_click: Option<PendingPick>,
     /// Click hit collected by `poll_pending_picks` but not yet pulled by JS.
@@ -401,7 +334,6 @@ struct WebState {
     hover_cancelled: u64,
     click_submitted: u64,
     click_completed: u64,
-    last_hover_submit_ms: f64,
     pending_warnings: Vec<String>,
     pending_output: Vec<OutputMsg>,
 }
@@ -680,6 +612,70 @@ impl WebViewer {
 }
 
 impl WebState {
+    fn new(
+        (width, height): (u32, u32),
+        auto_memory_policy: RenderMemoryPolicy,
+        picking_enabled: bool,
+        tasks: patinae_cmd::tasks::TaskRunner,
+    ) -> Self {
+        let mut session = Session::new();
+        session.camera.set_aspect(width as f32 / height as f32);
+
+        let recovery = RenderMemoryRecoveryStage::normal(auto_memory_policy.profile);
+        let last_registry_generation = session.registry.generation();
+        let mut executor = CommandExecutor::new();
+        patinae_cmd::commands::io::register_download_handler(
+            executor.registry_mut(),
+            tasks::download_file,
+        );
+
+        Self {
+            session,
+            executor,
+            gpu: None,
+            auto_memory_policy,
+            recovery,
+            last_registry_generation,
+            render_scene: CachedRenderScene::default(),
+            projected_labels: RefCell::new(ProjectedSceneLabels::default()),
+            input: InputState::new(),
+            manipulation: ViewportManipulation::default(),
+            interaction_macos: false,
+            display_scale: 1.0,
+            needs_redraw: true,
+            width,
+            height,
+            picking_enabled,
+            hover_hit: None,
+            pending_hover: None,
+            queued_hover: None,
+            last_hover_pos: None,
+            last_hover_state: None,
+            pending_click: None,
+            last_completed_click: None,
+            perf_history: FrameStatsHistory::with_default_capacity(),
+            last_render_ms: 0.0,
+            last_poll_picks_ms: 0.0,
+            last_render_timings: render_loop::WebRenderTimings::default(),
+            render_count: 0,
+            hover_submitted: 0,
+            hover_completed: 0,
+            hover_stale: 0,
+            hover_queued: 0,
+            hover_deferred: 0,
+            hover_cancelled: 0,
+            click_submitted: 0,
+            click_completed: 0,
+            pending_warnings: Vec::new(),
+            pending_output: Vec::new(),
+            tasks,
+            aborts: HashMap::new(),
+            task_listener: None,
+            png_in_progress: false,
+            closed: false,
+        }
+    }
+
     // =======================================================================
     // Rendering
     // =======================================================================
@@ -757,7 +753,7 @@ impl WebState {
             gpu.rebuild_with_memory_policy(requested);
             gpu.resize(self.width, self.height);
         }
-        self.clear_pending_gpu_picks();
+        self.reset_pending_gpu_picks_for_new_renderer();
         self.session.registry.mark_all_dirty();
         self.last_registry_generation = self.session.registry.generation();
         self.needs_redraw = true;
@@ -791,8 +787,10 @@ impl WebState {
                 gpu.rebuild_with_memory_profile(base_profile);
                 gpu.resize(self.width, self.height);
             }
+            self.reset_pending_gpu_picks_for_new_renderer();
+        } else {
+            self.cancel_pending_gpu_picks();
         }
-        self.clear_pending_gpu_picks();
         self.session.registry.mark_all_dirty();
         self.last_registry_generation = self.session.registry.generation();
         self.needs_redraw = true;
@@ -802,10 +800,25 @@ impl WebState {
         );
     }
 
-    fn clear_pending_gpu_picks(&mut self) {
-        self.pending_hover = None;
-        self.pending_hover_epoch = None;
+    /// Keep cancelled tokens until the GPU readbacks have been drained.
+    fn cancel_pending_gpu_picks(&mut self) {
+        if let Some(pending) = &mut self.pending_hover {
+            pending.cancel();
+        }
+        if let Some(pending) = &mut self.pending_click {
+            pending.cancel();
+        }
         self.queued_hover = None;
+        self.last_hover_state = None;
+    }
+
+    /// Release all pending pick tokens immediately after the renderer itself
+    /// has been rebuilt or replaced (so previous GPU readback slots no longer
+    /// exist).
+    fn reset_pending_gpu_picks_for_new_renderer(&mut self) {
+        self.pending_hover = None;
+        self.queued_hover = None;
+        self.last_hover_state = None;
         self.pending_click = None;
     }
 
@@ -844,7 +857,7 @@ impl WebState {
         self.manipulation
             .set_modifiers(modifiers, self.interaction_macos);
         if self.manipulation.is_reserved() {
-            self.clear_pending_gpu_picks();
+            self.cancel_pending_gpu_picks();
             self.apply_hover_hit(None);
         }
     }
@@ -852,9 +865,13 @@ impl WebState {
     fn cancel_pointer(&mut self) {
         self.manipulation.cancel();
         self.input.reset();
-        self.clear_pending_gpu_picks();
+        self.clear_pointer_picks();
+    }
+
+    fn clear_pointer_picks(&mut self) {
+        self.cancel_pending_gpu_picks();
+        self.last_hover_pos = None;
         self.apply_hover_hit(None);
-        self.needs_redraw = true;
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32, button: u32, modifiers: u32) {
@@ -913,6 +930,9 @@ impl WebState {
 
     /// Enable or disable cursor-based atom picking (default: disabled).
     pub fn set_picking_enabled(&mut self, enabled: bool) {
+        if self.picking_enabled && !enabled {
+            self.clear_pointer_picks();
+        }
         self.picking_enabled = enabled;
     }
 
@@ -949,35 +969,25 @@ impl WebState {
             return;
         }
 
+        self.last_hover_pos = Some((x, y));
         self.queue_or_submit_hover(x, y);
     }
 
     fn cancel_hover_request(&mut self) {
-        self.hover_epoch = self.hover_epoch.wrapping_add(1);
+        if let Some(pending) = &mut self.pending_hover {
+            pending.cancel();
+        }
         self.hover_cancelled = self.hover_cancelled.saturating_add(1);
         self.queued_hover = None;
+        self.last_hover_pos = None;
+        self.last_hover_state = None;
         self.apply_hover_hit(None);
     }
 
     /// Apply the hover-target / sele-overlap effects of a hover pick result.
     fn apply_hover_hit(&mut self, new_hit: Option<PickHit>) {
-        let mode = self.session.settings.ui.mouse_selection_mode as i32;
-
-        if let Some(hit) = new_hit.as_ref() {
-            if let Some(mol_obj) = self.session.registry.get_molecule(&hit.object_name) {
-                let mol = mol_obj.molecule();
-                let sel = expand_pick_to_selection(hit, mode, mol);
-                self.session.set_hover(patinae_scene::HoverTarget {
-                    object: hit.object_name.clone(),
-                    selection: sel,
-                });
-            } else {
-                self.session.clear_hover();
-            }
-        } else {
-            self.session.clear_hover();
-        }
-
+        let mode = self.session.settings.ui.mouse_selection_mode;
+        self.session.set_hover_from_pick(new_hit.as_ref(), mode);
         self.hover_hit = new_hit;
         self.needs_redraw = true;
     }
@@ -996,7 +1006,7 @@ impl WebState {
             let x = screen_x.max(0.0) as u32;
             let y = screen_y.max(0.0) as u32;
             if x < self.width && y < self.height {
-                self.submit_gpu_pick(x, y, /*for_click=*/ true);
+                self.submit_gpu_pick(x, y, PickReadbackTarget::Click);
             }
         }
         JsValue::NULL
@@ -1117,7 +1127,10 @@ impl WebState {
             hover_stale: self.hover_stale,
             hover_queued: self.hover_queued,
             hover_deferred: self.hover_deferred,
-            hover_throttle_active: self.hover_throttle_active(),
+            hover_throttle_active: self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.state.hover_throttle_active()),
             hover_cancelled: self.hover_cancelled,
             click_submitted: self.click_submitted,
             click_completed: self.click_completed,
@@ -1147,48 +1160,28 @@ impl WebState {
     /// Run the same session-side effects that the CPU `pick_at_screen` runs
     /// for a click hit (selection command + indicator hit info).
     fn apply_click_hit(&mut self, hit: Option<PickHit>) -> Option<PickHitInfo> {
-        let (cmd, hit_info) = if let Some(ref hit) = hit {
-            if let Some(mol_obj) = self.session.registry.get_molecule(&hit.object_name) {
-                let mol = mol_obj.molecule();
-                let mode = self.session.settings.ui.mouse_selection_mode as i32;
-
-                let cmd = pick_expression_for_hit(hit, mode, mol).and_then(|expr| {
-                    let overlaps_sele = self.session.selections.get("sele").is_some_and(|entry| {
-                        let sel = expand_pick_to_selection(hit, mode, mol);
-                        select(mol, &entry.expression)
-                            .map(|sele| sel.intersection(&sele).any())
-                            .unwrap_or(false)
-                    });
-                    let has_sele = self.session.selections.contains("sele");
-                    build_sele_command(&expr, overlaps_sele, has_sele)
-                });
-
-                let info = PickHitInfo::from_hit(hit, mode, mol);
-                (cmd, Some(info))
-            } else {
-                (None, None)
-            }
-        } else {
-            let cmd = if self.session.selections.contains("sele") {
-                Some("deselect sele".to_string())
-            } else {
-                None
-            };
-            (cmd, None)
+        let hit_info = hit.as_ref().and_then(|hit| {
+            let object = self.session.registry.get_molecule(&hit.object_name)?;
+            let mode = self.session.settings.ui.mouse_selection_mode.into();
+            Some(PickHitInfo::from_hit(hit, mode, object.molecule()))
+        });
+        let mut adapter = SessionAdapter {
+            session: &mut self.session,
+            render_context: None,
+            default_size: (self.width, self.height),
+            needs_redraw: &mut self.needs_redraw,
         };
-
-        if let Some(ref cmd) = cmd {
-            // Web viewer doesn't currently implement `CaptureRenderer`, so
-            // commands that need a render context (`png`, `movie render`)
-            // will fail silently. Selection / view / colour commands work
-            // without one. A web-side `CaptureRenderer` impl is future work.
-            let mut adapter = SessionAdapter {
-                session: &mut self.session,
-                render_context: None,
-                default_size: (self.width, self.height),
-                needs_redraw: &mut self.needs_redraw,
-            };
-            let _ = self.executor.do_with_options(&mut adapter, cmd, true);
+        let result =
+            patinae_cmd::commands::picking::selection_command_for_pick(&adapter, hit.as_ref())
+                .and_then(|command| {
+                    if let Some(command) = command {
+                        self.executor
+                            .do_with_options(&mut adapter, &command, true)?;
+                    }
+                    Ok(())
+                });
+        if let Err(error) = result {
+            log::warn!("Selection pick failed: {error}");
         }
 
         self.needs_redraw = true;
@@ -1198,56 +1191,38 @@ impl WebState {
     /// Submit a GPU pick pass via patinae-render's async API. The resulting
     /// `PendingPick` is stored in either `pending_hover` or `pending_click`;
     /// `poll_pending_picks` drains it once the GPU readback lands.
-    fn submit_gpu_pick(&mut self, x: u32, y: u32, for_click: bool) {
+    fn submit_gpu_pick(&mut self, x: u32, y: u32, target: PickReadbackTarget) {
+        if !self.picking_enabled {
+            return;
+        }
         let gpu = match self.gpu.as_mut() {
             Some(g) => g,
             None => return,
         };
-        let target = if for_click {
-            PickReadbackTarget::Click
-        } else {
-            PickReadbackTarget::Hover
-        };
         let Some(pending) = gpu.state.submit_pick_with_target(x, y, target) else {
             return;
         };
-        if for_click {
+        if target == PickReadbackTarget::Click {
             self.click_submitted = self.click_submitted.saturating_add(1);
             self.pending_click = Some(pending);
         } else {
-            self.last_hover_submit_ms = performance_now_ms();
+            self.queued_hover = None;
             self.hover_submitted = self.hover_submitted.saturating_add(1);
-            self.pending_hover_epoch = Some(self.hover_epoch);
+            self.last_hover_state = Some(gpu.state.picking_state_key());
             self.pending_hover = Some(pending);
         }
     }
 
-    fn hover_throttle_active(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|gpu| {
-            gpu.state.sphere_lod_diagnostics().active || gpu.state.stick_lod_diagnostics().active
-        })
-    }
-
-    fn hover_pick_due(&self, now_ms: f64) -> bool {
-        !self.hover_throttle_active()
-            || now_ms - self.last_hover_submit_ms >= LARGE_LOD_HOVER_PICK_INTERVAL_MS
-    }
-
     fn queue_or_submit_hover(&mut self, x: u32, y: u32) {
+        self.queued_hover = Some((x, y));
         if self.pending_hover.is_some() {
             self.hover_queued = self.hover_queued.saturating_add(1);
-            self.queued_hover = Some((x, y));
             return;
         }
-
-        if !self.hover_pick_due(performance_now_ms()) {
+        self.submit_queued_hover_if_due();
+        if self.queued_hover.is_some() {
             self.hover_deferred = self.hover_deferred.saturating_add(1);
-            self.queued_hover = Some((x, y));
-            return;
         }
-
-        self.queued_hover = None;
-        self.submit_gpu_pick(x, y, /*for_click=*/ false);
     }
 
     fn submit_queued_hover_if_due(&mut self) {
@@ -1257,54 +1232,77 @@ impl WebState {
         let Some((x, y)) = self.queued_hover else {
             return;
         };
-        if !self.hover_pick_due(performance_now_ms()) {
-            return;
+        self.submit_gpu_pick(x, y, PickReadbackTarget::Hover);
+    }
+
+    fn finish_hover_pick(&mut self, outcome: PickOutcome) {
+        self.pending_hover = None;
+
+        let hit = self
+            .render_scene
+            .resolve_pick(outcome, &self.session)
+            .resolved();
+        if let Some(hit) = hit {
+            self.hover_completed = self.hover_completed.saturating_add(1);
+            if self.hover_hit.as_ref().map(PickHit::source_atom)
+                != hit.as_ref().map(PickHit::source_atom)
+            {
+                self.apply_hover_hit(hit);
+            }
+        } else {
+            self.hover_stale = self.hover_stale.saturating_add(1);
+            if self.queued_hover.is_none()
+                && !self.input.any_button_pressed()
+                && !self.manipulation.is_reserved()
+            {
+                self.queued_hover = self.last_hover_pos;
+            }
         }
-        self.queued_hover = None;
-        self.submit_gpu_pick(x, y, /*for_click=*/ false);
+    }
+
+    fn finish_click_pick(&mut self, outcome: PickOutcome) {
+        self.pending_click = None;
+        if let Some(hit) = self
+            .render_scene
+            .resolve_pick(outcome, &self.session)
+            .resolved()
+        {
+            self.last_completed_click = Some(self.apply_click_hit(hit));
+            self.click_completed = self.click_completed.saturating_add(1);
+        }
     }
 
     /// Try to drain any in-flight GPU picks. JS calls this every rAF so
     /// readbacks complete even when no visible redraw is pending.
     pub fn poll_pending_picks(&mut self) {
         // Hover.
-        let hover_raw = match (self.pending_hover.as_ref(), self.gpu.as_ref()) {
+        let hover_outcome = match (self.pending_hover.as_ref(), self.gpu.as_ref()) {
             (Some(pending), Some(gpu)) => gpu.state.try_collect_pick(pending),
             _ => None,
         };
-        if let Some(raw) = hover_raw {
-            let stale = self.pending_hover_epoch != Some(self.hover_epoch);
-            self.pending_hover = None;
-            self.pending_hover_epoch = None;
-
-            if !stale {
-                self.hover_completed = self.hover_completed.saturating_add(1);
-                let hit = raw
-                    .and_then(|h| resolve_pick(h, self.render_scene.object_names(), &self.session));
-                if hover_changed(&self.hover_hit, &hit) {
-                    self.apply_hover_hit(hit);
+        if let Some(outcome) = hover_outcome {
+            self.finish_hover_pick(outcome);
+        }
+        if self.pending_hover.is_none()
+            && self.queued_hover.is_none()
+            && !self.input.any_button_pressed()
+            && !self.manipulation.is_reserved()
+        {
+            if let (Some((x, y)), Some(gpu)) = (self.last_hover_pos, self.gpu.as_ref()) {
+                if self.last_hover_state != Some(gpu.state.picking_state_key()) {
+                    self.queued_hover = Some((x, y));
                 }
-            } else {
-                self.hover_stale = self.hover_stale.saturating_add(1);
             }
-
-            self.submit_queued_hover_if_due();
         }
         self.submit_queued_hover_if_due();
 
         // Click.
-        if let Some(pending) = self.pending_click.as_ref() {
-            if let Some(gpu) = self.gpu.as_ref() {
-                if let Some(raw) = gpu.state.try_collect_pick(pending) {
-                    self.pending_click = None;
-                    let hit = raw.and_then(|h| {
-                        resolve_pick(h, self.render_scene.object_names(), &self.session)
-                    });
-                    let info = self.apply_click_hit(hit);
-                    self.last_completed_click = Some(info);
-                    self.click_completed = self.click_completed.saturating_add(1);
-                }
-            }
+        let click_outcome = match (self.pending_click.as_ref(), self.gpu.as_ref()) {
+            (Some(pending), Some(gpu)) => gpu.state.try_collect_pick(pending),
+            _ => None,
+        };
+        if let Some(outcome) = click_outcome {
+            self.finish_click_pick(outcome);
         }
     }
 
@@ -1861,4 +1859,96 @@ mod tests {
         assert!(labels.multicolor);
         assert_eq!(labels.color, [0.13, 0.83, 0.93]);
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn web_picking_test_state() -> WebState {
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+    use patinae_scene::MoleculeObject;
+
+    let mut mol = ObjectMolecule::new("m1");
+    mol.add_atom(Atom::new("CA", Element::Carbon));
+    mol.add_coord_set(CoordSet::from_vec3(&[lin_alg::f32::Vec3::new(
+        0.0, 0.0, 0.0,
+    )]));
+
+    let runner = patinae_cmd::tasks::TaskRunner::new(
+        0,
+        patinae_cmd::tasks::TaskConfig::default(),
+        Box::new(patinae_cmd::tasks::TaskTime::default),
+    );
+    let mut state = WebState::new((64, 64), RenderMemoryPolicy::performance(), true, runner);
+    state
+        .session
+        .registry
+        .add(MoleculeObject::with_name(mol, "m1"));
+    state.render_scene.prepare(&mut state.session);
+    state
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn disabling_web_picking_forgets_hover_before_the_next_poll() {
+    let mut state = web_picking_test_state();
+    let id = state.session.registry.render_id("m1").unwrap();
+    state.finish_hover_pick(PickOutcome::Hit(patinae_render::PickHit {
+        rep_kind: patinae_render::RepKind::Sphere,
+        object_id: patinae_render::ObjectId(id.get()),
+        atom_id: 0,
+        instance: None,
+    }));
+    assert!(state.session.hover_target.is_some());
+    state.last_hover_pos = Some((16, 16));
+    state.queue_or_submit_hover(16, 16);
+    state.set_picking_enabled(false);
+    state.poll_pending_picks();
+    assert!(state.session.hover_target.is_none());
+    assert!(state.queued_hover.is_none());
+    assert!(state.last_hover_pos.is_none());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn web_discarded_and_unresolved_clicks_preserve_sele_while_miss_clears_it() {
+    use patinae_render::{ObjectId, PickHit as RawPickHit, RepKind};
+    let mut state = web_picking_test_state();
+    {
+        let mut adapter = SessionAdapter {
+            session: &mut state.session,
+            render_context: None,
+            default_size: (state.width, state.height),
+            needs_redraw: &mut state.needs_redraw,
+        };
+        state
+            .executor
+            .do_with_options(&mut adapter, "select sele, all", true)
+            .expect("select sele, all");
+    }
+    assert!(state.session.selections.contains("sele"));
+
+    // 1. Discarded click (READBACK_FAILED / sync_error / cancelled / stale) preserves sele.
+    state.finish_click_pick(PickOutcome::Discarded);
+    assert!(state.session.selections.contains("sele"));
+    assert!(state.last_completed_click.is_none());
+    assert_eq!(state.click_completed, 0);
+
+    // 2. Unresolved raw hit (unknown ObjectId) becomes Discarded and preserves sele.
+    state.finish_click_pick(PickOutcome::Hit(RawPickHit {
+        rep_kind: RepKind::Sphere,
+        object_id: ObjectId(99),
+        atom_id: 0,
+        instance: None,
+    }));
+    assert!(state.session.selections.contains("sele"));
+    assert!(state.last_completed_click.is_none());
+    assert_eq!(state.click_completed, 0);
+
+    // 3. Genuine background Miss clears sele and records completed click.
+    state.finish_click_pick(PickOutcome::Miss);
+    assert!(!state.session.selections.contains("sele"));
+    assert_eq!(
+        state.last_completed_click.as_ref().map(Option::is_none),
+        Some(true)
+    );
+    assert_eq!(state.click_completed, 1);
 }

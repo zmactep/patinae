@@ -2,13 +2,22 @@
 //! / clip / light / fog math the live render path needs.
 
 use patinae_color::{resolve_literal_color, NamedPalette};
+use patinae_render::frame::{DepthRange, MAIN_DEPTH};
 use patinae_render::{FrameUniforms, RenderState};
 use patinae_settings::{Settings, ShadingMode};
 
-use crate::camera::{Camera, Projection};
+use crate::camera::{Camera, Projection, SceneView};
 use crate::session::Session;
 
 const PROJECTION_INVERSE_EPSILON: f32 = 1.0e-8;
+
+/// Projection whose depth range matches the renderer's main depth targets.
+fn main_projection(view: &SceneView, aspect: f32, projection: Projection) -> lin_alg::f32::Mat4 {
+    match MAIN_DEPTH {
+        DepthRange::Standard => view.projection_matrix(aspect, projection),
+        DepthRange::Reversed => view.projection_matrix_reversed_depth(aspect, projection),
+    }
+}
 
 /// Apply the scene's lighting and screen-space effects to viewport and capture frames.
 pub fn configure_frame_effects(state: &mut RenderState, settings: &Settings, named: &NamedPalette) {
@@ -76,7 +85,7 @@ pub fn frame_uniforms_from_camera(
     } else {
         Projection::Perspective
     };
-    let proj = scene_view.projection_matrix(aspect, projection);
+    let proj = main_projection(&scene_view, aspect, projection);
     // `Mat4` is move-only and `Mul` consumes operands; capture column data
     // before forming view_proj / view_inv.
     let view_cols = mat4_to_cols(&view);
@@ -309,9 +318,7 @@ mod tests {
 
         settings.ui.orthoscopic = true;
         let ortho = frame_uniforms_from_camera(&camera, &settings, (512, 512), [0.0; 3]);
-        let expected = camera
-            .current_view()
-            .projection_matrix(1.0, Projection::Orthographic);
+        let expected = main_projection(&camera.current_view(), 1.0, Projection::Orthographic);
 
         assert_ne!(perspective.proj, ortho.proj);
         assert_eq!(ortho.proj, mat4_to_cols(&expected));
@@ -327,13 +334,53 @@ mod tests {
             settings.ui.orthoscopic = orthoscopic;
             let uniforms = frame_uniforms_from_camera(&camera, &settings, (512, 512), [0.0; 3]);
 
-            let near = unproject_center_depth(uniforms.proj_inv, 0.0);
-            let far = unproject_center_depth(uniforms.proj_inv, 1.0);
+            let near = unproject_center_depth(uniforms.proj_inv, MAIN_DEPTH.near());
+            let far = unproject_center_depth(uniforms.proj_inv, MAIN_DEPTH.far());
 
             assert!(near[0].abs() < 1.0e-5);
             assert!(near[1].abs() < 1.0e-5);
             assert!((near[2] + view.clip_front).abs() < 1.0e-3);
             assert!((far[2] + view.clip_back).abs() < view.clip_back * 1.0e-3);
+        }
+    }
+}
+
+#[cfg(test)]
+fn center_depth(uniforms: &FrameUniforms, view_z: f32) -> f32 {
+    let p = uniforms.proj;
+    let z = p[2][2] * view_z + p[3][2];
+    let w = p[2][3] * view_z + p[3][3];
+    z / w
+}
+
+#[test]
+fn main_frame_depth_separates_close_surfaces_with_tiny_near_plane() {
+    // 3J3Q-like slab after widening with the wheel: the near plane clamps
+    // to 0.01 while the far plane lies beyond the far capsid wall.
+    let mut camera = Camera::new();
+    let view = camera.view_mut();
+    view.clip_front = 0.01;
+    view.clip_back = 1400.0;
+    for orthoscopic in [false, true] {
+        let mut settings = Settings::default();
+        settings.ui.orthoscopic = orthoscopic;
+        let uniforms = frame_uniforms_from_camera(&camera, &settings, (512, 512), [0.0; 3]);
+        assert_eq!(
+            uniforms.depth_range,
+            [MAIN_DEPTH.near(), MAIN_DEPTH.far(), 0.0, 0.0]
+        );
+        assert!((center_depth(&uniforms, -0.01) - MAIN_DEPTH.near()).abs() < 1.0e-5);
+        assert!((center_depth(&uniforms, -1400.0) - MAIN_DEPTH.far()).abs() < 1.0e-5);
+
+        // Sphere intersections at 165 A must resolve 0.002 A in depth.
+        let mut previous = center_depth(&uniforms, -165.0);
+        for step in 1..=10 {
+            let depth = center_depth(&uniforms, -165.0 - 0.002 * step as f32);
+            assert!(
+                depth < previous,
+                "orthoscopic={orthoscopic}: depth did not decrease at step {step}"
+            );
+            previous = depth;
         }
     }
 }

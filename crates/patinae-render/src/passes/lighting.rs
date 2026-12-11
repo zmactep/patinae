@@ -156,7 +156,7 @@ impl LightingOcclusion {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            compare: Some(wgpu::CompareFunction::LessEqual),
+            compare: Some(crate::frame::LIGHT_DEPTH.closer_or_equal()),
             ..Default::default()
         });
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

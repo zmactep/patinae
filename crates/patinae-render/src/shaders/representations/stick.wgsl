@@ -131,7 +131,7 @@ fn fs_main(input: VsOut) -> StickFsOut {
         if endpoint == 0u { s = sb; } else { s = sa; }
     }
 
-    let view_dir = capsule_view_direction(h.point);
+    let view_dir = view_direction(h.point);
     var lit = classic_lighting(h.normal, view_dir, s.base.rgb);
     let world_pos = (frame.view_inv * vec4<f32>(h.point, 1.0)).xyz;
     lit = apply_shadow(lit, world_pos);
@@ -171,7 +171,7 @@ fn fs_opaque(input: VsOut) -> StickOpaqueOut {
         if endpoint == 0u { s = sb; } else { s = sa; }
     }
 
-    let view_dir = capsule_view_direction(h.point);
+    let view_dir = view_direction(h.point);
     var lit = classic_lighting(h.normal, view_dir, s.base.rgb);
     let world_pos = (frame.view_inv * vec4<f32>(h.point, 1.0)).xyz;
     lit = apply_shadow(lit, world_pos);

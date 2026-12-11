@@ -160,16 +160,16 @@ fn fs_opaque(input: VsOut, @builtin(front_facing) front_facing: bool) -> @locati
     return cartoon_shade_opaque(input, front_facing, global_id);
 }
 
-// Full-visibility opaque fragment shader for reverse-order `LessEqual` draws.
+// Full-visibility opaque fragment shader for reverse-order `closer_or_equal` draws.
 // Callers must only bind this pipeline when every atom in the object is visible
-// in cartoon. The far-plane guard (`z >= 1.0`) preserves exact parity with stock
-// `CompareFunction::Less` against cleared depth `1.0`.
+// in cartoon. The far-plane guard preserves exact parity with a strict
+// `closer` comparison against the cleared far-plane depth.
 @fragment
 fn fs_opaque_full_vis(
     input: VsOut,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    if input.clip_position.z >= 1.0 {
+    if depth_is_background(input.clip_position.z) {
         discard;
     }
     let global_id = obj.atom_offset + input.group;

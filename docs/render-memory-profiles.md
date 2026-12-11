@@ -37,7 +37,7 @@ on or force every resource to its maximum size.
 | Maximum Skripkin AO tile size | 4096 × 4096 | 1024 × 1024 | 512 × 512 |
 | Maximum Skripkin AO sampling directions | 256 | 64 | 16 |
 | Picking-buffer width and height relative to viewport | 1/2 | 1/2 | 1/4 |
-| Picking reprojection acceleration | Available | Available | Disabled |
+| Default exact picking coverage | Full picking buffer, cached | Full picking buffer, cached | Cursor region, cached |
 | Shared allocation-planning budget | No profile-imposed cap | 2 GiB | 1 GiB for `lite`; chosen value for `manual` |
 
 SSAO adds shading around nearby surfaces; FXAA smooths visible edges. With `lite`,

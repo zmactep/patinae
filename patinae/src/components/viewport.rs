@@ -21,20 +21,20 @@ use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_render::picking::readback::PendingPick;
 use patinae_render::{
     estimate_texture_2d_bytes, is_wgpu_oom, render_memory_policy_from_settings, DisplayedGeometry,
-    GeometryExportOptions, GpuMemoryCategory, GpuMemorySnapshot, RenderArtifactSnapshot,
-    RenderConfig, RenderMemoryPolicy, RenderMemoryProfile, RenderMemoryRecoveryAction,
-    RenderMemoryRecoveryStage, RenderState, RenderSyncTimings, TraceGeometryChunk,
+    GeometryExportOptions, GpuMemoryCategory, GpuMemorySnapshot, PickingStateKey,
+    RenderArtifactSnapshot, RenderConfig, RenderMemoryPolicy, RenderMemoryProfile,
+    RenderMemoryRecoveryAction, RenderMemoryRecoveryStage, RenderState, RenderSyncTimings,
+    TraceGeometryChunk,
 };
 use patinae_scene::{Camera, CaptureRenderer, ObjectRegistry, PickHit, Session, ViewerError};
 use patinae_settings::Settings;
 
 use patinae_scene::bridge::{
-    configure_frame_effects, frame_uniforms_from_session, resolve_pick, with_export_input,
-    CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels,
+    configure_frame_effects, frame_uniforms_from_session, with_export_input, CachedRenderScene,
+    ProjectedAnnotationLabel, ProjectedSceneLabels,
 };
 
 use patinae_native::raster::{WgpuErrorFlags, VIEWPORT_FORMAT};
-const LARGE_LOD_HOVER_PICK_INTERVAL: Duration = Duration::from_millis(33);
 
 pub struct AdapterInfo {
     pub device_name: String,
@@ -75,6 +75,18 @@ impl ViewportRenderOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HoverQueryKey {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) state: PickingStateKey,
+}
+
+pub(super) struct PendingHover {
+    pub(super) pick: PendingPick,
+    pub(super) key: HoverQueryKey,
+}
+
 /// GPU viewport that renders a [`Session`] to an offscreen wgpu texture.
 pub struct ViewportRenderer {
     /// Live-render path — patinae-render.
@@ -96,9 +108,10 @@ pub struct ViewportRenderer {
     /// Last structural object-registry generation observed by recovery logic.
     last_registry_generation: u64,
     /// In-flight async hover pick. At most one outstanding handle.
-    pending_hover: Option<PendingPick>,
-    /// Last hover readback submission, used to pace 3J3Q-class sphere scenes.
-    last_hover_submit: Option<Instant>,
+    pending_hover: Option<PendingHover>,
+    /// Last completed hover query key — avoids redundant GPU readbacks when
+    /// cursor, camera, scene, viewport, and LOD are unchanged.
+    last_completed_hover_key: Option<HoverQueryKey>,
     /// Ring of offscreen color textures handed to Slint. Rotating across
     /// 3 textures lets us write the next frame's image while Slint is
     /// still reading the previous frame — otherwise the GPU serialises

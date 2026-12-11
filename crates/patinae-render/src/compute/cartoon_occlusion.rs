@@ -23,13 +23,25 @@ impl CartoonOcclusionCompute {
             source: wgpu::ShaderSource::Wgsl(expanded.into()),
         });
 
+        // The pyramid and classification read only main-camera depth.
+        let constants = [(
+            "DEPTH_REVERSED",
+            if crate::frame::MAIN_DEPTH == crate::frame::DepthRange::Reversed {
+                1.0
+            } else {
+                0.0
+            },
+        )];
         let compute = |entry: &str, layout: Option<&wgpu::PipelineLayout>| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
                 cache: None,
             })
         };

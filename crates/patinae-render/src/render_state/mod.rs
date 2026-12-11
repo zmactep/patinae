@@ -152,28 +152,14 @@ mod memory_render_parity {
             wgpu::TextureFormat::Rgba8Unorm,
             (128, 128),
             RenderConfig {
-                picking: PickingMode::FullRecord,
+                picking: PickingMode::ScissorRegion,
                 memory,
                 ..Default::default()
             },
         );
-        let mut uniforms = state.uniforms;
-        uniforms.view[3][2] = -20.0;
-        uniforms.view_inv[3][2] = 20.0;
-        uniforms.proj = [
-            [0.125, 0.0, 0.0, 0.0],
-            [0.0, 0.125, 0.0, 0.0],
-            [0.0, 0.0, -0.001, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        uniforms.view_proj = uniforms.proj;
-        uniforms.view_proj[3][2] = 0.02;
-        uniforms.proj_inv = [
-            [8.0, 0.0, 0.0, 0.0],
-            [0.0, 8.0, 0.0, 0.0],
-            [0.0, 0.0, -1000.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
+        let uniforms = state
+            .uniforms
+            .with_test_camera(20.0, 8.0, false, (0.0, 1000.0));
         let mut mol = ObjectMolecule::new("layout");
         for (name, element) in [
             ("C", Element::Carbon),

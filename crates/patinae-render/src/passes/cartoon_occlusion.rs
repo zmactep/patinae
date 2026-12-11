@@ -673,10 +673,17 @@ fn test_identity_frame(width: u32, height: u32) -> crate::uniforms::FrameUniform
     u
 }
 
+/// Builds a vertex for `test_identity_frame`, whose projection is identity.
+///
+/// `pos[2]` is a standard-depth fraction: `0` is the near plane, `1` the far
+/// plane and negative values lie in front of the near plane. It is mapped onto
+/// `MAIN_DEPTH`, so every fixture keeps its physical meaning.
 #[cfg(test)]
 fn test_std_vertex(pos: [f32; 3], group_id: u32) -> StdVertex {
+    let range = crate::frame::MAIN_DEPTH;
+    let z = range.near() + pos[2] * (range.far() - range.near());
     StdVertex {
-        position: pos,
+        position: [pos[0], pos[1], z],
         normal_oct: 0,
         group_id,
         flags: 0,
@@ -696,7 +703,7 @@ fn test_color_pass<'a>(
         wgpu::LoadOp::Load
     };
     let depth_load = if clear {
-        wgpu::LoadOp::Clear(1.0)
+        crate::frame::MAIN_DEPTH.clear()
     } else {
         wgpu::LoadOp::Load
     };
@@ -870,7 +877,7 @@ fn cartoon_occlusion_far_plane_guard_matches_stock_less() {
     let stock_pipe =
         crate::pipelines::cartoon::CartoonPipeline::new(&ctx, &scene_layout, &params_layout);
 
-    // Full-screen triangle lying exactly on the far plane (z == 1.0).
+    // Full-screen triangle lying exactly on the far plane.
     let verts = [
         test_std_vertex([-1.0, -1.0, 1.0], 0),
         test_std_vertex([3.0, -1.0, 1.0], 0),
@@ -895,7 +902,7 @@ fn cartoon_occlusion_far_plane_guard_matches_stock_less() {
     assert!(occ.prepare_depth(&ctx.device, &candidate.depth, width, height));
     assert!(rep.prepare(&occ, &mut enc, &ctx.device));
     // Force the single cluster visible via indirect args so the fragment
-    // shader is actually invoked on z == 1.0 (testing the fs guard directly).
+    // shader is actually invoked on the far plane (testing the fs guard directly).
     let occ_bufs = rep.clusters.as_ref().expect("occlusion buffers");
     ctx.queue.write_buffer(
         &occ_bufs.indirect_args_buf,
@@ -923,7 +930,7 @@ fn cartoon_occlusion_far_plane_guard_matches_stock_less() {
     assert_eq!(px_stock, expected_clear);
     assert_eq!(
         px_occ, px_stock,
-        "LessEqual pipeline must discard z == 1.0 fragments to match stock Less"
+        "closer_or_equal pipeline must discard far-plane fragments to match stock closer"
     );
 }
 

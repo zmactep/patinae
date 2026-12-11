@@ -11,6 +11,8 @@ use nom::{
     IResult,
 };
 
+use std::ops::Range;
+
 use crate::error::ParseError;
 
 /// Token types for the selection language
@@ -353,6 +355,15 @@ fn token(input: &str) -> LexResult<'_, Token> {
 
 /// Tokenize an entire selection string
 pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
+    tokenize_into(input, None)
+}
+
+/// Tokenize a selection string, pushing each token's byte range in `input`
+/// onto `spans` when given.
+pub(super) fn tokenize_into(
+    input: &str,
+    mut spans: Option<&mut Vec<Range<usize>>>,
+) -> Result<Vec<Token>, ParseError> {
     let mut tokens = Vec::new();
     let mut remaining = input;
 
@@ -360,14 +371,21 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         // Skip whitespace
         let (rest, _) = ws(remaining).map_err(|_| ParseError::UnexpectedEof)?;
         remaining = rest;
+        let start = input.len() - remaining.len();
 
         if remaining.is_empty() {
             tokens.push(Token::Eof);
+            if let Some(spans) = spans.as_deref_mut() {
+                spans.push(start..start);
+            }
             break;
         }
 
         match token(remaining) {
             Ok((rest, tok)) => {
+                if let Some(spans) = spans.as_deref_mut() {
+                    spans.push(start..input.len() - rest.len());
+                }
                 if matches!(tok, Token::Eof) {
                     tokens.push(tok);
                     break;
@@ -384,87 +402,6 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
     }
 
     Ok(tokens)
-}
-
-/// A token stream for parsing
-#[derive(Debug, Clone)]
-pub struct TokenStream {
-    tokens: Vec<Token>,
-    pos: usize,
-}
-
-impl TokenStream {
-    /// Create a new token stream from a list of tokens
-    pub fn new(tokens: Vec<Token>) -> Self {
-        TokenStream { tokens, pos: 0 }
-    }
-
-    /// Create a token stream from a selection string
-    pub fn from_str(input: &str) -> Result<Self, ParseError> {
-        Ok(TokenStream::new(tokenize(input)?))
-    }
-
-    /// Peek at the current token without consuming it
-    pub fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
-    }
-
-    /// Peek at the nth token ahead
-    #[allow(dead_code)]
-    pub fn peek_n(&self, n: usize) -> Option<&Token> {
-        self.tokens.get(self.pos + n)
-    }
-
-    /// Consume and return the current token
-    pub fn next(&mut self) -> Option<Token> {
-        if self.pos < self.tokens.len() {
-            let tok = self.tokens[self.pos].clone();
-            self.pos += 1;
-            Some(tok)
-        } else {
-            None
-        }
-    }
-
-    /// Check if we're at the end
-    pub fn is_eof(&self) -> bool {
-        matches!(self.peek(), Some(Token::Eof) | None)
-    }
-
-    /// Expect a specific token
-    #[allow(dead_code)]
-    pub fn expect(&mut self, expected: &Token) -> Result<Token, ParseError> {
-        match self.next() {
-            Some(tok) if &tok == expected => Ok(tok),
-            Some(tok) => Err(ParseError::Expected {
-                expected: format!("{:?}", expected),
-                found: format!("{:?}", tok),
-            }),
-            None => Err(ParseError::UnexpectedEof),
-        }
-    }
-
-    /// Get the current position
-    pub fn position(&self) -> usize {
-        self.pos
-    }
-
-    /// Set the position (for backtracking)
-    pub fn set_position(&mut self, pos: usize) {
-        self.pos = pos;
-    }
-
-    /// Save position for potential backtracking
-    #[allow(dead_code)]
-    pub fn save(&self) -> usize {
-        self.pos
-    }
-
-    /// Restore position (backtrack)
-    #[allow(dead_code)]
-    pub fn restore(&mut self, pos: usize) {
-        self.pos = pos;
-    }
 }
 
 #[cfg(test)]
@@ -674,20 +611,5 @@ mod tests {
         let overflow = (i64::from(i32::MAX) + 1).to_string();
 
         assert!(tokenize(&overflow).is_err());
-    }
-
-    #[test]
-    fn test_token_stream() {
-        let mut stream = TokenStream::from_str("name CA").unwrap();
-        assert_eq!(stream.next(), Some(Token::Ident("name".to_string())));
-        assert_eq!(stream.next(), Some(Token::Ident("CA".to_string())));
-        assert_eq!(stream.next(), Some(Token::Eof));
-    }
-
-    #[test]
-    fn test_token_stream_peek() {
-        let stream = TokenStream::from_str("name CA").unwrap();
-        assert_eq!(stream.peek(), Some(&Token::Ident("name".to_string())));
-        assert_eq!(stream.peek_n(1), Some(&Token::Ident("CA".to_string())));
     }
 }

@@ -219,7 +219,8 @@ impl SsaoCompute {
 pub struct SsaoBlurParams {
     pub dir: [i32; 2],
     pub depth_sigma: f32,
-    pub _pad: f32,
+    /// Cleared depth of the main target; such texels hold no geometry.
+    pub background_depth: f32,
 }
 
 impl SsaoBlurParams {
@@ -390,7 +391,7 @@ impl SsaoResources {
             bytemuck::bytes_of(&SsaoBlurParams {
                 dir: [1, 0],
                 depth_sigma: 0.02,
-                _pad: 0.0,
+                background_depth: crate::frame::MAIN_DEPTH.far(),
             }),
         );
         ctx.queue.write_buffer(
@@ -399,7 +400,7 @@ impl SsaoResources {
             bytemuck::bytes_of(&SsaoBlurParams {
                 dir: [0, 1],
                 depth_sigma: 0.02,
-                _pad: 0.0,
+                background_depth: crate::frame::MAIN_DEPTH.far(),
             }),
         );
         Self {

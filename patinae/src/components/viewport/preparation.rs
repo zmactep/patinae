@@ -21,7 +21,7 @@ impl ViewportRenderer {
             projected_labels: ProjectedSceneLabels::default(),
             last_registry_generation: 0,
             pending_hover: None,
-            last_hover_submit: None,
+            last_completed_hover_key: None,
             color_textures: Vec::new(),
             color_textures_next: 0,
             viewport_gpu_image: Default::default(),

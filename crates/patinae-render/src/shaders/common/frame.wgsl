@@ -33,7 +33,45 @@ struct FrameUniforms {
     viewport:         vec4<f32>,
     // (time_seconds, dt_seconds, frame_index, _).
     time:             vec4<f32>,
+    // (near_depth, far_depth, _, _) — normalized depth of the clip planes for
+    // the target this frame renders into. Reversed for the main camera.
+    depth_range:      vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> frame: FrameUniforms;
+
+// True for perspective projections (clip w depends on view z).
+fn frame_perspective() -> bool {
+    return frame.proj[3][3] == 0.0;
+}
+
+// Direction from a view-space point toward the camera, not normalized.
+fn view_direction(point: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0, 0.0, 1.0), -point, frame_perspective());
+}
+
+// Normalized depth of the near clip plane.
+fn depth_near() -> f32 {
+    return frame.depth_range.x;
+}
+
+// True when the near plane maps to depth 1 (reversed-Z).
+fn depth_reversed() -> bool {
+    return frame.depth_range.x > frame.depth_range.y;
+}
+
+// True when depth `a` is strictly closer to the camera than depth `b`.
+fn depth_closer(a: f32, b: f32) -> bool {
+    return select((a < b), (a > b), depth_reversed());
+}
+
+// True for the cleared far-plane depth, i.e. no geometry at this texel.
+fn depth_is_background(d: f32) -> bool {
+    return select((d >= 1.0), (d <= 0.0), depth_reversed());
+}
+
+// Signed distance of a clip-space point from the near plane; >= 0 is in front.
+fn clip_near_distance(clip: vec4<f32>) -> f32 {
+    return select(clip.z, clip.w - clip.z, depth_reversed());
+}

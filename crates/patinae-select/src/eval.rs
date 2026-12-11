@@ -2,6 +2,10 @@
 //!
 //! Evaluates parsed selection expressions against molecules in a context.
 
+mod hierarchy;
+
+use hierarchy::ResidueQuery;
+
 use ahash::AHashSet;
 use lin_alg::f32::Vec3;
 use patinae_mol::{
@@ -28,14 +32,17 @@ fn eval_expr(expr: &SelectionExpr, ctx: &EvalContext) -> EvalResult<SelectionRes
     match expr {
         // Logical operators
         SelectionExpr::And(left, right) => {
-            let l = eval_expr(left, ctx)?;
-            let r = eval_expr(right, ctx)?;
-            Ok(l.intersection(&r))
+            if let Some(query) = ResidueQuery::from_expr(expr) {
+                return Ok(query.select(ctx));
+            }
+            let mut selected = eval_expr(left, ctx)?;
+            selected.intersect_with(&eval_expr(right, ctx)?);
+            Ok(selected)
         }
         SelectionExpr::Or(left, right) => {
-            let l = eval_expr(left, ctx)?;
-            let r = eval_expr(right, ctx)?;
-            Ok(l.union(&r))
+            let mut selected = eval_expr(left, ctx)?;
+            append_union(right, ctx, &mut selected)?;
+            Ok(selected)
         }
         SelectionExpr::Not(inner) => {
             let result = eval_expr(inner, ctx)?;
@@ -49,25 +56,17 @@ fn eval_expr(expr: &SelectionExpr, ctx: &EvalContext) -> EvalResult<SelectionRes
         SelectionExpr::Resn(pattern) => eval_property(ctx, |atom, _| {
             pattern.matches(&atom.residue.resn, !ctx.options.ignore_case)
         }),
-        SelectionExpr::Resi(spec) => eval_property(ctx, |atom, _| {
-            spec.matches(atom.residue.resv, atom.residue.inscode)
-        }),
-        SelectionExpr::Chain(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.residue.chain, !ctx.options.ignore_case_chain)
-        }),
-        SelectionExpr::Segi(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.residue.segi, !ctx.options.ignore_case_chain)
-        }),
+        SelectionExpr::Resi(spec) => Ok(ResidueQuery::all_chains(spec).select(ctx)),
+        SelectionExpr::Chain(pattern) => hierarchy::chain(ctx, pattern),
+        SelectionExpr::Segi(pattern) => hierarchy::segi(ctx, pattern),
         SelectionExpr::Elem(pattern) => eval_property(ctx, |atom, _| {
             pattern.matches(atom.element.symbol(), !ctx.options.ignore_case)
         }),
         SelectionExpr::Alt(pattern) => eval_property(ctx, |atom, _| {
             pattern.matches(&atom.alt.to_string(), !ctx.options.ignore_case)
         }),
-        SelectionExpr::Model(pattern) => eval_model(ctx, pattern),
-        SelectionExpr::Index(spec) => {
-            eval_property(ctx, |_, info| spec.matches(info.local_idx as i32))
-        }
+        SelectionExpr::Model(pattern) => hierarchy::model(ctx, pattern),
+        SelectionExpr::Index(spec) => hierarchy::index(ctx, spec),
         SelectionExpr::Id(spec) => eval_property(ctx, |atom, _| spec.matches(atom.id)),
         SelectionExpr::Rank(spec) => eval_property(ctx, |atom, _| spec.matches(atom.rank)),
         SelectionExpr::SecondaryStructure(pattern) => eval_property(ctx, |atom, _| {
@@ -301,7 +300,7 @@ fn eval_expr(expr: &SelectionExpr, ctx: &EvalContext) -> EvalResult<SelectionRes
             }
             // Fall back to model/object name matching (like "model name")
             let pattern = Pattern::Exact(name.clone());
-            let result = eval_model(ctx, &pattern)?;
+            let result = hierarchy::model(ctx, &pattern)?;
             if result.count() > 0 {
                 Ok(result)
             } else {
@@ -355,7 +354,6 @@ impl<'a> ColorMatcher<'a> {
 /// Information about an atom during evaluation
 struct AtomInfo {
     global_idx: usize,
-    local_idx: usize,
     mol_idx: usize,
 }
 
@@ -371,7 +369,6 @@ where
             let global_idx = offset + local_idx;
             let info = AtomInfo {
                 global_idx,
-                local_idx,
                 mol_idx,
             };
             if predicate(atom, &info) {
@@ -406,19 +403,22 @@ where
     Ok(result)
 }
 
-/// Evaluate model/object selection
-fn eval_model(ctx: &EvalContext, pattern: &Pattern) -> EvalResult<SelectionResult> {
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        if pattern.matches(&mol.name, !ctx.options.ignore_case) {
-            for local_idx in 0..mol.atom_count() {
-                result.set_index(offset + local_idx);
-            }
-        }
+/// Append disjuncts directly to the destination bitset. A union of residues
+/// from different chains needs only one molecule-sized allocation.
+fn append_union(
+    expr: &SelectionExpr,
+    ctx: &EvalContext,
+    result: &mut SelectionResult,
+) -> EvalResult<()> {
+    if let SelectionExpr::Or(left, right) = expr {
+        append_union(left, ctx, result)?;
+        append_union(right, ctx, result)?;
+    } else if let Some(query) = ResidueQuery::from_expr(expr) {
+        query.select_into(ctx, result);
+    } else {
+        result.union_with(&eval_expr(expr, ctx)?);
     }
-
-    Ok(result)
+    Ok(())
 }
 
 /// Evaluate peptide sequence selection (single-letter amino acid codes)
@@ -1408,5 +1408,138 @@ mod tests {
         let expr = SelectionExpr::Chain(Pattern::Exact("A".to_string()));
         let result = evaluate(&expr, &ctx).unwrap();
         assert_eq!(result.count(), 4); // All 4 atoms
+    }
+}
+
+#[test]
+fn indexed_hierarchy_selectors_handle_edge_cases_and_mutations() {
+    use crate::{parse, SelectionOptions};
+    use patinae_mol::{AtomBuilder, Element, ObjectMolecule};
+    use std::sync::Arc;
+
+    let mut mol = ObjectMolecule::new("m1");
+    for (name, chain, resn, resv, inscode, segi) in [
+        ("N", "A", "ALA", 10, ' ', "S1"),
+        ("CA", "A", "ALA", 10, ' ', "S1"),
+        ("CA", "A", "ALA", 10, 'A', "S1"),
+        ("CA", "a", "GLY", 10, ' ', "S1"),
+        ("CB", "A", "ALA", 10, ' ', "S2"), // noncontiguous A:10
+        ("CA", "AB", "VAL", 12, ' ', "S2"),
+    ] {
+        mol.add_atom(
+            AtomBuilder::new()
+                .name(name)
+                .element(Element::Carbon)
+                .chain(chain)
+                .resn(resn)
+                .resv(resv)
+                .inscode(inscode)
+                .segi(segi)
+                .build(),
+        );
+    }
+
+    let mut ctx = EvalContext::single(&mol);
+    assert_eq!(
+        evaluate(&parse("model m1 and chain A and resi 10").unwrap(), &ctx)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 4]
+    );
+    assert_eq!(
+        evaluate(&parse("chain A and resi 10A").unwrap(), &ctx)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(
+        evaluate(
+            &parse("model m1 and chain A and resi 10 and name CA").unwrap(),
+            &ctx
+        )
+        .unwrap()
+        .raw_indices()
+        .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        evaluate(&parse("chain A* and name CA").unwrap(), &ctx)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>(),
+        vec![1, 2, 5]
+    );
+
+    ctx.options = SelectionOptions {
+        ignore_case: true,
+        ignore_case_chain: true,
+    };
+    assert_eq!(
+        evaluate(&parse("chain A and resi 10 and name CA").unwrap(), &ctx)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // Fallback to standard evaluator preserves error semantics
+    ctx.options = SelectionOptions::default();
+    assert!(evaluate(&parse("model m1 and nonexistent_sel").unwrap(), &ctx).is_err());
+
+    // Mutation invalidates cached hierarchy index
+    let atom = mol.get_atom_mut(AtomIndex(3)).unwrap();
+    let mut updated = (*atom.residue).clone();
+    updated.key.chain = "Z".to_string();
+    atom.residue = Arc::new(updated);
+
+    let ctx_after = EvalContext::single(&mol);
+    assert_eq!(
+        evaluate(&parse("chain Z and resi 10").unwrap(), &ctx_after)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(evaluate(&parse("chain a").unwrap(), &ctx_after)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn scoped_residue_unions_respect_object_offsets_and_chain_case() {
+    use patinae_mol::{AtomBuilder, ObjectMolecule};
+
+    let make_molecule = |name: &str| {
+        let mut mol = ObjectMolecule::new(name);
+        for (chain, insertion) in [("A", ' '), ("a", ' '), ("A", 'A')] {
+            mol.add_atom(
+                AtomBuilder::new()
+                    .name("CA")
+                    .chain(chain)
+                    .resv(10)
+                    .inscode(insertion)
+                    .build(),
+            );
+        }
+        mol
+    };
+    let first = make_molecule("first");
+    let second = make_molecule("second");
+    let mut ctx = EvalContext::multi(vec![&first, &second]);
+    let expr = crate::parse(
+        "(model first and chain A and resi 10) or (model second and chain A and resi 10A)",
+    )
+    .unwrap();
+    for (ignore_case, expected) in [(false, vec![0, 2, 5]), (true, vec![0, 1, 2, 5])] {
+        ctx.options.ignore_case_chain = ignore_case;
+        assert_eq!(
+            evaluate(&expr, &ctx)
+                .unwrap()
+                .raw_indices()
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 }

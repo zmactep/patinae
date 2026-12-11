@@ -120,9 +120,6 @@ impl RenderState {
             self.scene.has_any_marker = input.objects.iter().any(|o| o.has_markers);
 
             self.scene.marker_object_hash = object_hash;
-            if self.screen.selection_overlay_enabled && self.screen.silhouette_params.is_none() {
-                self.invalidate_overlay_id_cache();
-            }
         }
 
         // Detect objects whose molecule content was swapped under the same
@@ -168,7 +165,7 @@ impl RenderState {
 
         let retry = self.memory.sync_error.is_some();
         let mut scene_changed = retry || !evict_object_ids.is_empty() || lod_dirty;
-        let mut picking_cache_dirty = retry || !evict_object_ids.is_empty();
+        let mut picking_cache_dirty = retry || !evict_object_ids.is_empty() || lod_dirty;
         let mut draw_order_dirty = retry || !evict_object_ids.is_empty();
         let mut map_order_dirty = false;
         let mut stroke_order_dirty = false;
@@ -568,8 +565,7 @@ impl RenderState {
         }
 
         if picking_cache_dirty {
-            self.invalidate_picking_cache();
-            self.invalidate_overlay_id_cache();
+            self.picking.invalidate_geometry();
         }
 
         #[cfg(feature = "stats")]
@@ -1626,7 +1622,7 @@ fn gpu_representation_transparency_updates_cached_draw_phase() {
 #[test]
 #[ignore = "requires a real GPU; verifies copy-specific recent marker pixels"]
 fn gpu_recent_atom_markers_render_only_on_picked_copies() {
-    use crate::RecentAtomMarker;
+    use crate::{FrameUniforms, RecentAtomMarker};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -1677,25 +1673,11 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                 ..Default::default()
             },
         );
-        let mut frame = renderer.uniforms;
-        frame.view[3][2] = -100.0;
-        frame.view_inv[3][2] = 100.0;
-        frame.proj = [
-            [0.1, 0.0, 0.0, 0.0],
-            [0.0, 0.1, 0.0, 0.0],
-            [0.0, 0.0, -0.001, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        frame.view_proj = frame.proj;
-        frame.view_proj[3][2] = 0.1;
-        frame.proj_inv = [
-            [10.0, 0.0, 0.0, 0.0],
-            [0.0, 10.0, 0.0, 0.0],
-            [0.0, 0.0, -1000.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
+        let frame = renderer
+            .uniforms
+            .with_test_camera(100.0, 10.0, false, (0.0, 1000.0));
         for x_shift in [0.0, 1.0] {
-            let mut capture = |recent: &[RecentAtomMarker], dirty| {
+            let mut capture = |frame: &FrameUniforms, recent: &[RecentAtomMarker], dirty| {
                 let mut input_object =
                     instance_test_object(&molecule, &colors, RepMask::SPHERES, 1, Some(&table));
                 input_object.transform[3][0] = x_shift;
@@ -1706,7 +1688,7 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                     &mut renderer,
                     256,
                     256,
-                    &frame,
+                    frame,
                     &RenderInput {
                         objects: &[input_object],
                         maps: &[],
@@ -1717,7 +1699,7 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                 )
                 .unwrap()
             };
-            let baseline = capture(&[], DirtyFlags::ALL);
+            let baseline = capture(&frame, &[], DirtyFlags::ALL);
             for (recent, expected) in [
                 (vec![marker(0)], [true, false]),
                 (vec![marker(1)], [false, true]),
@@ -1726,7 +1708,7 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                 (vec![], [false, false]),
             ] {
                 // Copy switches deliberately leave the source bit and dirty flags unchanged.
-                let pixels = capture(&recent, DirtyFlags::empty());
+                let pixels = capture(&frame, &recent, DirtyFlags::empty());
                 let mut changed = [0usize; 2];
                 for (index, (actual, base)) in pixels
                     .as_chunks::<4>()
@@ -1752,6 +1734,30 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                         );
                     }
                 }
+            }
+            if x_shift == 0.0 {
+                let both = [marker(0), marker(1)];
+                let near = capture(&frame, &both, DirtyFlags::empty());
+                let distant = frame.with_test_camera(4096.0, 10.0, false, (0.01, 8192.0));
+                let far = capture(&distant, &both, DirtyFlags::empty());
+                let divergent = near
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(far.as_chunks::<4>().0)
+                    .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 3))
+                    .count();
+                assert!(
+                    divergent <= 8,
+                    "{divergent} marker pixels changed with camera distance"
+                );
+
+                // The near plane cuts off the entry point, but the shell's exit remains visible.
+                let clipped = frame.with_test_camera(100.0, 10.0, false, (99.5, 200.0));
+                let bare = capture(&clipped, &[], DirtyFlags::empty());
+                let shell = capture(&clipped, &both, DirtyFlags::empty());
+                let center = 4 * (128 * 256 + 77);
+                assert_ne!(bare[center..center + 3], shell[center..center + 3]);
             }
         }
     }
@@ -1783,7 +1789,7 @@ fn gpu_compact_copies_match_materialized_all_representations() {
             wgpu::TextureFormat::Rgba8Unorm,
             (256, 256),
             RenderConfig {
-                picking: PickingMode::FullRecord,
+                picking: PickingMode::ScissorRegion,
                 memory,
                 ..Default::default()
             },
@@ -1862,23 +1868,9 @@ fn gpu_compact_copies_match_materialized_all_representations() {
                 lod: SceneLod::Auto,
             };
             let half = side as f32 * 6.0 + 5.0;
-            let mut frame = compact.uniforms;
-            frame.view[3][2] = -100.0;
-            frame.view_inv[3][2] = 100.0;
-            frame.proj = [
-                [1.0 / half, 0.0, 0.0, 0.0],
-                [0.0, 1.0 / half, 0.0, 0.0],
-                [0.0, 0.0, -0.001, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ];
-            frame.view_proj = frame.proj;
-            frame.view_proj[3][2] = 0.1;
-            frame.proj_inv = [
-                [half, 0.0, 0.0, 0.0],
-                [0.0, half, 0.0, 0.0],
-                [0.0, 0.0, -1000.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ];
+            let frame = compact
+                .uniforms
+                .with_test_camera(100.0, half, false, (0.0, 1000.0));
             let compact_pixels =
                 capture_rgba(&mut compact, 256, 256, &frame, &input(&compact_objects)).unwrap();
             let explicit_pixels =

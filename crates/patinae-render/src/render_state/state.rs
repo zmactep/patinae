@@ -23,9 +23,8 @@ use crate::passes::atlas_ao::AtlasAoPass;
 use crate::passes::selection_dots::AtomMarkersPass;
 use crate::passes::shadow::DirectionalShadowPass;
 use crate::picking::pass::PickingPass;
-use crate::picking::readback::PickingReadback;
-use crate::picking::reproject::PickingReproject;
-use crate::picking::{PickingMode, RepKind};
+use crate::picking::readback::{PickReadbacks, PickRegion};
+use crate::picking::{PickingMode, PickingStateKey, RepKind};
 use crate::pipelines::cartoon::{CartoonParamsLayout, CartoonPipeline};
 use crate::pipelines::depth_prepass::DepthPrepassPipelines;
 use crate::pipelines::dot::DotPipeline;
@@ -180,64 +179,107 @@ pub struct GeometryRuntime {
     pub(crate) cull_pipeline: CullPipeline,
 }
 
+struct RecordedPickPass {
+    view_proj_hash: u64,
+    /// Full-target passes cover every readback region.
+    region: Option<PickRegion>,
+}
+
 pub(super) struct PickingRuntime {
-    /// None denotes full-target coverage. Partial hit targets must never feed reprojection.
-    pub(super) region: Option<crate::picking::readback::PickRegion>,
-    /// Construction-time hit-test picking policy. `Disabled` ⇒ readbacks and
-    /// reprojection resources are absent; visual overlays use a separate id
-    /// target and can still be enabled.
+    hit_test: Option<RecordedPickPass>,
+    /// Construction-time hit-test picking policy. `Disabled` ⇒ readbacks are
+    /// absent; visual overlays use a separate id target and can still be enabled.
     pub(super) picking_mode: PickingMode,
-    /// Runtime budget gate for hit-test picking resources.
-    pub(super) budget_allowed: bool,
+    /// First observation of the current picking state by automatic hover.
+    pub(super) hover_settle: Option<(PickingStateKey, web_time::Instant)>,
+    pub(super) last_hover_submit: Option<web_time::Instant>,
     /// Id-rendering pass used by hit-test picking and visual overlays. Created
     /// lazily when either feature first needs visible object/atom ids.
     pub(super) id_pass: Option<PickingPass>,
-    /// Click-pick readback. Also used by the blocking `pick()` helper.
-    /// `None` when `picking_mode == Disabled`.
-    pub(super) readback: Option<PickingReadback>,
-    /// Async hover-pick readback. Separate from click readback so clicks do
-    /// not wait for a pending hover query to release the staging buffer.
-    pub(super) hover_readback: Option<PickingReadback>,
-    /// Reprojection compute infra. Only allocated when
-    /// `picking_mode == PickingMode::Reprojected`.
-    pub(super) picking_reproject: Option<PickingReproject>,
-    /// `view_proj` at the moment of the last full re-record. Used both as
-    /// the "previous" matrix for reprojection and as the baseline against
-    /// which the angular-drift watchdog measures.
-    pub(super) last_full_record_view_proj: Option<[[f32; 4]; 4]>,
-    /// Frames since the last full re-record. Used by the watchdog to force
-    /// a periodic full re-record bounded by `MAX_REPROJECT_FRAMES`.
-    pub(super) reproject_count: u32,
-    /// Picking texture is the heaviest extra GPU pass we run every frame
-    /// (full geometry rasterization). It only needs to be rewritten when
-    /// either geometry changed (`scene_dirty`) or the camera moved. If
-    /// neither has happened, the texture from the previous frame is still
-    /// pixel-correct and we skip the pass entirely. `last_view_proj_hash`
-    /// is bumped only when `uniforms.view_proj` differs from the value
-    /// that produced the cached picking texture.
-    pub(super) last_view_proj_hash: u64,
-    /// True until at least one picking pass has executed against the
-    /// current `FrameTargets`. Forces a write on the first frame after
-    /// `new`/`resize` regardless of camera/scene dirtyness.
-    pub(super) picking_pass_initialized: bool,
-    /// Provenance of the cached picking texture. A reprojected texture is
-    /// good enough for readback, but visible overlays need a full raster pass
-    /// to avoid half-res reprojection artifacts.
-    pub(super) picking_texture_source: Option<PickingTextureSource>,
-    /// Full-resolution overlay id target cache state. Marker-only updates
-    /// refresh the marker LUT and marking mask, but keep this expensive
-    /// scene id pass valid until geometry, visibility, resize, or camera
-    /// movement invalidates it.
-    pub(super) overlay_id_pass_initialized: bool,
-    /// View-projection hash that produced the cached full-resolution overlay
-    /// id target.
-    pub(super) overlay_id_view_proj_hash: u64,
+    pub(super) readbacks: Option<PickReadbacks>,
+    /// Monotonic generation bumped on every cache invalidation (scene, LOD,
+    /// resize, compaction, or resource teardown) so stale async picks are
+    /// discarded cleanly.
+    cache_generation: u64,
+    /// Total hit-test picking render passes recorded by this state.
+    #[cfg(test)]
+    pub(super) record_count: u64,
+    /// Total full-resolution overlay ID passes recorded by this state.
+    #[cfg(test)]
+    pub(super) overlay_record_count: u64,
+    overlay_view: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PickingTextureSource {
-    FullRecord,
-    Reprojected,
+impl PickingRuntime {
+    pub(super) fn new(
+        picking_mode: PickingMode,
+        id_pass: Option<PickingPass>,
+        readbacks: Option<PickReadbacks>,
+    ) -> Self {
+        Self {
+            picking_mode,
+            id_pass,
+            readbacks,
+            hit_test: None,
+            overlay_view: None,
+            cache_generation: 0,
+            hover_settle: None,
+            last_hover_submit: None,
+            #[cfg(test)]
+            record_count: 0,
+            #[cfg(test)]
+            overlay_record_count: 0,
+        }
+    }
+
+    pub(super) fn state_key(&self, view_proj_hash: u64, viewport: (u32, u32)) -> PickingStateKey {
+        PickingStateKey::new(self.cache_generation, view_proj_hash, viewport)
+    }
+
+    /// Geometry and camera-dependent LOD changes affect both ID targets.
+    pub(super) fn invalidate_geometry(&mut self) {
+        self.invalidate_hit_test();
+        self.invalidate_overlay_id();
+    }
+
+    pub(super) fn invalidate_hit_test(&mut self) {
+        self.hit_test = None;
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+    }
+
+    pub(super) fn invalidate_overlay_id(&mut self) {
+        self.overlay_view = None;
+    }
+
+    pub(super) fn hit_test_cache_matches(&self, view_proj_hash: u64, region: PickRegion) -> bool {
+        self.hit_test.as_ref().is_some_and(|pass| {
+            pass.view_proj_hash == view_proj_hash
+                && pass.region.is_none_or(|cached| cached.contains(region))
+        })
+    }
+
+    pub(super) fn record_hit_test_pass(&mut self, view_proj_hash: u64, region: Option<PickRegion>) {
+        self.hit_test = Some(RecordedPickPass {
+            view_proj_hash,
+            region,
+        });
+        #[cfg(test)]
+        {
+            self.record_count = self.record_count.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn overlay_id_cache_matches(&self, view_proj_hash: u64) -> bool {
+        self.overlay_view == Some(view_proj_hash)
+    }
+
+    pub(super) fn record_overlay_id_pass(&mut self, view_proj_hash: u64) {
+        self.overlay_view = Some(view_proj_hash);
+        #[cfg(test)]
+        {
+            self.overlay_record_count = self.overlay_record_count.wrapping_add(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

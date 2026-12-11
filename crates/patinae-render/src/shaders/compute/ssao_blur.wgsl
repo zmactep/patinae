@@ -13,7 +13,8 @@ struct BlurParams {
     dir:           vec2<i32>,
     /// Depth-aware falloff. Larger → blur crosses more depth bands.
     depth_sigma:   f32,
-    _pad:          f32,
+    /// Cleared depth of the main target: the far plane, holding no geometry.
+    background_depth: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: BlurParams;
@@ -29,7 +30,7 @@ fn cs_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = vec2<i32>(gid.xy);
     let center_depth = textureLoad(depth_tex, px, 0);
-    if (center_depth >= 1.0) {
+    if (center_depth == params.background_depth) {
         // Background — pass through.
         let v = textureLoad(src_ssao, px, 0).r;
         textureStore(out_ssao, px, vec4<f32>(v, 0.0, 0.0, 1.0));
@@ -51,7 +52,7 @@ fn cs_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ty = clamp(tap.y, 0, i32(dims.y) - 1);
         let tap_clamped = vec2<i32>(tx, ty);
         let tap_depth = textureLoad(depth_tex, tap_clamped, 0);
-        if (tap_depth >= 1.0) {
+        if (tap_depth == params.background_depth) {
             continue;
         }
         let tap_ao = textureLoad(src_ssao, tap_clamped, 0).r;

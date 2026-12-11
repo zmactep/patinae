@@ -111,8 +111,6 @@ pub struct PickingPolicy {
     pub hit_test_enabled: bool,
     /// Fraction of the viewport used for hit-test picking textures.
     pub scale: f32,
-    /// Whether the reprojection compute path may be allocated.
-    pub reprojection_enabled: bool,
 }
 
 /// Per-frame target allocation policy.
@@ -224,7 +222,6 @@ impl RenderMemoryPolicy {
             picking: PickingPolicy {
                 hit_test_enabled: true,
                 scale: DEFAULT_PICKING_SCALE,
-                reprojection_enabled: true,
             },
             frame_targets: FrameTargetPolicy {
                 ssao_eager: true,
@@ -262,7 +259,6 @@ impl RenderMemoryPolicy {
             picking: PickingPolicy {
                 hit_test_enabled: true,
                 scale: DEFAULT_PICKING_SCALE,
-                reprojection_enabled: true,
             },
             frame_targets: FrameTargetPolicy {
                 ssao_eager: false,
@@ -302,7 +298,6 @@ impl RenderMemoryPolicy {
             picking: PickingPolicy {
                 hit_test_enabled: true,
                 scale: LITE_PICKING_SCALE,
-                reprojection_enabled: false,
             },
             frame_targets: FrameTargetPolicy {
                 ssao_eager: false,
@@ -440,7 +435,6 @@ fn profile_switches_restore_features_with_small_resource_limits() {
         let policy = render_memory_policy_from_settings(&settings, auto);
         assert_eq!(policy.profile, expected);
         assert_eq!(policy.overlays.selection_enabled, full_features);
-        assert_eq!(policy.picking.reprojection_enabled, full_features);
         assert_eq!(policy.postprocess.raster_antialias, full_features);
     }
 }
@@ -540,7 +534,6 @@ mod tests {
         let policy = select_render_memory_policy(adapter, Some(budget), None).policy;
         assert_eq!(policy.profile, RenderMemoryProfile::Performance);
         assert!(policy.overlays.selection_enabled);
-        assert!(policy.picking.reprojection_enabled);
         assert!(policy.postprocess.raster_antialias);
         assert_eq!(
             select_render_memory_policy(adapter, None, None)
@@ -849,7 +842,6 @@ mod tests {
 
         assert_eq!(policy.profile, RenderMemoryProfile::Lite);
         assert!(policy.picking.hit_test_enabled);
-        assert!(!policy.picking.reprojection_enabled);
         assert!(!policy.postprocess.raster_antialias);
         assert!(!policy.overlays.selection_enabled);
         assert_eq!(policy.frame_targets.viewport_handoff_ring, 1);
@@ -899,7 +891,6 @@ mod tests {
         assert!(!policy.postprocess.raster_antialias);
         assert!(!policy.postprocess.ssao_enabled);
         assert!(policy.picking.hit_test_enabled);
-        assert!(!policy.picking.reprojection_enabled);
         assert!(!policy.overlays.selection_enabled);
         assert_eq!(
             policy.scene_store.compaction.min_orphaned_bytes,

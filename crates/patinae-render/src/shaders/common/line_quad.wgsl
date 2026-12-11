@@ -52,9 +52,9 @@ fn line_quad_vertex(
     out.span = 0.0;
     out.view_z = 0.0;
 
-    // Near plane: z >= 0.
-    let za = start_clip_in.z;
-    let ze = end_clip_in.z;
+    // Near plane: clip_near_distance >= 0.
+    let za = clip_near_distance(start_clip_in);
+    let ze = clip_near_distance(end_clip_in);
     if za < 0.0 && ze < 0.0 {
         return out;
     }
@@ -108,7 +108,7 @@ fn line_quad_vertex(
     if degenerate {
         // An end-on bond is a disc at its nearest surviving endpoint,
         // rather than a depth ramp across an arbitrary screen direction.
-        let nearest_end = end_clip.z / end_clip.w < start_clip.z / start_clip.w;
+        let nearest_end = depth_closer(end_clip.z / end_clip.w, start_clip.z / start_clip.w);
         endpoint = select(start_clip, end_clip, nearest_end);
         group_t = select(t0, t1, nearest_end);
         depths = vec2<f32>(endpoint.z / endpoint.w);

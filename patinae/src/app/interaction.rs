@@ -8,6 +8,9 @@ impl App {
         self.kernel.session.clear_hover();
         self.kernel.viewport.hover_hit = None;
         self.interaction.last_hover_mode = None;
+        if let Some(renderer) = self.rendering.renderer.as_mut() {
+            renderer.invalidate_hover_pick();
+        }
     }
 
     /// Process hover indicators: ray-cast each frame when no button is pressed.
@@ -60,16 +63,20 @@ impl App {
 
     pub(super) fn apply_hover_result(&mut self, new_hit: Option<PickHit>) {
         let mode = self.effective_hover_mode();
-        let hit_changed = match (&self.kernel.viewport.hover_hit, &new_hit) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => a.object_name != b.object_name || a.atom_index != b.atom_index,
-        };
+        let hit_changed = self
+            .kernel
+            .viewport
+            .hover_hit
+            .as_ref()
+            .map(PickHit::source_atom)
+            != new_hit.as_ref().map(PickHit::source_atom);
         if !hit_changed && self.interaction.last_hover_mode == Some(mode) {
             return;
         }
 
-        self.set_hover_from_hit(new_hit.as_ref(), mode);
+        self.kernel
+            .session
+            .set_hover_from_pick(new_hit.as_ref(), mode);
         self.kernel.viewport.hover_hit = new_hit;
         self.interaction.last_hover_mode = Some(mode);
     }
@@ -80,28 +87,10 @@ impl App {
             return;
         }
 
-        let hit = self.kernel.viewport.hover_hit.clone();
-        self.set_hover_from_hit(hit.as_ref(), mode);
+        self.kernel
+            .session
+            .set_hover_from_pick(self.kernel.viewport.hover_hit.as_ref(), mode);
         self.interaction.last_hover_mode = Some(mode);
-    }
-
-    pub(super) fn set_hover_from_hit(&mut self, hit: Option<&PickHit>, mode: MouseSelectionMode) {
-        let target = hit.and_then(|hit| {
-            let molecule = self
-                .kernel
-                .session
-                .registry
-                .get_molecule(&hit.object_name)?;
-            Some(patinae_scene::HoverTarget {
-                object: hit.object_name.clone(),
-                selection: expand_pick_to_selection(hit, mode.into(), molecule.molecule()),
-            })
-        });
-        if let Some(target) = target {
-            self.kernel.session.set_hover(target);
-        } else {
-            self.kernel.session.clear_hover();
-        }
     }
 
     /// Process a click and report whether ordinary hover should be reset.
@@ -126,11 +115,16 @@ impl App {
             return false;
         }
 
-        let hit = self.rendering.renderer.as_mut().and_then(|r| {
-            r.pick_at_click(&self.kernel.session, click_pos.0 as u32, click_pos.1 as u32)
-        });
-
-        self.apply_pick_result(hit.as_ref(), click.ctrl_or_cmd);
+        if let Some(renderer) = self.rendering.renderer.as_mut() {
+            let outcome = renderer.pick_at_click(
+                &self.kernel.session,
+                click_pos.0 as u32,
+                click_pos.1 as u32,
+            );
+            if let Some(hit) = outcome.resolved() {
+                self.apply_pick_result(hit.as_ref(), click.ctrl_or_cmd);
+            }
+        }
         clear_hover
     }
 
@@ -142,40 +136,13 @@ impl App {
             return;
         }
 
-        let cmd = if let Some(hit) = hit {
-            if let Some(mol_obj) = self.kernel.session.registry.get_molecule(&hit.object_name) {
-                let mol = mol_obj.molecule();
-                let mode = self.kernel.session.settings.ui.mouse_selection_mode as i32;
-
-                pick_expression_for_hit(hit, mode, mol).and_then(|expr| {
-                    let overlaps_sele =
-                        self.kernel
-                            .session
-                            .selections
-                            .get("sele")
-                            .is_some_and(|entry| {
-                                let sel = expand_pick_to_selection(hit, mode, mol);
-                                patinae_select::select(mol, &entry.expression)
-                                    .map(|sele| sel.intersection(&sele).any())
-                                    .unwrap_or(false)
-                            });
-                    let has_sele = self.kernel.session.selections.contains("sele");
-                    build_sele_command(&expr, overlaps_sele, has_sele)
-                })
-            } else {
-                None
-            }
-        } else {
-            // Miss — clear selection if one exists.
-            if self.kernel.session.selections.contains("sele") {
-                Some("deselect sele".to_string())
-            } else {
-                None
-            }
-        };
-
-        if let Some(cmd) = cmd {
-            self.kernel.bus.execute_command(cmd);
+        let command = self.kernel.mutate_viewer(None, (0, 0), |viewer| {
+            patinae_cmd::commands::picking::selection_command_for_pick(viewer, hit)
+        });
+        match command {
+            Ok(Some(cmd)) => self.kernel.bus.execute_command(cmd),
+            Ok(None) => {}
+            Err(err) => self.kernel.bus.print_warning(err.to_string()),
         }
     }
 
@@ -658,4 +625,72 @@ fn skips_alt_and_non_printable_shortcuts() {
         normalized_slint_shortcut_text(KeyCode::F1, false, ctrl, false, super_key),
         None
     );
+}
+
+#[test]
+fn ordinary_click_toggles_the_hit_copy_of_a_named_selection() {
+    use patinae_mol::{InstanceGroup, InstanceTable, ObjectInstance, IDENTITY_INSTANCE};
+    use patinae_scene::Object;
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    let molecule = app.kernel.session.registry.get_molecule_mut("mol").unwrap();
+    molecule.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup::default()],
+        copies: vec![
+            ObjectInstance {
+                group: 0,
+                transform: IDENTITY_INSTANCE
+            };
+            2
+        ],
+    });
+    let size = (64, 64);
+    for command in [
+        "select original, instance 1 and model mol",
+        "select sele, original",
+    ] {
+        app.kernel
+            .execute_command(command, false, None, size)
+            .unwrap();
+    }
+
+    // Add the second copy, remove the first, then remove the second.
+    for (copy, expected) in [(1, vec![0, 1]), (0, vec![1]), (1, vec![])] {
+        let mut hit = atom_hit(0);
+        hit.instance = Some(copy);
+        app.apply_pick_result(Some(&hit), false);
+        let commands = drain_commands(&mut app);
+        assert_eq!(commands.len(), 1);
+        app.kernel
+            .execute_command(&commands[0], false, None, size)
+            .unwrap();
+        let copies = app.kernel.mutate_viewer(None, size, |viewer| {
+            if !viewer.selections().contains("sele") {
+                return Vec::new();
+            }
+            patinae_cmd::commands::selecting::evaluate_atom_anchors(viewer, "%sele")
+                .unwrap()
+                .into_iter()
+                .map(|anchor| anchor.instance.unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(copies, expected, "after clicking copy {}", copy + 1);
+    }
+}
+
+#[test]
+fn click_without_a_renderer_preserves_the_selection() {
+    let mut app = app_with_atoms([Atom::new("CA", Element::Carbon)]);
+    let viewport = (64, 64);
+    app.kernel
+        .execute_command("select sele, all", false, None, viewport)
+        .unwrap();
+    app.process_click(
+        PendingClick {
+            position: (30.0, 30.0),
+            ctrl_or_cmd: false,
+        },
+        viewport,
+    );
+    assert!(drain_commands(&mut app).is_empty());
+    assert!(app.kernel.session.selections.contains("sele"));
 }

@@ -64,7 +64,9 @@ pub use memory::{
     BYTES_PER_GIB, BYTES_PER_MIB, DEVICE_BUFFER_TARGET_BYTES, DEVICE_STORAGE_BINDING_TARGET_BYTES,
     RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE,
 };
-pub use picking::{ObjectId, PackedId, PickHit, PickingMode, RenderConfig, RepKind};
+pub use picking::{
+    ObjectId, PackedId, PickHit, PickOutcome, PickingMode, PickingStateKey, RenderConfig, RepKind,
+};
 pub use render_artifacts::{
     RenderArtifactBufferRef, RenderArtifactBufferRole, RenderArtifactPrimitiveTopology,
     RenderArtifactRep, RenderArtifactSnapshot, RENDER_ARTIFACT_LAYOUT_VERSION,

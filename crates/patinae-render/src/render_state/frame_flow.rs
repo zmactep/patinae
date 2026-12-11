@@ -1,5 +1,4 @@
 use super::math::hash_view_proj;
-use super::picking_flow::PickingStrategy;
 use super::state::*;
 use crate::picking::RepKind;
 use crate::representations::sphere::{SphereLodDiagnostics, SphereRep};
@@ -67,8 +66,6 @@ impl RenderState {
         let needs_overlay_id = self.prepare_viewport_targets();
         let uniforms = self.uniforms;
         let hash = self.prepare_frame_geometry(encoder, &uniforms, FramePurpose::Viewport);
-        let camera_changed = hash != self.picking.last_view_proj_hash;
-        self.refresh_visible_picking_texture(encoder, hash, camera_changed, false);
         if needs_overlay_id {
             self.refresh_overlay_id_texture(encoder, hash);
         }
@@ -122,7 +119,7 @@ impl RenderState {
             self.ensure_id_pass();
             let id_allocated = self.targets.ensure_overlay_id_targets(&self.ctx.device);
             if id_allocated {
-                self.invalidate_overlay_id_cache();
+                self.picking.invalidate_overlay_id();
             }
             let marking_allocated = if wants_selection_overlay {
                 self.targets.ensure_marking_targets(
@@ -155,7 +152,7 @@ impl RenderState {
             self.screen.bindings.silhouette_bind_group = None;
             self.screen.bindings.marking_bind_groups = None;
             self.screen.bindings.aa_overlay_bindings = None;
-            self.invalidate_overlay_id_cache();
+            self.picking.invalidate_overlay_id();
         }
 
         has_silhouette
@@ -190,6 +187,9 @@ impl RenderState {
         let hash = hash_view_proj(&uniforms.view_proj);
         let rebuilt =
             self.record_pending_compute_builds(encoder, crate::representations::BuildStage::Frame);
+        if rebuilt {
+            self.picking.invalidate_geometry();
+        }
         self.prepare_instance_draws(encoder);
         self.dispatch_cull(encoder, uniforms, hash, rebuilt);
         hash
@@ -235,42 +235,5 @@ impl RenderState {
             }
         }
         self.record_raster_aa(&frame, encoder, has_selection_overlay);
-    }
-
-    pub(super) fn refresh_visible_picking_texture(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        view_proj_hash: u64,
-        camera_changed: bool,
-        needs_picking_texture: bool,
-    ) {
-        let needs_exact_overlay_texture = needs_picking_texture
-            && self.picking.picking_texture_source == Some(PickingTextureSource::Reprojected);
-        let strategy = if needs_exact_overlay_texture {
-            PickingStrategy::FullRecord
-        } else {
-            self.pick_picking_strategy(camera_changed, needs_picking_texture, false)
-        };
-
-        match strategy {
-            PickingStrategy::Skip => {}
-            PickingStrategy::FullRecord => {
-                self.ensure_id_pass();
-                self.record_picking_pass(encoder);
-                self.picking.region = None;
-                self.snapshot_picking_to_prev(encoder);
-                self.picking.picking_pass_initialized = true;
-                self.picking.last_view_proj_hash = view_proj_hash;
-                self.picking.last_full_record_view_proj = Some(self.uniforms.view_proj);
-                self.picking.reproject_count = 0;
-                self.picking.picking_texture_source = Some(PickingTextureSource::FullRecord);
-            }
-            PickingStrategy::Reproject => {
-                self.dispatch_reproject(encoder);
-                self.picking.last_view_proj_hash = view_proj_hash;
-                self.picking.reproject_count = self.picking.reproject_count.saturating_add(1);
-                self.picking.picking_texture_source = Some(PickingTextureSource::Reprojected);
-            }
-        }
     }
 }

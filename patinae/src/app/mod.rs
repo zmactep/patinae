@@ -51,10 +51,9 @@ use patinae_render::{bytes_to_mib, FrameStatsHistory, RenderMemoryProfile};
 #[cfg(any(target_os = "windows", test))]
 use patinae_render::{required_device_limits, RENDER_COMPUTE_STORAGE_BUFFERS_PER_STAGE};
 use patinae_scene::{
-    bridge::ProjectedAnnotationLabel, canonical_atom_path_for_hit, expand_pick_to_selection,
-    pick_expression_for_hit, CaptureRenderer, KeyBinding, PickHit, ViewportImage,
+    bridge::ProjectedAnnotationLabel, canonical_atom_path_for_hit, CaptureRenderer, KeyBinding,
+    PickHit, ViewportImage,
 };
-use patinae_select::build_sele_command;
 use patinae_settings::{
     paths::{PatinaercPath, PatinaercSource},
     MouseSelectionMode,

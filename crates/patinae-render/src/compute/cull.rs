@@ -64,7 +64,9 @@ pub fn frustum_planes_from_view_proj(vp: &[[f32; 4]; 4]) -> [[f32; 4]; 6] {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
     };
     // Left = r3 + r0, Right = r3 - r0, Bottom = r3 + r1, Top = r3 - r1.
-    // Near = r2 (clip-z in [0,1] convention; wgpu = D3D), Far = r3 - r2.
+    // Depth planes 0 <= clip-z <= clip-w (wgpu = D3D): r2 and r3 - r2. They
+    // are the near and far planes for standard depth and swap roles for
+    // reversed depth, so the plane set is the same for both `DepthRange`s.
     let planes = [
         add(r3, r0),
         sub(r3, r0),

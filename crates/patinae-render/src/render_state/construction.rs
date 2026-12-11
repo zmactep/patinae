@@ -23,8 +23,7 @@ use crate::passes::lighting::DEFAULT_SHADOW_MAP_SIZE;
 use crate::passes::selection_dots::{uses_selection_dots_fallback, AtomMarkersPass};
 use crate::passes::shadow::DirectionalShadowPass;
 use crate::picking::pass::PickingPass;
-use crate::picking::readback::PickingReadback;
-use crate::picking::reproject::PickingReproject;
+use crate::picking::readback::PickReadbacks;
 use crate::picking::{PickingMode, RenderConfig};
 use crate::pipelines::cartoon::{CartoonParamsLayout, CartoonPipeline};
 use crate::pipelines::depth_prepass::{DepthPrepassLayouts, DepthPrepassPipelines};
@@ -47,7 +46,7 @@ use crate::scene_store::{SceneStore, SceneStoreLayout};
 use crate::stats::FrameStatsCollector;
 use crate::uniforms::FrameUniforms;
 
-use super::picking_budget::uses_lazy_manual_picking;
+use super::picking_budget::{effective_picking_mode, uses_lazy_manual_picking};
 
 impl RenderState {
     pub fn new(
@@ -108,8 +107,8 @@ impl RenderState {
         };
         let memory_policy = config.memory;
         let mut memory_warnings = Vec::new();
-        let policy_allows_picking = memory_policy.picking.hit_test_enabled;
-        if config.picking != PickingMode::Disabled && !policy_allows_picking {
+        let picking_mode = effective_picking_mode(config.picking, memory_policy);
+        if config.picking != PickingMode::Disabled && picking_mode == PickingMode::Disabled {
             let message = format!(
                 "Hit-test picking disabled by render memory profile {}.",
                 memory_policy.profile
@@ -134,27 +133,8 @@ impl RenderState {
                 memory_warnings.push(message);
             }
         }
-        let picking_mode = if policy_allows_picking {
-            config.picking
-        } else {
-            PickingMode::Disabled
-        };
-        let picking_mode = if picking_mode == PickingMode::Reprojected
-            && !memory_policy.picking.reprojection_enabled
-        {
-            let message = format!(
-                "Picking reprojection disabled by render memory profile {}; using full-record hit-test picking.",
-                memory_policy.profile
-            );
-            log::warn!("patinae-render: {message}");
-            memory_warnings.push(message);
-            PickingMode::FullRecord
-        } else {
-            picking_mode
-        };
-        let lazy_manual_picking = uses_lazy_manual_picking(memory_policy);
-
-        let with_picking = picking_mode != PickingMode::Disabled && !lazy_manual_picking;
+        let with_picking =
+            picking_mode != PickingMode::Disabled && !uses_lazy_manual_picking(memory_policy);
 
         let ctx = RenderContext::new(device, queue, color_format);
 
@@ -261,10 +241,8 @@ impl RenderState {
 
         let composite = WboitComposite::new(&ctx);
 
-        // Hit-test picking owns only readback/reprojection resources. Visual
-        // overlays use the same id-rendering pipelines but a separate
-        // full-resolution id target, so they can stay independent from
-        // `PickingMode`.
+        // Visual overlays share the ID pipelines and have their own
+        // full-resolution target independent of hit-test picking.
         let id_pass =
             with_picking.then(|| PickingPass::new(&ctx, &scene_layout, &dot_params_layout));
 
@@ -277,19 +255,7 @@ impl RenderState {
             config.selection_overlay && uses_selection_dots_fallback(memory_policy);
         let atom_markers = AtomMarkersPass::new(&ctx, &scene_layout);
 
-        let readback = with_picking.then(|| PickingReadback::new(&ctx.device));
-
-        let hover_readback = with_picking.then(|| PickingReadback::new(&ctx.device));
-
-        let picking_reproject = if picking_mode == PickingMode::Reprojected
-            && memory_policy.picking.reprojection_enabled
-        {
-            let (pw, ph) = targets.picking_dims();
-
-            Some(PickingReproject::new(&ctx, pw, ph))
-        } else {
-            None
-        };
+        let readbacks = with_picking.then(|| PickReadbacks::new(&ctx.device));
 
         report_stage("picking and overlays");
 
@@ -374,22 +340,7 @@ impl RenderState {
                 cull_pipeline,
             },
 
-            picking: PickingRuntime {
-                region: None,
-                picking_mode,
-                budget_allowed: with_picking,
-                id_pass,
-                readback,
-                hover_readback,
-                picking_reproject,
-                last_full_record_view_proj: None,
-                reproject_count: 0,
-                last_view_proj_hash: 0,
-                picking_pass_initialized: false,
-                picking_texture_source: None,
-                overlay_id_pass_initialized: false,
-                overlay_id_view_proj_hash: 0,
-            },
+            picking: PickingRuntime::new(picking_mode, id_pass, readbacks),
 
             screen: ScreenRuntime {
                 cartoon_occlusion: None,

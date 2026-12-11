@@ -733,6 +733,21 @@ impl Session {
         self.mutation_revision.untracked = self.mutation_revision.untracked.wrapping_add(1);
     }
 
+    /// Expand a viewport hit into the source atoms highlighted by this session.
+    pub fn set_hover_from_pick(
+        &mut self,
+        hit: Option<&crate::PickHit>,
+        mode: patinae_settings::MouseSelectionMode,
+    ) {
+        self.hover_target = hit.and_then(|hit| {
+            let object = self.registry.get_molecule(&hit.object_name)?;
+            Some(HoverTarget {
+                object: hit.object_name.clone(),
+                selection: crate::expand_pick_to_selection(hit, mode.into(), object.molecule()),
+            })
+        });
+    }
+
     /// Set the active hover target. Renders next frame.
     pub fn set_hover(&mut self, target: HoverTarget) {
         self.hover_target = Some(target);

@@ -47,7 +47,6 @@ pub struct FrameStats {
     pub gpu_compute_build_ms: f32,
     pub gpu_shadow_ms: f32,
     pub gpu_picking_ms: f32,
-    pub gpu_picking_reproject_ms: f32,
     pub gpu_opaque_ms: f32,
     pub gpu_fast_overlay_ms: f32,
     pub gpu_translucent_ms: f32,
@@ -82,7 +81,6 @@ impl Default for FrameStats {
             gpu_compute_build_ms: -1.0,
             gpu_shadow_ms: -1.0,
             gpu_picking_ms: -1.0,
-            gpu_picking_reproject_ms: -1.0,
             gpu_opaque_ms: -1.0,
             gpu_fast_overlay_ms: -1.0,
             gpu_translucent_ms: -1.0,
@@ -108,26 +106,25 @@ impl Default for FrameStats {
 #[derive(Debug, Clone, Copy)]
 #[repr(u32)]
 pub enum Pass {
-    ComputeBuild = 0,
-    Picking = 1,
-    PickingReproject = 2,
-    Opaque = 3,
-    Translucent = 4,
-    Composite = 5,
-    Silhouette = 6,
-    Cull = 7,
-    Ssao = 8,
-    SsaoBlur = 9,
-    SsaoCompose = 10,
-    RasterAa = 11,
-    Shadow = 12,
-    Marking = 13,
-    AtlasAo = 14,
-    FastOverlay = 15,
+    ComputeBuild,
+    Picking,
+    Opaque,
+    Translucent,
+    Composite,
+    Silhouette,
+    Cull,
+    Ssao,
+    SsaoBlur,
+    SsaoCompose,
+    RasterAa,
+    Shadow,
+    Marking,
+    AtlasAo,
+    FastOverlay,
 }
 
 /// Two timestamps per pass.
-pub const TIMESTAMPS_PER_FRAME: u32 = 32;
+pub const TIMESTAMPS_PER_FRAME: u32 = 2 * (Pass::FastOverlay as u32 + 1);
 /// Frames in flight before a slot is reused. 3 is the canonical
 /// double-buffering + 1 budget.
 pub const IN_FLIGHT_FRAMES: usize = 3;
@@ -549,34 +546,33 @@ impl FrameStatsCollector {
                         ticks_owned[..n].copy_from_slice(&src[..n]);
                     }
                     buf_for_cb.unmap();
-                    let pass_ms = |start_i: usize, end_i: usize, mask_bit: u32| -> f32 {
-                        if (written_mask >> mask_bit) & 1 == 0 {
+                    let pass_ms = |pass: Pass| -> f32 {
+                        if (written_mask >> pass as u32) & 1 == 0 {
                             return -1.0;
                         }
-                        let dt = ticks_owned[end_i].saturating_sub(ticks_owned[start_i]);
+                        let start = pass as usize * 2;
+                        let dt = ticks_owned[start + 1].saturating_sub(ticks_owned[start]);
                         (dt as f32) * ticks_to_ns / 1_000_000.0
                     };
-                    stats.gpu_compute_build_ms = pass_ms(0, 1, Pass::ComputeBuild as u32);
-                    stats.gpu_picking_ms = pass_ms(2, 3, Pass::Picking as u32);
-                    stats.gpu_picking_reproject_ms = pass_ms(4, 5, Pass::PickingReproject as u32);
-                    stats.gpu_opaque_ms = pass_ms(6, 7, Pass::Opaque as u32);
-                    stats.gpu_translucent_ms = pass_ms(8, 9, Pass::Translucent as u32);
-                    stats.gpu_composite_ms = pass_ms(10, 11, Pass::Composite as u32);
-                    stats.gpu_silhouette_ms = pass_ms(12, 13, Pass::Silhouette as u32);
-                    stats.gpu_cull_ms = pass_ms(14, 15, Pass::Cull as u32);
-                    stats.gpu_ssao_ms = pass_ms(16, 17, Pass::Ssao as u32);
-                    stats.gpu_ssao_blur_ms = pass_ms(18, 19, Pass::SsaoBlur as u32);
-                    stats.gpu_ssao_compose_ms = pass_ms(20, 21, Pass::SsaoCompose as u32);
-                    stats.gpu_fxaa_ms = pass_ms(22, 23, Pass::RasterAa as u32);
-                    stats.gpu_shadow_ms = pass_ms(24, 25, Pass::Shadow as u32);
-                    stats.gpu_marking_ms = pass_ms(26, 27, Pass::Marking as u32);
-                    stats.gpu_atlas_ao_ms = pass_ms(28, 29, Pass::AtlasAo as u32);
-                    stats.gpu_fast_overlay_ms = pass_ms(30, 31, Pass::FastOverlay as u32);
+                    stats.gpu_compute_build_ms = pass_ms(Pass::ComputeBuild);
+                    stats.gpu_picking_ms = pass_ms(Pass::Picking);
+                    stats.gpu_opaque_ms = pass_ms(Pass::Opaque);
+                    stats.gpu_translucent_ms = pass_ms(Pass::Translucent);
+                    stats.gpu_composite_ms = pass_ms(Pass::Composite);
+                    stats.gpu_silhouette_ms = pass_ms(Pass::Silhouette);
+                    stats.gpu_cull_ms = pass_ms(Pass::Cull);
+                    stats.gpu_ssao_ms = pass_ms(Pass::Ssao);
+                    stats.gpu_ssao_blur_ms = pass_ms(Pass::SsaoBlur);
+                    stats.gpu_ssao_compose_ms = pass_ms(Pass::SsaoCompose);
+                    stats.gpu_fxaa_ms = pass_ms(Pass::RasterAa);
+                    stats.gpu_shadow_ms = pass_ms(Pass::Shadow);
+                    stats.gpu_marking_ms = pass_ms(Pass::Marking);
+                    stats.gpu_atlas_ao_ms = pass_ms(Pass::AtlasAo);
+                    stats.gpu_fast_overlay_ms = pass_ms(Pass::FastOverlay);
                     stats.gpu_total_ms = [
                         stats.gpu_compute_build_ms,
                         stats.gpu_shadow_ms,
                         stats.gpu_picking_ms,
-                        stats.gpu_picking_reproject_ms,
                         stats.gpu_opaque_ms,
                         stats.gpu_fast_overlay_ms,
                         stats.gpu_translucent_ms,

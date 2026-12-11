@@ -24,8 +24,6 @@ impl RenderState {
         );
         if lazy_manual_picking {
             self.clear_hit_test_picking_resources();
-        } else {
-            self.picking.budget_allowed = with_picking;
         }
 
         self.uniforms.set_viewport(viewport.0, viewport.1);
@@ -43,15 +41,7 @@ impl RenderState {
 
         // Fresh `FrameTargets` — picking texture starts uninitialized, force
         // a re-record on the next pick/overlay regardless of camera state.
-        self.invalidate_picking_cache();
-        self.invalidate_overlay_id_cache();
-
-        if let (Some(reproject), (pw, ph)) = (
-            self.picking.picking_reproject.as_mut(),
-            self.targets.picking_dims(),
-        ) {
-            reproject.ensure_best_depth_capacity(&self.ctx.device, pw, ph);
-        }
+        self.picking.invalidate_geometry();
 
         if self.screen.ssao_enabled {
             self.targets.ensure_ssao_targets(&self.ctx.device);

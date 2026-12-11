@@ -32,8 +32,7 @@ impl RenderState {
             self.screen.marking_bindings_dirty = true;
             self.memory.rep_budget_request_cache.clear();
             self.invalidate_cull_cache();
-            self.invalidate_picking_cache();
-            self.invalidate_overlay_id_cache();
+            self.picking.invalidate_geometry();
         }
         compaction
     }
@@ -60,7 +59,7 @@ impl RenderState {
         if self.screen.silhouette_params.is_none() && !self.screen.selection_overlay_enabled {
             self.screen.bindings.silhouette_bind_group = None;
             self.targets.clear_overlay_targets();
-            self.invalidate_overlay_id_cache();
+            self.picking.invalidate_overlay_id();
         }
     }
 
@@ -111,14 +110,9 @@ impl RenderState {
             buffer_usage(&self.geometry.surface_mc_compute.tables_buf),
         );
 
-        if let Some(readback) = self.picking.readback.as_ref() {
-            ledger.add_usage(GpuMemoryCategory::Readback, readback.memory_usage());
-        }
-        if let Some(readback) = self.picking.hover_readback.as_ref() {
-            ledger.add_usage(GpuMemoryCategory::Readback, readback.memory_usage());
-        }
-        if let Some(reproject) = self.picking.picking_reproject.as_ref() {
-            ledger.add_usage(GpuMemoryCategory::Picking, reproject.memory_usage());
+        if let Some(slots) = &self.picking.readbacks {
+            ledger.add_usage(GpuMemoryCategory::Readback, slots.click.memory_usage());
+            ledger.add_usage(GpuMemoryCategory::Readback, slots.hover.memory_usage());
         }
 
         if let Some(marking) = self.screen.marking.as_ref() {

@@ -1,6 +1,8 @@
-//! Recent atom picking commands.
+//! Translate viewport picks into selection commands and manage recent atoms.
 
-use patinae_scene::{canonical_atom_path_for_atom, display_atom_path};
+use patinae_scene::{
+    canonical_atom_path_for_atom, display_atom_path, pick_expression_for_hit, PickHit,
+};
 
 use crate::args::ParsedCommand;
 use crate::command::{Command, CommandContext, CommandRegistry, ViewerLike};
@@ -13,6 +15,35 @@ use crate::ArgHint;
 pub fn register(registry: &mut CommandRegistry) {
     registry.register(PickCommand);
     registry.register(UnpickCommand);
+}
+
+/// Resolve an ordinary click against the same selection context used to apply it.
+pub fn selection_command_for_pick(
+    viewer: &dyn ViewerLike,
+    hit: Option<&PickHit>,
+) -> CmdResult<Option<String>> {
+    let has_selection = viewer.selections().contains("sele");
+    let Some(hit) = hit else {
+        return Ok(has_selection.then(|| "deselect sele".to_owned()));
+    };
+    let Some(object) = viewer.objects().get_molecule(&hit.object_name) else {
+        return Ok(None);
+    };
+    let mode = viewer.settings().ui.mouse_selection_mode.into();
+    let Some(expr) = pick_expression_for_hit(hit, mode, object.molecule()) else {
+        return Ok(None);
+    };
+    let overlaps = if has_selection {
+        let query = format!("%sele and ({expr})");
+        crate::commands::selecting::select_with_context(viewer, &query)?.0 > 0
+    } else {
+        false
+    };
+    Ok(super::selecting::build_sele_command(
+        &expr,
+        overlaps,
+        has_selection,
+    ))
 }
 
 fn resolve_singleton_path(viewer: &dyn ViewerLike, selection: &str) -> CmdResult<String> {

@@ -279,53 +279,9 @@ fn read_depth(
 
 #[cfg(test)]
 fn frame(distance: f32, perspective: bool) -> FrameUniforms {
-    let mut f = FrameUniforms::default();
-    f.view[3][2] = -distance;
-    f.view_inv[3][2] = distance;
-    let near = 1.0;
-    let far = distance + 40.0;
-    let scale = if perspective {
-        distance / HALF as f32
-    } else {
-        1.0 / HALF as f32
-    };
-    if perspective {
-        let a = far / (near - far);
-        let b = near * a;
-        f.proj = [
-            [scale, 0.0, 0.0, 0.0],
-            [0.0, scale, 0.0, 0.0],
-            [0.0, 0.0, a, -1.0],
-            [0.0, 0.0, b, 0.0],
-        ];
-        f.proj_inv = [
-            [1.0 / scale, 0.0, 0.0, 0.0],
-            [0.0, 1.0 / scale, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0 / b],
-            [0.0, 0.0, -1.0, a / b],
-        ];
-    } else {
-        f.proj = [
-            [scale, 0.0, 0.0, 0.0],
-            [0.0, scale, 0.0, 0.0],
-            [0.0, 0.0, 1.0 / (near - far), 0.0],
-            [0.0, 0.0, near / (near - far), 1.0],
-        ];
-        f.proj_inv = [
-            [1.0 / scale, 0.0, 0.0, 0.0],
-            [0.0, 1.0 / scale, 0.0, 0.0],
-            [0.0, 0.0, near - far, 0.0],
-            [0.0, 0.0, -near, 1.0],
-        ];
-    }
-    f.view_proj = f.proj;
-    for i in 0..4 {
-        f.view_proj[3][i] -= distance * f.proj[2][i];
-    }
-    f.clip = [near, far, 0.5, far];
-    f.light_intensity = [1.0, 0.0, 0.0, 0.0];
-    f.light_counts[0] = 1.0;
-    f
+    FrameUniforms::default()
+        .with_test_camera(distance, 3.0, perspective, (1.0, distance + 40.0))
+        .with_flat_lighting()
 }
 
 #[test]
@@ -346,7 +302,7 @@ fn gpu_sticks_keep_solid_silhouettes_at_constant_scale() {
         wgpu::TextureFormat::Rgba8Unorm,
         (SIZE, SIZE),
         RenderConfig {
-            picking: PickingMode::FullRecord,
+            picking: PickingMode::ScissorRegion,
             memory: RenderMemoryPolicy::performance(),
             ..Default::default()
         },
@@ -536,7 +492,7 @@ fn gpu_sticks_keep_solid_silhouettes_at_constant_scale() {
                         }
                         let depths = read_depth(&state, &depth_reader, &state.targets.depth, SIZE);
                         assert!(
-                            depths.iter().all(|&z| z == 1.0),
+                            depths.iter().all(|&z| z == crate::frame::MAIN_DEPTH.far()),
                             "transparent stick wrote opaque depth"
                         );
                     }
@@ -596,7 +552,11 @@ fn gpu_sticks_keep_solid_silhouettes_at_constant_scale() {
             let depth = depths[center / 4];
             assert!(depth.is_finite() && (0.0..=1.0).contains(&depth));
             if visible {
-                assert!(depth < 1.0);
+                assert_ne!(
+                    depth,
+                    crate::frame::MAIN_DEPTH.far(),
+                    "visible stick kept cleared depth"
+                );
             }
         }
     }

@@ -19,6 +19,8 @@
 //! lighting helpers reference `frame.light_intensity` etc.
 
 const FRAME_WGSL: &str = include_str!("shaders/common/frame.wgsl");
+const SPHERE_IMPOSTOR_WGSL: &str = include_str!("shaders/common/sphere.wgsl");
+const SPHERE_GEOMETRY_WGSL: &str = include_str!("shaders/common/sphere_geometry.wgsl");
 const CAPSULE_WGSL: &str = include_str!("shaders/common/capsule.wgsl");
 const LINE_CLIP_WGSL: &str = include_str!("shaders/common/line_clip.wgsl");
 const LINE_NATIVE_COMMON_WGSL: &str = include_str!("shaders/common/line_native.wgsl");
@@ -73,7 +75,6 @@ pub(crate) const SURFACE_INDEX_WGSL: &str = include_str!("shaders/compute/surfac
 pub(crate) const CARTOON_OCCLUSION_WGSL: &str =
     include_str!("shaders/compute/cartoon_occlusion.wgsl");
 pub const SURFACE_MC_WGSL: &str = include_str!("shaders/compute/surface_mc.wgsl");
-pub const PICKING_REPROJECT_WGSL: &str = include_str!("shaders/compute/picking_reproject.wgsl");
 pub const RAY_BUFFER_TO_TEXTURE_WGSL: &str =
     include_str!("shaders/compute/ray_buffer_to_texture.wgsl");
 pub const SSAO_WGSL: &str = include_str!("shaders/compute/ssao.wgsl");
@@ -101,6 +102,15 @@ pub fn expand(src: &str) -> String {
         match trimmed {
             "// {{INCLUDE_FRAME}}" => {
                 out.push_str(FRAME_WGSL);
+                out.push('\n');
+            }
+            "// {{INCLUDE_SPHERE_IMPOSTOR}}" => {
+                out.push_str(SPHERE_GEOMETRY_WGSL);
+                out.push_str(SPHERE_IMPOSTOR_WGSL);
+                out.push('\n');
+            }
+            "// {{INCLUDE_SPHERE_GEOMETRY}}" => {
+                out.push_str(SPHERE_GEOMETRY_WGSL);
                 out.push('\n');
             }
             "// {{INCLUDE_CAPSULE}}" => {
@@ -277,7 +287,6 @@ mod tests {
             ("patinae.surface_index", SURFACE_INDEX_WGSL),
             ("patinae.cartoon_occlusion", CARTOON_OCCLUSION_WGSL),
             ("patinae.surface_mc", SURFACE_MC_WGSL),
-            ("patinae.picking_reproject", PICKING_REPROJECT_WGSL),
             ("patinae.ray_buffer_to_texture", RAY_BUFFER_TO_TEXTURE_WGSL),
             ("patinae.ssao", SSAO_WGSL),
             ("patinae.ssao_blur", SSAO_BLUR_WGSL),

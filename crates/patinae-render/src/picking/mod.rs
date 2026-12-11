@@ -6,41 +6,37 @@
 
 pub mod pass;
 pub mod readback;
-pub mod reproject;
 
 use crate::memory::RenderMemoryPolicy;
 
 pub use pass::{decode_pixel, PickingPass};
-pub use readback::PickingReadback;
+pub use readback::{PickingReadback, PickingStateKey};
 
-/// How the picking pass is recorded each frame.
+/// How the exact hit-test picking pass is recorded on cache misses.
 ///
-/// Picking is the heaviest extra GPU pass we run on every dirty/camera-changed
-/// frame. The mode is chosen at construction time and affects:
+/// The mode is chosen at construction time and affects:
 ///
 /// - whether the picking texture + picking_depth target are allocated at all;
-/// - whether `PickingPass` is built;
-/// - whether readback resources that read the hit-test picking texture are
-///   wired in.
+/// - whether `PickingPass` and readback staging buffers are wired in;
+/// - whether cache misses rasterize only the scissor-clipped readback
+///   neighborhood (`ScissorRegion`) or the full cached picking target
+///   (`FullTarget`).
 ///
 /// Hosts that never need pick / hover readback should pick `Disabled` to save
 /// the Rg32Uint half-res hit-test target. Visual overlays are controlled
 /// separately and use their own visible-id target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickingMode {
-    /// No picking infrastructure. `RenderState::pick(...)` returns `None`;
-    /// readbacks are silently disabled.
+    /// Disable hit-test picking resources and readbacks.
     Disabled,
-    /// Re-record the full geometry picking pass on every
-    /// `scene_dirty || camera_changed`. Higher fidelity, higher cost.
-    FullRecord,
-    /// Full re-record only on `scene_dirty`. On camera-only changes, run a
-    /// compute reprojection kernel that warps the previous picking texture
-    /// to the new view (with 2-pass atomic-min depth resolve, see
-    /// `picking::reproject`). A watchdog forces a full re-record after a
-    /// configurable angular drift or frame count to bound accumulated
-    /// projection error.
-    Reprojected,
+    /// Exact scissor-clipped raster picking pass covering only the readback
+    /// neighborhood around the cursor. Reuses the cached region while the
+    /// query stays inside it and scene, camera, viewport, and LOD are unchanged.
+    ScissorRegion,
+    /// Exact full-target raster picking pass cached for the current scene,
+    /// camera, viewport, and LOD. Subsequent hover and click queries anywhere
+    /// in the viewport reuse the cached texture with zero extra picking passes.
+    FullTarget,
 }
 
 /// Construction-time configuration for [`crate::RenderState`].
@@ -53,11 +49,8 @@ pub struct RenderConfig {
 
 impl Default for RenderConfig {
     fn default() -> Self {
-        // Default to Reprojected — best FPS for the standard interactive
-        // viewer path. Hosts that need the legacy `FullRecord` (e.g.
-        // strict pixel-match testing) can pass it explicitly.
         Self {
-            picking: PickingMode::Reprojected,
+            picking: PickingMode::FullTarget,
             selection_overlay: true,
             memory: RenderMemoryPolicy::performance(),
         }
@@ -194,6 +187,43 @@ pub struct PickHit {
     pub atom_id: u32,
     /// Zero-based copy identity; absent for explicit objects.
     pub instance: Option<u32>,
+}
+
+/// Terminal outcome of a completed or aborted pick request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickOutcome<T = PickHit> {
+    /// A rendered primitive was hit.
+    Hit(T),
+    /// Genuine empty background (cleared sentinel pixel on a fresh readback).
+    Miss,
+    /// The pick could not produce a valid result (stale, cancelled, GPU
+    /// readback/poll failure, unavailable picking, or unresolved ID).
+    /// Callers must not treat this as a background click.
+    Discarded,
+}
+
+impl<T> PickOutcome<T> {
+    /// Returns the hit payload when this outcome is [`Self::Hit`].
+    #[inline]
+    #[must_use]
+    pub fn hit(self) -> Option<T> {
+        match self {
+            Self::Hit(hit) => Some(hit),
+            Self::Miss | Self::Discarded => None,
+        }
+    }
+
+    /// Returns `Some(Some(hit))` on [`Self::Hit`], `Some(None)` on genuine
+    /// [`Self::Miss`], and `None` on [`Self::Discarded`].
+    #[inline]
+    #[must_use]
+    pub fn resolved(self) -> Option<Option<T>> {
+        match self {
+            Self::Hit(hit) => Some(Some(hit)),
+            Self::Miss => Some(None),
+            Self::Discarded => None,
+        }
+    }
 }
 
 #[cfg(test)]

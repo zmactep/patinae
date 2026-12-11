@@ -789,7 +789,7 @@ fn bench_render_loop(c: &mut Criterion) {
         format,
         (width, height),
         RenderConfig {
-            picking: PickingMode::Reprojected,
+            picking: PickingMode::FullTarget,
             memory: memory_policy,
             ..Default::default()
         },
@@ -1170,7 +1170,6 @@ fn bench_render_loop(c: &mut Criterion) {
         eprintln!("atlas_ao_dirs     = {}", s.atlas_ao_directions);
         eprintln!("atlas_ao_tile     = {}", s.atlas_ao_tile_size);
         eprintln!("gpu_picking       = {:.3}", s.gpu_picking_ms);
-        eprintln!("gpu_picking_repj  = {:.3}", s.gpu_picking_reproject_ms);
         eprintln!("gpu_opaque        = {:.3}", s.gpu_opaque_ms);
         eprintln!("gpu_fast_overlay  = {:.3}", s.gpu_fast_overlay_ms);
         eprintln!("gpu_translucent   = {:.3}", s.gpu_translucent_ms);

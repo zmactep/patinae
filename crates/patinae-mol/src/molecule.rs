@@ -97,6 +97,8 @@ pub struct ObjectMolecule {
     residue_ranks: OnceLock<crate::ResidueRankTable>,
     #[serde(skip)]
     b_factor_range: OnceLock<(f32, f32)>,
+    #[serde(skip)]
+    hierarchy_index: OnceLock<crate::AtomHierarchyIndex>,
 
     /// File-defined assembly recipes and original chain membership.
     #[serde(default)]
@@ -124,6 +126,7 @@ impl Default for ObjectMolecule {
             subchain_partition: OnceLock::new(),
             residue_ranks: OnceLock::new(),
             b_factor_range: OnceLock::new(),
+            hierarchy_index: OnceLock::new(),
             assembly: crate::AssemblyMetadata::default(),
             entities: Vec::new(),
         }
@@ -154,7 +157,7 @@ impl ObjectMolecule {
                 self.atom_bonds[bond.atom2.as_usize()].push(bond_idx);
             }
         }
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     /// Bond-aware partition of atoms into subchains. Lazily built and cached.
@@ -168,12 +171,20 @@ impl ObjectMolecule {
             .get_or_init(|| SubchainPartition::from_molecule(&self.atoms, &self.bonds))
     }
 
-    /// Drop the cached [`SubchainPartition`]. Call this after any mutation
-    /// that changes bonds, atom flags, or atom residue/chain identity.
-    pub fn invalidate_subchain_partition(&mut self) {
+    /// Atom or bond mutations invalidate the derived molecule lookups.
+    fn invalidate_atom_caches(&mut self) {
         self.subchain_partition.take();
         self.residue_ranks.take();
         self.b_factor_range.take();
+        self.hierarchy_index.take();
+    }
+
+    /// Lazily-built compact hierarchy index of chain, residue, and segment runs.
+    ///
+    /// Invalidated automatically by any atom-mutating method on [`ObjectMolecule`].
+    pub fn hierarchy_index(&self) -> &crate::AtomHierarchyIndex {
+        self.hierarchy_index
+            .get_or_init(|| crate::AtomHierarchyIndex::from_atoms(&self.atoms))
     }
 
     /// Cached per-chain polymer residue ranks, built only when a scheme needs them.
@@ -217,6 +228,7 @@ impl ObjectMolecule {
             subchain_partition: OnceLock::new(),
             residue_ranks: OnceLock::new(),
             b_factor_range: OnceLock::new(),
+            hierarchy_index: OnceLock::new(),
             assembly: crate::AssemblyMetadata::default(),
             entities: Vec::new(),
         }
@@ -233,7 +245,7 @@ impl ObjectMolecule {
         let index = AtomIndex(self.atoms.len() as u32);
         self.atoms.push(atom);
         self.atom_bonds.push(SmallVec::new());
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         index
     }
 
@@ -259,7 +271,7 @@ impl ObjectMolecule {
     /// Get a mutable reference to an atom by index
     #[inline]
     pub fn get_atom_mut(&mut self, index: AtomIndex) -> Option<&mut Atom> {
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         self.atoms.get_mut(index.as_usize())
     }
 
@@ -289,13 +301,13 @@ impl ObjectMolecule {
 
     /// Get mutable atoms slice
     pub fn atoms_slice_mut(&mut self) -> &mut [Atom] {
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         &mut self.atoms
     }
 
     /// Iterate over all atoms mutably
     pub fn atoms_mut(&mut self) -> impl Iterator<Item = &mut Atom> {
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         self.atoms.iter_mut()
     }
 
@@ -368,7 +380,7 @@ impl ObjectMolecule {
             a2.state.bonded = true;
         }
 
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         Ok(bond_index)
     }
 
@@ -545,7 +557,7 @@ impl ObjectMolecule {
     /// This method operates on the first coordinate set (state 0).
     pub fn generate_bonds(&mut self, tolerance: f32) {
         crate::bonding::generate_bonds_for_state(self, tolerance, 0);
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     /// Remove all bonds from the molecule.
@@ -560,7 +572,7 @@ impl ObjectMolecule {
         for atom in &mut self.atoms {
             atom.state.bonded = false;
         }
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     /// Assign bond orders for known protein residues based on atom names
@@ -570,7 +582,7 @@ impl ObjectMolecule {
     /// chemically accurate because it uses the known structure of amino acids.
     pub fn assign_known_residue_bond_orders(&mut self) {
         crate::bonding::assign_known_residue_bond_orders(self);
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     /// Clear all bonds and re-generate from scratch.
@@ -581,7 +593,7 @@ impl ObjectMolecule {
         self.clear_bonds();
         self.generate_bonds(tolerance);
         self.assign_known_residue_bond_orders();
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     // =========================================================================
@@ -804,7 +816,7 @@ impl ObjectMolecule {
                 }
             }
         }
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
     }
 
     // =========================================================================
@@ -819,7 +831,7 @@ impl ObjectMolecule {
     ///
     /// Must be called after `classify_atoms()` and `generate_bonds()`.
     pub fn assign_chains(&mut self) {
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         crate::chains::assign_chains(self);
     }
 
@@ -997,7 +1009,7 @@ impl ObjectMolecule {
             new_cs.settings = cs.settings.take();
             *cs = new_cs;
         }
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         self.assembly.remap_atoms(&old_to_new);
         AtomRemap::from_mapping(old_to_new)
     }
@@ -1117,7 +1129,7 @@ impl ObjectMolecule {
             new_cs.settings = cs.settings.take();
             *cs = new_cs;
         }
-        self.invalidate_subchain_partition();
+        self.invalidate_atom_caches();
         self.assembly.remap_atoms(&old_to_new);
         AtomRemap::from_mapping(old_to_new)
     }

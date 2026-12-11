@@ -3,6 +3,7 @@ use crate::memory::{estimate_texture_2d_bytes, GpuMemoryCategory, GpuMemorySnaps
 use crate::memory::{RenderMemoryPolicy, RenderMemoryProfile};
 use crate::picking::pass::PickingParams;
 use crate::picking::readback::PICKING_READBACK_BUFFER_BYTES;
+use crate::picking::PickingMode;
 
 const PICKING_ATOM_PRESSURE_BYTES: u64 = 512;
 
@@ -14,6 +15,20 @@ pub(super) struct PickingBudgetDecision {
     pub(super) budget_bytes: Option<u64>,
     pub(super) total_atoms: u64,
     pub(super) active_rep_count: usize,
+}
+
+/// Constrained profiles cache only the readback neighborhood of each pick.
+pub(super) fn effective_picking_mode(
+    requested: PickingMode,
+    policy: RenderMemoryPolicy,
+) -> PickingMode {
+    if !policy.picking.hit_test_enabled {
+        PickingMode::Disabled
+    } else if requested == PickingMode::FullTarget && uses_lazy_manual_picking(policy) {
+        PickingMode::ScissorRegion
+    } else {
+        requested
+    }
 }
 
 pub(super) fn uses_lazy_manual_picking(policy: RenderMemoryPolicy) -> bool {
@@ -139,4 +154,23 @@ mod tests {
         assert!(fits.allowed);
         assert!(!denied.allowed);
     }
+}
+
+#[test]
+fn memory_profiles_limit_the_requested_picking_coverage() {
+    use PickingMode::{Disabled, FullTarget, ScissorRegion};
+    for policy in [
+        RenderMemoryPolicy::performance(),
+        RenderMemoryPolicy::balanced(),
+    ] {
+        assert_eq!(effective_picking_mode(FullTarget, policy), FullTarget);
+        assert_eq!(effective_picking_mode(ScissorRegion, policy), ScissorRegion);
+    }
+    for policy in [RenderMemoryPolicy::lite(), RenderMemoryPolicy::manual(1024)] {
+        assert_eq!(effective_picking_mode(FullTarget, policy), ScissorRegion);
+        assert_eq!(effective_picking_mode(Disabled, policy), Disabled);
+    }
+    let mut policy = RenderMemoryPolicy::performance();
+    policy.picking.hit_test_enabled = false;
+    assert_eq!(effective_picking_mode(FullTarget, policy), Disabled);
 }

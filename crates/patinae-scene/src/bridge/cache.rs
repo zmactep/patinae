@@ -30,6 +30,7 @@ pub struct CachedRenderScene {
     recent_atom_target_key: Option<(u64, u64, u64)>,
     annotation_strokes: ResolvedSceneStrokes,
     object_names: Vec<Option<String>>,
+    prepared_registry: Option<(u64, u64)>,
 }
 
 impl CachedRenderScene {
@@ -82,6 +83,7 @@ impl CachedRenderScene {
 
         let mut frame =
             CachedRenderFrame::new(&session.settings, self.annotation_strokes.render_inputs());
+        self.prepared_registry = Some((session.task_epoch(), session.registry.generation()));
         {
             let names = RefCell::new(&mut self.object_names);
             names.borrow_mut().clear();
@@ -108,6 +110,28 @@ impl CachedRenderScene {
         }
 
         frame
+    }
+
+    /// Resolve a readback against the object IDs of the last prepared frame.
+    /// Registry edits can reuse a name or ID before the next render sync.
+    /// Only a result for the displayed registry may change the selection.
+    pub fn resolve_pick(
+        &self,
+        outcome: patinae_render::PickOutcome,
+        session: &Session,
+    ) -> patinae_render::PickOutcome<crate::PickHit> {
+        use patinae_render::PickOutcome;
+        if self.prepared_registry != Some((session.task_epoch(), session.registry.generation())) {
+            return PickOutcome::Discarded;
+        }
+        match outcome {
+            PickOutcome::Hit(hit) => {
+                super::picking::resolve_pick(hit, self.object_names(), session)
+                    .map_or(PickOutcome::Discarded, PickOutcome::Hit)
+            }
+            PickOutcome::Miss => PickOutcome::Miss,
+            PickOutcome::Discarded => PickOutcome::Discarded,
+        }
     }
 
     /// Returns sparse names indexed by `RenderObjectId::slot_index()`.
@@ -193,6 +217,68 @@ pub fn with_export_input<T, E>(
     };
     registry.clear_all_dirty_objects();
     Ok(result)
+}
+
+#[test]
+fn picks_require_the_registry_of_the_prepared_frame() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, Element, MoleculeBuilder};
+    use patinae_render::{
+        ObjectId, PickHit,
+        PickOutcome::{Discarded, Hit, Miss},
+        RepKind,
+    };
+
+    let molecule = |name, x| {
+        crate::MoleculeObject::new(
+            MoleculeBuilder::new(name)
+                .add_atom(Atom::new("C", Element::Carbon), Vec3::new(x, 0.0, 0.0))
+                .build(),
+        )
+    };
+    let raw = |session: &Session| {
+        Hit(PickHit {
+            object_id: ObjectId(session.registry.render_id("probe").unwrap().get()),
+            rep_kind: RepKind::Sphere,
+            atom_id: 0,
+            instance: None,
+        })
+    };
+    let mut scene = CachedRenderScene::default();
+    let mut session = Session::new();
+    session.registry.add(molecule("probe", 1.0));
+    session.registry.add(molecule("alternate", 2.0));
+    scene.prepare(&mut session);
+    let original = raw(&session);
+    let resolved = scene.resolve_pick(original, &session).hit().unwrap();
+    assert_eq!(resolved.position.x, 1.0);
+    assert!(matches!(scene.resolve_pick(Miss, &session), Miss));
+
+    session.registry.remove("probe").unwrap();
+    session.registry.rename("alternate", "probe").unwrap();
+    assert!(matches!(scene.resolve_pick(original, &session), Discarded));
+    assert!(matches!(scene.resolve_pick(Miss, &session), Discarded));
+
+    scene.prepare(&mut session);
+    let renamed = raw(&session);
+    let resolved = scene.resolve_pick(renamed, &session).hit().unwrap();
+    assert_eq!(resolved.position.x, 2.0);
+    session.registry.add(molecule("probe", 3.0));
+    assert_eq!(raw(&session), renamed);
+    assert!(matches!(scene.resolve_pick(renamed, &session), Discarded));
+
+    // Session replacement can reuse both the name and a previous registry generation.
+    let captured_generation = session.registry.generation();
+    scene.prepare(&mut session);
+    session.registry.invalidate();
+    let mut replacement = Session::new();
+    replacement.registry.add(molecule("probe", 4.0));
+    while replacement.registry.generation() + 1 < captured_generation {
+        replacement.registry.invalidate();
+    }
+    session.replace_contents(replacement);
+    assert_eq!(session.registry.generation(), captured_generation);
+    assert!(matches!(scene.resolve_pick(Miss, &session), Discarded));
 }
 
 #[test]

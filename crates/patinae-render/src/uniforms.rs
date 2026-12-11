@@ -5,6 +5,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::frame::{DepthRange, MAIN_DEPTH};
+
 /// Maximum number of directional lights accepted by the shader. The host
 /// clamps light count to 1..=10, where 1 means ambient only and larger values
 /// add directional lights.
@@ -62,6 +64,9 @@ pub struct FrameUniforms {
     pub viewport: [f32; 4],
     /// `(time_seconds, dt_seconds, frame_index_as_f32, _)`.
     pub time: [f32; 4],
+    /// `(near_depth, far_depth, _, _)` of the depth buffer this frame renders
+    /// into. Defaults to `MAIN_DEPTH`; light-space frames set `LIGHT_DEPTH`.
+    pub depth_range: [f32; 4],
 }
 
 impl Default for FrameUniforms {
@@ -89,6 +94,7 @@ impl Default for FrameUniforms {
             clip: [0.1, 1000.0, 0.5, 200.0],
             viewport: [1.0, 1.0, 1.0, 1.0],
             time: [0.0, 0.0, 0.0, 0.0],
+            depth_range: depth_range_lane(MAIN_DEPTH),
         }
     }
 }
@@ -103,9 +109,100 @@ impl FrameUniforms {
         self.viewport = [w, h, 1.0 / w, 1.0 / h];
     }
 
+    /// Declare the depth range that `proj` maps the clip planes onto.
+    ///
+    /// Shaders use it to identify the near plane, the cleared background and
+    /// which of two depths is closer. It must match the projection and the
+    /// depth target bound for the pass.
+    pub(crate) fn set_depth_range(&mut self, range: DepthRange) {
+        self.depth_range = depth_range_lane(range);
+    }
+
     /// Set the scene max depth used by the WBOIT weight. Larger structures
     /// need a larger value so the weight stays in a sensible range.
     pub fn set_scene_max_depth(&mut self, depth: f32) {
         self.clip[3] = depth.max(1.0);
+    }
+}
+
+fn depth_range_lane(range: DepthRange) -> [f32; 4] {
+    [range.near(), range.far(), 0.0, 0.0]
+}
+
+#[cfg(test)]
+impl FrameUniforms {
+    /// Returns this frame with a test camera looking down -z.
+    ///
+    /// The eye sits `distance` along +z; at the origin, view-space x/y in
+    /// `[-half_height, half_height]` fill the viewport. The clip planes lie
+    /// `near` and `far` in front of the eye and map onto `MAIN_DEPTH`.
+    pub(crate) fn with_test_camera(
+        mut self,
+        distance: f32,
+        half_height: f32,
+        perspective: bool,
+        (near, far): (f32, f32),
+    ) -> Self {
+        let (dn, df) = (MAIN_DEPTH.near(), MAIN_DEPTH.far());
+        let scale = if perspective { distance } else { 1.0 } / half_height;
+        // Perspective depth is `(a * z + b) / -z`; orthographic depth is
+        // `a * z + b`. Each coefficient is one quotient, so neither cancels
+        // in f32 for either depth range, even when near << far.
+        let (a, b) = if perspective {
+            (
+                (dn * near - df * far) / (far - near),
+                (dn - df) * near * far / (far - near),
+            )
+        } else {
+            (
+                (dn - df) / (far - near),
+                (dn * far - df * near) / (far - near),
+            )
+        };
+        let w = if perspective { [-1.0, 0.0] } else { [0.0, 1.0] };
+        self.view = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -distance, 1.0],
+        ];
+        self.view_inv = self.view;
+        self.view_inv[3][2] = distance;
+        self.proj = [
+            [scale, 0.0, 0.0, 0.0],
+            [0.0, scale, 0.0, 0.0],
+            [0.0, 0.0, a, w[0]],
+            [0.0, 0.0, b, w[1]],
+        ];
+        self.proj_inv = if perspective {
+            [
+                [scale.recip(), 0.0, 0.0, 0.0],
+                [0.0, scale.recip(), 0.0, 0.0],
+                [0.0, 0.0, 0.0, b.recip()],
+                [0.0, 0.0, -1.0, a / b],
+            ]
+        } else {
+            [
+                [scale.recip(), 0.0, 0.0, 0.0],
+                [0.0, scale.recip(), 0.0, 0.0],
+                [0.0, 0.0, a.recip(), 0.0],
+                [0.0, 0.0, -b / a, 1.0],
+            ]
+        };
+        self.view_proj = self.proj;
+        for row in 0..4 {
+            self.view_proj[3][row] -= distance * self.proj[2][row];
+        }
+        self.clip[0] = near;
+        self.clip[1] = far;
+        self.set_depth_range(MAIN_DEPTH);
+        self
+    }
+
+    /// Returns this frame lit by flat ambient light only, so colors read back exactly.
+    pub(crate) fn with_flat_lighting(mut self) -> Self {
+        self.light_intensity = [1.0, 0.0, 0.0, 0.0];
+        self.light_counts[0] = 1.0;
+        self
     }
 }

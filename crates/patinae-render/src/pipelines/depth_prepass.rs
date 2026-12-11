@@ -4,11 +4,9 @@
 //! shares the rep's vertex stage but binds a stripped fragment entry point
 //! (`fs_depth`) which only does the visibility + alpha gate, then discards
 //! when `alpha < 0.999`. The pipeline has no color targets and writes
-//! depth (`depth_write_enabled = true, depth_compare = Less`). The
-//! resulting depth shield is consumed by the WBOIT translucent pass via
-//! `depth_compare = LessEqual`, occluding translucent fragments behind
-//! opaque ones. The pre-pass is the explicit depth-writing path for the
-//! otherwise translucent representation pipeline.
+//! depth with `LIGHT_DEPTH.closer()`. Shadow and occlusion-atlas passes draw
+//! these pipelines from light-space cameras, so they use the light depth
+//! range rather than the main camera's reversed range.
 
 use crate::context::RenderContext;
 use crate::frame::DEPTH_FORMAT;
@@ -286,7 +284,7 @@ fn build_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(crate::frame::LIGHT_DEPTH.closer()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

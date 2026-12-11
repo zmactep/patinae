@@ -2,7 +2,7 @@
 //
 // Entry points:
 // - `build_cluster_aabbs`: one-time object-space AABB per 96-vertex cluster.
-// - `hiz_from_depth` / `hiz_downsample`: odd-dimension-safe MAX depth pyramid.
+// - `hiz_from_depth` / `hiz_downsample`: odd-dimension-safe farthest-depth pyramid.
 // - `hiz_classify`: frustum + Hi-Z test against the live `FrameUniforms` at
 //   `@group(0) @binding(0)` with coarse + 2-level fine refinement.
 // - `hiz_scan_pages`: exclusive prefix sum over 64-cluster pages + indirect args.
@@ -11,6 +11,32 @@
 // {{INCLUDE_FRAME}}
 
 const REFINE_TEXEL_CAP: u32 = 100u;
+
+// Depth range of the main-camera depth buffer, supplied by the host from
+// `MAIN_DEPTH`. The pyramid kernels bind no `FrameUniforms`, so they read the
+// range from here; true means the near plane is at depth 1.
+override DEPTH_REVERSED: bool;
+
+fn hiz_farther(a: f32, b: f32) -> f32 {
+    return select(max(a, b), min(a, b), DEPTH_REVERSED);
+}
+
+fn hiz_nearer(a: f32, b: f32) -> f32 {
+    return select(min(a, b), max(a, b), DEPTH_REVERSED);
+}
+
+// True when depth `a` lies strictly beyond (farther than) depth `b`.
+fn hiz_beyond(a: f32, b: f32) -> bool {
+    return select((a > b), (a < b), DEPTH_REVERSED);
+}
+
+fn hiz_near_plane() -> f32 {
+    return select(0.0, 1.0, DEPTH_REVERSED);
+}
+
+fn hiz_far_plane() -> f32 {
+    return select(1.0, 0.0, DEPTH_REVERSED);
+}
 
 // {{INCLUDE_STD_VERTEX}}
 
@@ -62,7 +88,7 @@ fn build_cluster_aabbs(
     aabb_boxes[cid] = ClusterBox(vec4<f32>(bmin, 0.0), vec4<f32>(bmax, 0.0));
 }
 
-// ── 2. Odd-dimension-safe MAX Hi-Z pyramid ───────────────────────────────────
+// ── 2. Odd-dimension-safe farthest-depth Hi-Z pyramid ────────────────────────
 
 @group(0) @binding(10) var depth_tex: texture_depth_2d;
 @group(0) @binding(11) var hiz_mip0_dst: texture_storage_2d<r32float, write>;
@@ -80,24 +106,24 @@ fn hiz_from_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sy1 = min(by + 1u, src_dims.y - 1u);
 
     var m = textureLoad(depth_tex, vec2<i32>(i32(bx), i32(by)), 0);
-    m = max(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(by)), 0));
-    m = max(m, textureLoad(depth_tex, vec2<i32>(i32(bx), i32(sy1)), 0));
-    m = max(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(sy1)), 0));
+    m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(by)), 0));
+    m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(bx), i32(sy1)), 0));
+    m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(sy1)), 0));
 
     let extra_x = (gid.x + 1u == dst_dims.x) && ((src_dims.x & 1u) != 0u) && (bx + 2u < src_dims.x);
     let extra_y = (gid.y + 1u == dst_dims.y) && ((src_dims.y & 1u) != 0u) && (by + 2u < src_dims.y);
     if extra_x {
         let sx2 = bx + 2u;
-        m = max(m, textureLoad(depth_tex, vec2<i32>(i32(sx2), i32(by)), 0));
-        m = max(m, textureLoad(depth_tex, vec2<i32>(i32(sx2), i32(sy1)), 0));
+        m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(sx2), i32(by)), 0));
+        m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(sx2), i32(sy1)), 0));
     }
     if extra_y {
         let sy2 = by + 2u;
-        m = max(m, textureLoad(depth_tex, vec2<i32>(i32(bx), i32(sy2)), 0));
-        m = max(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(sy2)), 0));
+        m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(bx), i32(sy2)), 0));
+        m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(sx1), i32(sy2)), 0));
     }
     if extra_x && extra_y {
-        m = max(m, textureLoad(depth_tex, vec2<i32>(i32(bx + 2u), i32(by + 2u)), 0));
+        m = hiz_farther(m, textureLoad(depth_tex, vec2<i32>(i32(bx + 2u), i32(by + 2u)), 0));
     }
 
     textureStore(hiz_mip0_dst, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(m, 0.0, 0.0, 0.0));
@@ -119,24 +145,24 @@ fn hiz_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sy1 = min(by + 1u, src_dims.y - 1u);
 
     var m = textureLoad(hiz_src, vec2<i32>(i32(bx), i32(by)), 0).r;
-    m = max(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(by)), 0).r);
-    m = max(m, textureLoad(hiz_src, vec2<i32>(i32(bx), i32(sy1)), 0).r);
-    m = max(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(sy1)), 0).r);
+    m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(by)), 0).r);
+    m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(bx), i32(sy1)), 0).r);
+    m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(sy1)), 0).r);
 
     let extra_x = (gid.x + 1u == dst_dims.x) && ((src_dims.x & 1u) != 0u) && (bx + 2u < src_dims.x);
     let extra_y = (gid.y + 1u == dst_dims.y) && ((src_dims.y & 1u) != 0u) && (by + 2u < src_dims.y);
     if extra_x {
         let sx2 = bx + 2u;
-        m = max(m, textureLoad(hiz_src, vec2<i32>(i32(sx2), i32(by)), 0).r);
-        m = max(m, textureLoad(hiz_src, vec2<i32>(i32(sx2), i32(sy1)), 0).r);
+        m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(sx2), i32(by)), 0).r);
+        m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(sx2), i32(sy1)), 0).r);
     }
     if extra_y {
         let sy2 = by + 2u;
-        m = max(m, textureLoad(hiz_src, vec2<i32>(i32(bx), i32(sy2)), 0).r);
-        m = max(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(sy2)), 0).r);
+        m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(bx), i32(sy2)), 0).r);
+        m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(sx1), i32(sy2)), 0).r);
     }
     if extra_x && extra_y {
-        m = max(m, textureLoad(hiz_src, vec2<i32>(i32(bx + 2u), i32(by + 2u)), 0).r);
+        m = hiz_farther(m, textureLoad(hiz_src, vec2<i32>(i32(bx + 2u), i32(by + 2u)), 0).r);
     }
 
     textureStore(hiz_dst, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(m, 0.0, 0.0, 0.0));
@@ -151,19 +177,20 @@ fn hiz_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(1) @binding(3) var<storage, read_write> local_meta: array<u32>;
 @group(1) @binding(4) var<storage, read_write> page_offsets: array<u32>;
 
-fn hiz_rect_max(mip: u32, mx0: u32, my0: u32, mx1: u32, my1: u32) -> f32 {
+// Farthest stored depth over a mip rectangle; the far plane when too large.
+fn hiz_rect_far(mip: u32, mx0: u32, my0: u32, mx1: u32, my1: u32) -> f32 {
     let dims = textureDimensions(hiz_pyramid, i32(mip));
     let x0 = min(mx0 >> mip, dims.x - 1u);
     let x1 = min(mx1 >> mip, dims.x - 1u);
     let y0 = min(my0 >> mip, dims.y - 1u);
     let y1 = min(my1 >> mip, dims.y - 1u);
     if (x1 - x0 + 1u) * (y1 - y0 + 1u) > REFINE_TEXEL_CAP {
-        return 1.0;
+        return hiz_far_plane();
     }
-    var m = 0.0;
+    var m = hiz_near_plane();
     for (var y = y0; y <= y1; y = y + 1u) {
         for (var x = x0; x <= x1; x = x + 1u) {
-            m = max(m, textureLoad(hiz_pyramid, vec2<i32>(i32(x), i32(y)), i32(mip)).r);
+            m = hiz_farther(m, textureLoad(hiz_pyramid, vec2<i32>(i32(x), i32(y)), i32(mip)).r);
         }
     }
     return m;
@@ -175,7 +202,7 @@ fn cluster_is_visible(b: ClusterBox) -> bool {
 
     var min_ndc = vec2<f32>(1e30, 1e30);
     var max_ndc = vec2<f32>(-1e30, -1e30);
-    var min_z = 1e30;
+    var nearest_z = select(1e30, -1e30, DEPTH_REVERSED);
 
     for (var c = 0u; c < 8u; c = c + 1u) {
         let p = vec3<f32>(
@@ -187,7 +214,7 @@ fn cluster_is_visible(b: ClusterBox) -> bool {
         let clip = frame.proj * vec4<f32>(view_pos, 1.0);
         // Conservative near-plane guard: any corner behind or on the near plane
         // keeps the cluster visible.
-        if clip.w <= 0.0 || clip.z < 0.0 {
+        if clip.w <= 0.0 || clip_near_distance(clip) < 0.0 {
             return true;
         }
         let inv_w = 1.0 / clip.w;
@@ -195,7 +222,7 @@ fn cluster_is_visible(b: ClusterBox) -> bool {
         let ndc_z = clip.z * inv_w;
         min_ndc = min(min_ndc, ndc_xy);
         max_ndc = max(max_ndc, ndc_xy);
-        min_z = min(min_z, ndc_z);
+        nearest_z = hiz_nearer(nearest_z, ndc_z);
     }
 
     if max_ndc.x < -1.0 || min_ndc.x > 1.0 || max_ndc.y < -1.0 || min_ndc.y > 1.0 {
@@ -234,17 +261,19 @@ fn cluster_is_visible(b: ClusterBox) -> bool {
         coarse_mip = min(31u - countLeadingZeros(span - 1u), mip_count - 1u);
     }
 
-    // Small depth margin + strict `>` preserves coplanar and near-coplanar
-    // fragments against projection/interpolation floating-point error.
-    let test_z = min_z - 1e-5;
-    if test_z > hiz_rect_max(coarse_mip, mx0, my0, mx1, my1) {
+    // A small margin toward the camera plus a strict comparison preserves
+    // coplanar and near-coplanar fragments against projection/interpolation
+    // floating-point error. Reversed depth shrinks with distance, so its
+    // margin is relative to the depth itself.
+    let test_z = select(nearest_z - 1e-5, nearest_z * (1.0 + 1e-5), DEPTH_REVERSED);
+    if hiz_beyond(test_z, hiz_rect_far(coarse_mip, mx0, my0, mx1, my1)) {
         return false;
     }
 
     let refine = cull_meta.z;
     if coarse_mip > 0u && refine > 0u {
         let fine_mip = coarse_mip - min(coarse_mip, refine);
-        if test_z > hiz_rect_max(fine_mip, mx0, my0, mx1, my1) {
+        if hiz_beyond(test_z, hiz_rect_far(fine_mip, mx0, my0, mx1, my1)) {
             return false;
         }
     }

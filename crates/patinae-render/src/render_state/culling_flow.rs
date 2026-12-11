@@ -35,8 +35,7 @@ impl RenderState {
         if changed {
             self.scene.scene_dirty = true;
             self.invalidate_cull_cache();
-            self.invalidate_picking_cache();
-            self.invalidate_overlay_id_cache();
+            self.picking.invalidate_geometry();
         }
     }
 

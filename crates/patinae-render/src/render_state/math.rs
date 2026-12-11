@@ -57,6 +57,8 @@ pub(super) fn build_shadow_frame_for_direction(
         ..FrameUniforms::default()
     };
     shadow_frame.set_viewport(shadow_size, shadow_size);
+    // `ortho_rh_zo` maps the light slab with standard depth.
+    shadow_frame.set_depth_range(crate::frame::LIGHT_DEPTH);
     shadow_frame
 }
 

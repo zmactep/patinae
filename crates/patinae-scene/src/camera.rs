@@ -127,10 +127,27 @@ impl SceneView {
 
     /// Compute the projection matrix
     pub fn projection_matrix(&self, aspect: f32, projection: Projection) -> Mat4 {
+        self.projection(aspect, projection, false)
+    }
+
+    /// Compute the projection matrix with reversed depth: near → 1, far → 0.
+    ///
+    /// Clip planes and extent match [`Self::projection_matrix`]. Reversed depth
+    /// keeps f32 depth resolution proportional to distance, so a depth buffer
+    /// still separates close surfaces when the near plane approaches zero.
+    pub fn projection_matrix_reversed_depth(&self, aspect: f32, projection: Projection) -> Mat4 {
+        self.projection(aspect, projection, true)
+    }
+
+    fn projection(&self, aspect: f32, projection: Projection, reversed_depth: bool) -> Mat4 {
         match projection {
-            Projection::Perspective => {
-                perspective_matrix(self.fov, aspect, self.clip_front, self.clip_back)
-            }
+            Projection::Perspective => perspective_matrix(
+                self.fov,
+                aspect,
+                self.clip_front,
+                self.clip_back,
+                reversed_depth,
+            ),
             Projection::Orthographic => {
                 // For orthographic, use the z-distance to determine the view size
                 let distance = self.position.z.abs();
@@ -143,6 +160,7 @@ impl SceneView {
                     half_height,
                     self.clip_front,
                     self.clip_back,
+                    reversed_depth,
                 )
             }
         }
@@ -659,108 +677,61 @@ pub(crate) fn project_to_viewport(
 /// Create a perspective projection matrix for wgpu (depth range [0, 1])
 ///
 /// Right-handed coordinate system, camera looks down -Z.
-/// Maps view-space z in [-far, -near] to NDC z in [0, 1].
-fn perspective_matrix(fov_degrees: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+/// Maps view-space z in [-far, -near] to NDC z in [0, 1], or to [1, 0] with
+/// `reversed_depth`.
+fn perspective_matrix(
+    fov_degrees: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    reversed_depth: bool,
+) -> Mat4 {
     let fov_rad = fov_degrees * PI / 180.0;
     let f = 1.0 / (fov_rad * 0.5).tan();
 
     // wgpu uses [0, 1] depth range (not [-1, 1] like OpenGL)
-    // For view.z = -near -> ndc.z = 0
-    // For view.z = -far  -> ndc.z = 1
-    let a = far / (near - far);
-    let b = near * far / (near - far);
+    // For view.z = -near -> ndc.z = 0 (1 when reversed)
+    // For view.z = -far  -> ndc.z = 1 (0 when reversed)
+    // Reversed coefficients are direct: `1 - standard` would cancel
+    // `1 + far / (near - far)` in f32 when near << far.
+    let (a, b) = if reversed_depth {
+        (near / (far - near), near * far / (far - near))
+    } else {
+        (far / (near - far), near * far / (near - far))
+    };
 
-    // lin_alg Mat4::from expects ROW-major input (each inner array is a ROW).
-    // The standard perspective matrix in ROW notation:
-    //
-    //         col0        col1    col2    col3
-    // row 0: f/aspect     0       0       0
-    // row 1:    0         f       0       0
-    // row 2:    0         0       a       b
-    // row 3:    0         0      -1       0
-    //
-    // This gives: clip.w = -view.z (from row 3, col 2)
-
-    // Create the matrix by directly setting the data array.
-    // lin_alg Mat4 stores data as a flat [f32; 16] array.
-    // Based on testing, it appears to use column-major storage where
-    // data[i*4 + j] = M[col i][row j].
-    //
-    // For the perspective projection matrix we need (in standard math notation):
-    //         col0        col1    col2    col3
-    // row 0: f/aspect     0       0       0
-    // row 1:    0         f       0       0
-    // row 2:    0         0       a       b
-    // row 3:    0         0      -1       0
-    //
-    // In column-major: data = [col0, col1, col2, col3] flattened
-    // = [f/asp, 0, 0, 0,  0, f, 0, 0,  0, 0, a, -1,  0, 0, b, 0]
-
+    // Column-major: clip.z = a * z + b and clip.w = -z.
     let mut result = Mat4::new_identity();
-    result.data[0] = f / aspect; // [0][0]
-    result.data[1] = 0.0;
-    result.data[2] = 0.0;
-    result.data[3] = 0.0;
-
-    result.data[4] = 0.0;
-    result.data[5] = f; // [1][1]
-    result.data[6] = 0.0;
-    result.data[7] = 0.0;
-
-    result.data[8] = 0.0;
-    result.data[9] = 0.0;
-    result.data[10] = a; // [2][2]
-    result.data[11] = -1.0; // [2][3] - for clip.w = -view.z
-
-    result.data[12] = 0.0;
-    result.data[13] = 0.0;
-    result.data[14] = b; // [3][2] - for clip.z depth offset
+    result.data[0] = f / aspect;
+    result.data[5] = f;
+    result.data[10] = a;
+    result.data[11] = -1.0;
+    result.data[14] = b;
     result.data[15] = 0.0;
-
     result
 }
 
 /// Create an orthographic projection matrix for wgpu (depth range [0, 1])
 ///
 /// Maps view-space to clip-space.
-/// Maps view-space z in [-far, -near] to NDC z in [0, 1].
-fn orthographic_matrix(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
-    // wgpu uses [0, 1] depth range (not [-1, 1] like OpenGL)
-    // Direct column-major construction (same approach as perspective_matrix)
-    //
-    // Standard ortho matrix:
-    //         col0              col1              col2              col3
-    // row 0: 2/(r-l)           0                 0                 -(r+l)/(r-l)
-    // row 1: 0                 2/(t-b)           0                 -(t+b)/(t-b)
-    // row 2: 0                 0                -1/(f-n)           -n/(f-n)
-    // row 3: 0                 0                 0                  1
-
+/// Maps view-space z in [-far, -near] to NDC z in [0, 1], or to [1, 0] with
+/// `reversed_depth`.
+fn orthographic_matrix(
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    near: f32,
+    far: f32,
+    reversed_depth: bool,
+) -> Mat4 {
     let mut result = Mat4::new_identity();
-
-    // Column 0
     result.data[0] = 2.0 / (right - left);
-    result.data[1] = 0.0;
-    result.data[2] = 0.0;
-    result.data[3] = 0.0;
-
-    // Column 1
-    result.data[4] = 0.0;
     result.data[5] = 2.0 / (top - bottom);
-    result.data[6] = 0.0;
-    result.data[7] = 0.0;
-
-    // Column 2
-    result.data[8] = 0.0;
-    result.data[9] = 0.0;
-    result.data[10] = -1.0 / (far - near);
-    result.data[11] = 0.0;
-
-    // Column 3
+    result.data[10] = if reversed_depth { 1.0 } else { -1.0 } / (far - near);
     result.data[12] = -(right + left) / (right - left);
     result.data[13] = -(top + bottom) / (top - bottom);
-    result.data[14] = -near / (far - near);
-    result.data[15] = 1.0;
-
+    result.data[14] = if reversed_depth { far } else { -near } / (far - near);
     result
 }
 

@@ -17,6 +17,76 @@ use crate::memory::{
 pub const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Assignment of normalized depth to a camera's near and far planes.
+///
+/// Every pass that writes or tests one depth buffer must use the same range.
+/// Pipelines read the comparison and clear value from here, and shaders read
+/// the matching `FrameUniforms::depth_range` lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthRange {
+    /// The near plane is at depth `0` and the far plane at depth `1`.
+    Standard,
+    /// The near plane is at depth `1` and the far plane at depth `0`.
+    ///
+    /// `Depth32Float` then keeps relative precision at every distance, even
+    /// when the near plane approaches zero.
+    Reversed,
+}
+
+impl DepthRange {
+    /// Normalized depth of the near clip plane.
+    #[must_use]
+    pub const fn near(self) -> f32 {
+        match self {
+            Self::Standard => 0.0,
+            Self::Reversed => 1.0,
+        }
+    }
+
+    /// Normalized depth of the far clip plane, also the cleared depth value.
+    #[must_use]
+    pub const fn far(self) -> f32 {
+        match self {
+            Self::Standard => 1.0,
+            Self::Reversed => 0.0,
+        }
+    }
+
+    /// Comparison that passes fragments strictly closer than stored depth.
+    #[must_use]
+    pub(crate) const fn closer(self) -> wgpu::CompareFunction {
+        match self {
+            Self::Standard => wgpu::CompareFunction::Less,
+            Self::Reversed => wgpu::CompareFunction::Greater,
+        }
+    }
+
+    /// Comparison that passes fragments closer than or level with stored depth.
+    #[must_use]
+    pub(crate) const fn closer_or_equal(self) -> wgpu::CompareFunction {
+        match self {
+            Self::Standard => wgpu::CompareFunction::LessEqual,
+            Self::Reversed => wgpu::CompareFunction::GreaterEqual,
+        }
+    }
+
+    /// Clear operation that leaves every texel at the far plane.
+    #[must_use]
+    pub(crate) const fn clear(self) -> wgpu::LoadOp<f32> {
+        wgpu::LoadOp::Clear(self.far())
+    }
+}
+
+/// Depth range of the main camera targets: viewport, capture and picking.
+pub const MAIN_DEPTH: DepthRange = DepthRange::Reversed;
+
+/// Depth range of light-space shadow maps and occlusion atlases.
+///
+/// Their orthographic slabs are bounded by the scene, so standard depth keeps
+/// the existing bias calibration.
+pub(crate) const LIGHT_DEPTH: DepthRange = DepthRange::Standard;
+
 pub const PICKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 pub const MARKING_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Single-channel occlusion factor written by the SSAO compute pass and
@@ -100,14 +170,6 @@ pub struct FrameTargets {
     /// Lets the picking pass resolve overlapping representations to the
     /// nearest hit instead of "last rasterized wins".
     pub picking_depth: Option<wgpu::TextureView>,
-    /// Snapshot of the previous full re-record's picking texture. Read by
-    /// the reprojection compute pass to warp into the current frame. `None`
-    /// when picking is disabled.
-    pub picking_prev: Option<wgpu::TextureView>,
-    /// Snapshot of the previous full re-record's picking depth. Read by the
-    /// reprojection compute pass to unproject source pixels back into world
-    /// space. `None` when picking is disabled.
-    pub picking_depth_prev: Option<wgpu::TextureView>,
     /// SSAO occlusion-factor texture. Written by `compute/ssao.rs`,
     /// blurred in-place by `compute/ssao_blur.rs` (ping-pong with
     /// `ssao_blurred_texture`), read by `postprocess/ssao_compose`.
@@ -132,8 +194,6 @@ pub struct FrameTargets {
     pub depth_texture: wgpu::Texture,
     pub picking_texture: Option<wgpu::Texture>,
     pub picking_depth_texture: Option<wgpu::Texture>,
-    pub picking_prev_texture: Option<wgpu::Texture>,
-    pub picking_depth_prev_texture: Option<wgpu::Texture>,
     pub overlay_id_texture: Option<wgpu::Texture>,
     pub overlay_id_depth_texture: Option<wgpu::Texture>,
     pub marking_mask_texture: Option<wgpu::Texture>,
@@ -249,30 +309,16 @@ impl FrameTargets {
             view_formats: &[],
         });
 
-        let (
-            picking_texture,
-            picking_depth_texture,
-            picking_prev_texture,
-            picking_depth_prev_texture,
-            picking,
-            picking_depth,
-            picking_prev,
-            picking_depth_prev,
-        ) = if with_picking {
-            let picking_targets =
-                create_picking_targets(device, width, height, picking_scale, true);
+        let (picking_texture, picking_depth_texture, picking, picking_depth) = if with_picking {
+            let targets = create_picking_targets(device, width, height, picking_scale);
             (
-                Some(picking_targets.picking_texture),
-                Some(picking_targets.picking_depth_texture),
-                picking_targets.picking_prev_texture,
-                picking_targets.picking_depth_prev_texture,
-                Some(picking_targets.picking),
-                Some(picking_targets.picking_depth),
-                picking_targets.picking_prev,
-                picking_targets.picking_depth_prev,
+                Some(targets.picking_texture),
+                Some(targets.picking_depth_texture),
+                Some(targets.picking),
+                Some(targets.picking_depth),
             )
         } else {
-            (None, None, None, None, None, None, None, None)
+            (None, None, None, None)
         };
 
         let accum = accum_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -303,8 +349,6 @@ impl FrameTargets {
             depth,
             picking,
             picking_depth,
-            picking_prev,
-            picking_depth_prev,
             ssao_texture,
             ssao_view,
             ssao_blurred_texture,
@@ -320,8 +364,6 @@ impl FrameTargets {
             depth_texture,
             picking_texture,
             picking_depth_texture,
-            picking_prev_texture,
-            picking_depth_prev_texture,
             overlay_id_texture: None,
             overlay_id_depth_texture: None,
             marking_mask_texture: None,
@@ -329,8 +371,7 @@ impl FrameTargets {
         }
     }
 
-    /// Half-resolution picking texture size used for both `picking` and
-    /// `picking_prev`. Returns `(width, height)`.
+    /// Dimensions of the hit-test ID and depth textures.
     pub fn picking_dims(&self) -> (u32, u32) {
         let pick_w = ((self.width as f32 * self.picking_scale) as u32).max(1);
         let pick_h = ((self.height as f32 * self.picking_scale) as u32).max(1);
@@ -338,35 +379,16 @@ impl FrameTargets {
     }
 
     /// Lazily allocate hit-test picking targets.
-    pub(crate) fn ensure_picking_targets(
-        &mut self,
-        device: &wgpu::Device,
-        with_reprojection: bool,
-    ) -> bool {
-        let needs_current = self.picking.is_none() || self.picking_depth.is_none();
-        let needs_prev =
-            with_reprojection && (self.picking_prev.is_none() || self.picking_depth_prev.is_none());
-        if !needs_current && !needs_prev {
+    pub(crate) fn ensure_picking_targets(&mut self, device: &wgpu::Device) -> bool {
+        if self.picking.is_some() && self.picking_depth.is_some() {
             return false;
         }
-
-        let picking_targets = create_picking_targets(
-            device,
-            self.width,
-            self.height,
-            self.picking_scale,
-            with_reprojection,
-        );
+        let picking_targets =
+            create_picking_targets(device, self.width, self.height, self.picking_scale);
         self.picking = Some(picking_targets.picking);
         self.picking_depth = Some(picking_targets.picking_depth);
         self.picking_texture = Some(picking_targets.picking_texture);
         self.picking_depth_texture = Some(picking_targets.picking_depth_texture);
-        if with_reprojection {
-            self.picking_prev = picking_targets.picking_prev;
-            self.picking_depth_prev = picking_targets.picking_depth_prev;
-            self.picking_prev_texture = picking_targets.picking_prev_texture;
-            self.picking_depth_prev_texture = picking_targets.picking_depth_prev_texture;
-        }
         true
     }
 
@@ -374,12 +396,8 @@ impl FrameTargets {
     pub(crate) fn clear_picking_targets(&mut self) {
         self.picking = None;
         self.picking_depth = None;
-        self.picking_prev = None;
-        self.picking_depth_prev = None;
         self.picking_texture = None;
         self.picking_depth_texture = None;
-        self.picking_prev_texture = None;
-        self.picking_depth_prev_texture = None;
     }
 
     pub fn overlay_dims(&self) -> (u32, u32) {
@@ -444,15 +462,7 @@ impl FrameTargets {
             let picking = self.picking_dims();
             add_texture_2d(ledger, GpuMemoryCategory::Picking, picking, PICKING_FORMAT);
         }
-        if self.picking_prev_texture.is_some() {
-            let picking = self.picking_dims();
-            add_texture_2d(ledger, GpuMemoryCategory::Picking, picking, PICKING_FORMAT);
-        }
         if self.picking_depth_texture.is_some() {
-            let picking = self.picking_dims();
-            add_texture_2d(ledger, GpuMemoryCategory::Picking, picking, DEPTH_FORMAT);
-        }
-        if self.picking_depth_prev_texture.is_some() {
             let picking = self.picking_dims();
             add_texture_2d(ledger, GpuMemoryCategory::Picking, picking, DEPTH_FORMAT);
         }
@@ -679,12 +689,8 @@ impl FrameTargets {
 struct PickingTargetResources {
     picking_texture: wgpu::Texture,
     picking_depth_texture: wgpu::Texture,
-    picking_prev_texture: Option<wgpu::Texture>,
-    picking_depth_prev_texture: Option<wgpu::Texture>,
     picking: wgpu::TextureView,
     picking_depth: wgpu::TextureView,
-    picking_prev: Option<wgpu::TextureView>,
-    picking_depth_prev: Option<wgpu::TextureView>,
 }
 
 fn create_picking_targets(
@@ -692,12 +698,9 @@ fn create_picking_targets(
     width: u32,
     height: u32,
     picking_scale: f32,
-    with_reprojection: bool,
 ) -> PickingTargetResources {
     let pick_w = ((width as f32 * picking_scale) as u32).max(1);
     let pick_h = ((height as f32 * picking_scale) as u32).max(1);
-    // The current texture keeps STORAGE_BINDING so the same descriptor can
-    // serve reprojection when enabled by higher-memory profiles.
     let picking_desc = wgpu::TextureDescriptor {
         label: Some("patinae.frame.picking"),
         size: wgpu::Extent3d {
@@ -719,17 +722,6 @@ fn create_picking_targets(
     let picking_texture = device.create_texture(&picking_desc);
     let picking = picking_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let picking_prev_texture = with_reprojection.then(|| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("patinae.frame.picking_prev"),
-            ..picking_desc.clone()
-        })
-    });
-    let picking_prev = picking_prev_texture
-        .as_ref()
-        .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-
-    // Picking depth needs TEXTURE_BINDING so reprojection can sample it.
     let depth_desc = wgpu::TextureDescriptor {
         label: Some("patinae.frame.picking_depth"),
         size: wgpu::Extent3d {
@@ -750,25 +742,11 @@ fn create_picking_targets(
     let picking_depth_texture = device.create_texture(&depth_desc);
     let picking_depth = picking_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let picking_depth_prev_texture = with_reprojection.then(|| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("patinae.frame.picking_depth_prev"),
-            ..depth_desc
-        })
-    });
-    let picking_depth_prev = picking_depth_prev_texture
-        .as_ref()
-        .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-
     PickingTargetResources {
         picking_texture,
         picking_depth_texture,
-        picking_prev_texture,
-        picking_depth_prev_texture,
         picking,
         picking_depth,
-        picking_prev,
-        picking_depth_prev,
     }
 }
 

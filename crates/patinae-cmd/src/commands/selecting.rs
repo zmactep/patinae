@@ -9,42 +9,18 @@ use crate::ArgHint;
 use patinae_scene::Object;
 use patinae_select::{SelectionOptions, SelectionResult};
 
-/// Expand self-references in a selection expression.
+/// Build a `select sele, ...` command that adds to, removes from,
+/// or creates the `sele` selection.
 ///
-/// When a selection expression references its own name (e.g., `select sele, sele or resi 24`
-/// where `sele` was previously `chain A`), replace occurrences of the name with the old
-/// expression wrapped in parentheses: `(chain A) or resi 24`.
-///
-/// Only replaces whole-word matches to avoid replacing partial identifiers
-/// (e.g., `sele` should not match inside `selected`).
-fn expand_self_reference(expression: &str, name: &str, old_expression: &str) -> String {
-    let mut result = String::with_capacity(expression.len() + old_expression.len());
-    let replacement = format!("({})", old_expression);
-    let mut remaining = expression;
-
-    while let Some(pos) = remaining.find(name) {
-        // Check word boundary before the match
-        let before_ok = pos == 0
-            || !remaining.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && remaining.as_bytes()[pos - 1] != b'_';
-
-        // Check word boundary after the match
-        let end = pos + name.len();
-        let after_ok = end >= remaining.len()
-            || !remaining.as_bytes()[end].is_ascii_alphanumeric()
-                && remaining.as_bytes()[end] != b'_';
-
-        if before_ok && after_ok {
-            result.push_str(&remaining[..pos]);
-            result.push_str(&replacement);
-        } else {
-            result.push_str(&remaining[..end]);
-        }
-        remaining = &remaining[end..];
+/// Returns `None` when `exclude=true` but no `sele` exists yet (nothing to exclude from).
+pub fn build_sele_command(expr: &str, exclude: bool, has_sele: bool) -> Option<String> {
+    if exclude {
+        has_sele.then(|| format!("select sele, sele and not ({expr})"))
+    } else if has_sele {
+        Some(format!("select sele, sele or ({expr})"))
+    } else {
+        Some(format!("select sele, {expr}"))
     }
-    result.push_str(remaining);
-
-    result
 }
 
 /// Register selection commands
@@ -431,6 +407,34 @@ pub fn evaluate_selection(
 
 struct SelectCommand;
 
+fn freeze_recent_atoms(expression: String, recent: &patinae_scene::RecentAtoms) -> String {
+    if !expression.contains("pk") {
+        return expression;
+    }
+    patinae_select::replace_selection_references(&expression, |alias| {
+        if alias == "pk*" {
+            return Some(if recent.is_empty() {
+                "none".into()
+            } else {
+                recent
+                    .paths()
+                    .map(|p| format!("({p})"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            });
+        }
+        if !is_recent_atom_alias(alias) {
+            return None;
+        }
+        let position = alias.strip_prefix("pk")?.parse::<usize>().ok()?;
+        recent
+            .rows()
+            .get(position - 1)
+            .map(|row| row.path().to_owned())
+    })
+    .unwrap_or(expression)
+}
+
 impl Command for SelectCommand {
     fn name(&self) -> &str {
         "select"
@@ -475,48 +479,15 @@ impl Command for SelectCommand {
             .str_arg(1, "selection")
             .ok_or_else(|| CmdError::missing_argument("selection".to_string()))?;
 
-        // If the expression references its own name (e.g., `select sele, sele or resi 24`),
-        // expand the self-reference by substituting the old expression. This prevents
-        // circular references in the stored expression — selections are evaluated
-        // selections are evaluated immediately and stored as results.
+        // Store a self-contained expression that can be replayed after loading a session.
         let expanded = if let Some(old_expr) = ctx.viewer.get_selection(name) {
-            expand_self_reference(selection, name, old_expr)
+            patinae_select::redefine_selection(name, old_expr, selection)
+                .unwrap_or_else(|_| selection.to_owned())
         } else {
             selection.to_string()
         };
 
-        // Freeze recent aliases into durable copy-qualified atom paths.
-        let mut expanded = expanded;
-        if let Ok(expression) = patinae_select::parse(&expanded) {
-            let paths = ctx
-                .viewer
-                .session()
-                .recent_atoms
-                .paths()
-                .collect::<Vec<_>>();
-            for alias in expression.selection_references() {
-                if alias == "pk*" {
-                    let union = if paths.is_empty() {
-                        "none".to_string()
-                    } else {
-                        paths
-                            .iter()
-                            .map(|path| format!("({path})"))
-                            .collect::<Vec<_>>()
-                            .join(" or ")
-                    };
-                    expanded = expand_self_reference(&expanded, alias, &union);
-                } else if is_recent_atom_alias(alias) {
-                    if let Some(path) = alias
-                        .strip_prefix("pk")
-                        .and_then(|number| number.parse::<usize>().ok())
-                        .and_then(|position| paths.get(position - 1))
-                    {
-                        expanded = expand_self_reference(&expanded, alias, path);
-                    }
-                }
-            }
-        }
+        let expanded = freeze_recent_atoms(expanded, &ctx.viewer.session().recent_atoms);
 
         // Evaluate the selection to count atoms and cache results
 
@@ -842,27 +813,6 @@ mod tests {
     }
 
     #[test]
-    fn self_reference_expands_only_complete_selection_names() {
-        for (input, previous, expected) in [
-            ("sele or resi 24", "chain A", "(chain A) or resi 24"),
-            (
-                "sele and not sele",
-                "chain A",
-                "(chain A) and not (chain A)",
-            ),
-            ("chain A or resi 24", "chain B", "chain A or resi 24"),
-            ("selected or resi 24", "chain A", "selected or resi 24"),
-            ("resi 24 or sele", "chain A", "resi 24 or (chain A)"),
-        ] {
-            assert_eq!(
-                expand_self_reference(input, "sele", previous),
-                expected,
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
     fn test_coordinate_selection_uses_display_state() {
         use patinae_mol::AtomBuilder;
 
@@ -945,4 +895,351 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(results[0].1.count(), 0);
     }
+}
+
+/// Two objects: `prot` has chains `A`, `a`, `B`, insertion code `10A` and two
+/// copies; `lig` has no copies.
+#[cfg(test)]
+fn accumulation_session(ignore_case_chain: bool) -> patinae_scene::Session {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{AtomBuilder, InstanceGroup, InstanceTable, MoleculeBuilder, ObjectInstance};
+    use patinae_scene::{MoleculeObject, Object};
+
+    let mut prot = MoleculeBuilder::new("prot");
+    let residues = [
+        ("A", 10, ' '),
+        ("A", 10, 'A'),
+        ("A", 11, ' '),
+        ("a", 10, ' '),
+        ("B", 5, ' '),
+    ];
+    for (slot, (chain, resv, inscode)) in residues.into_iter().enumerate() {
+        for (offset, name) in ["N", "CA"].into_iter().enumerate() {
+            let atom = AtomBuilder::new()
+                .name(name)
+                .element_symbol(&name[..1])
+                .chain(chain)
+                .resv(resv)
+                .inscode(inscode)
+                .build();
+            prot = prot.add_atom(atom, Vec3::new((2 * slot + offset) as f32, 0.0, 0.0));
+        }
+    }
+    let prot = prot.build();
+    let atom_count = prot.atom_count() as u32;
+    let lig = MoleculeBuilder::new("lig")
+        .add_atom(
+            AtomBuilder::new()
+                .name("C1")
+                .element_symbol("C")
+                .chain("A")
+                .resv(1)
+                .build(),
+            Vec3::new(0.0, 3.0, 0.0),
+        )
+        .build();
+
+    let mut session = patinae_scene::Session::new();
+    session.settings.behavior.ignore_case_chain = ignore_case_chain;
+    session
+        .registry
+        .add(MoleculeObject::with_name(prot, "prot"));
+    session.registry.add(MoleculeObject::with_name(lig, "lig"));
+    let copy = ObjectInstance {
+        group: 0,
+        transform: patinae_mol::IDENTITY_INSTANCE,
+    };
+    session
+        .registry
+        .get_molecule_mut("prot")
+        .unwrap()
+        .state_mut()
+        .instances = Some(InstanceTable {
+        groups: vec![InstanceGroup {
+            indices: (0..atom_count).collect(),
+        }],
+        copies: vec![copy.clone(), copy],
+    });
+    session
+}
+
+#[cfg(test)]
+fn run_command(session: &mut patinae_scene::Session, command: &str) {
+    let mut redraw = false;
+    let mut adapter = patinae_scene::SessionAdapter {
+        session,
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut redraw,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    let execution = executor.execute_captured(&mut adapter, command, true, None);
+    execution
+        .result
+        .unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// Keep copy identity when comparing a stored expression with its expanded form.
+#[cfg(test)]
+fn selected_atoms(
+    session: &mut patinae_scene::Session,
+    expression: &str,
+) -> Option<Vec<patinae_scene::AtomAnchor>> {
+    let mut redraw = false;
+    let adapter = patinae_scene::SessionAdapter {
+        session,
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut redraw,
+    };
+    let atoms = evaluate_atom_anchors(&adapter, expression).unwrap();
+    (!atoms.is_empty()).then_some(atoms)
+}
+
+/// Clicks a script and checks every step against the atom set that textual
+/// substitution denotes, `previous or pick` or `previous and not pick`.
+/// Returns the longest stored expression.
+#[cfg(test)]
+fn assert_matches_substitution(ignore_case_chain: bool, script: &[(bool, &str)]) -> usize {
+    use std::collections::HashSet;
+
+    let mut longest = 0;
+    let mut session = accumulation_session(ignore_case_chain);
+    let mut expected = HashSet::new();
+    for (step, (exclude, pick)) in script.iter().enumerate() {
+        let has_sele = session.selections.contains("sele");
+        assert_eq!(has_sele, !expected.is_empty(), "step {step}");
+        let Some(command) = build_sele_command(pick, *exclude, has_sele) else {
+            continue;
+        };
+        run_command(&mut session, &command);
+        let picked = selected_atoms(&mut session, pick).unwrap_or_default();
+        if *exclude {
+            expected.retain(|atom| !picked.contains(atom));
+        } else {
+            expected.extend(picked);
+        }
+        let stored = session.selections.get_expression("sele").map(str::to_owned);
+        longest = longest.max(stored.as_deref().map_or(0, str::len));
+        let stored_atoms: HashSet<_> = stored
+            .as_deref()
+            .and_then(|stored| selected_atoms(&mut session, stored))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        assert_eq!(stored_atoms, expected, "step {step}: {stored:?}");
+    }
+    longest
+}
+
+#[cfg(test)]
+const MIXED_CLICKS: &[(bool, &str)] = &[
+    (false, "model prot and chain A and resi 10"),
+    (false, "model prot and chain A and resi 10A"),
+    (false, "instance 2 and (model prot and chain B and resi 5)"),
+    (false, "model lig and index 0"),
+    (true, "model prot and chain A and resi 10A"),
+    (false, "model prot and chain a and resi 10"),
+    (true, "model prot and chain A and resi 10"),
+    (false, "instance 1 and (model prot and index 9)"),
+    (true, "instance 2 and (model prot and chain B and resi 5)"),
+    (true, "model prot and index 1"),
+    (false, "model prot and chain A and resi 11"),
+    (true, "model lig and index 0"),
+    (true, "model prot and chain a and resi 10"),
+    (true, "instance 1 and (model prot and index 9)"),
+    (true, "model prot and chain A and resi 11"),
+    (false, "model prot and chain B and resi 5"),
+];
+
+#[test]
+fn accumulated_selection_matches_substitution_for_mixed_clicks_and_copies() {
+    for ignore_case_chain in [false, true] {
+        assert_matches_substitution(ignore_case_chain, MIXED_CLICKS);
+    }
+}
+
+#[test]
+fn repeated_mixed_clicks_match_substitution_without_growth() {
+    // Atom and residue toggles inside one residue, overlapping insertion codes
+    // and copies, repeated in both orders.
+    let toggles: &[(bool, &str)] = &[
+        (true, "model prot and index 1"),
+        (true, "model prot and chain A and resi 10A"),
+        (false, "model prot and index 1"),
+        (true, "instance 1 and (model prot and chain A and resi 10)"),
+        (false, "model prot and chain A and resi 10A"),
+        (false, "instance 1 and (model prot and chain A and resi 10)"),
+        (true, "model prot and chain a and resi 10"),
+        (false, "model prot and chain a and resi 10"),
+    ];
+    let script = |rounds: usize| {
+        let mut script = vec![(false, "model prot and chain A and resi 10")];
+        for round in 0..rounds {
+            script.extend_from_slice(toggles);
+            if round % 2 == 1 {
+                script.extend(toggles.iter().rev());
+            }
+            script.extend_from_slice(MIXED_CLICKS);
+        }
+        script
+    };
+    for ignore_case_chain in [false, true] {
+        // Both orders of the toggles have been seen after two rounds.
+        let settled = assert_matches_substitution(ignore_case_chain, &script(2));
+        let longest = assert_matches_substitution(ignore_case_chain, &script(12));
+        assert_eq!(longest, settled, "ignore_case_chain = {ignore_case_chain}");
+    }
+}
+
+#[test]
+fn repeated_toggles_do_not_grow_the_stored_expression() {
+    let mut session = accumulation_session(false);
+    let picks = [
+        "model prot and chain A and resi 10",
+        "model prot and chain B and resi 5",
+        "instance 2 and (model prot and chain A and resi 11)",
+        "model lig and index 0",
+    ];
+    run_command(&mut session, &format!("select sele, {}", picks[0]));
+    let mut longest = 0;
+    for round in 0..100 {
+        for pick in &picks[1..] {
+            let exclude = round % 2 == 1;
+            let command = build_sele_command(pick, exclude, true).unwrap();
+            run_command(&mut session, &command);
+            longest = longest.max(session.selections.get_expression("sele").unwrap().len());
+        }
+    }
+    assert!(longest < 260, "stored expression grew to {longest} bytes");
+}
+
+#[test]
+fn repeated_picks_in_every_mouse_mode_preserve_membership_and_bound_history() {
+    use patinae_settings::{MouseSelectionMode, SettingEnum};
+
+    let session = accumulation_session(false);
+    let molecule = session.registry.get_molecule("prot").unwrap().molecule();
+    let mut hit = patinae_scene::PickHit {
+        object_name: "prot".to_owned(),
+        object_type: patinae_scene::ObjectType::Molecule,
+        atom_index: Some(patinae_mol::AtomIndex(1)),
+        instance: None,
+        position: lin_alg::f32::Vec3::default(),
+        distance: 0.0,
+    };
+    let mut picks = Vec::new();
+    for instance in [None, Some(1)] {
+        hit.instance = instance;
+        for &mode in MouseSelectionMode::variants() {
+            picks
+                .push(patinae_scene::pick_expression_for_hit(&hit, mode.into(), molecule).unwrap());
+        }
+    }
+    let script = |rounds| {
+        let mut steps = vec![(false, "model lig and name C1")];
+        for _ in 0..rounds {
+            steps.extend(picks.iter().map(|pick| (false, pick.as_str())));
+            steps.extend(picks.iter().rev().map(|pick| (true, pick.as_str())));
+        }
+        steps
+    };
+    for ignore_case_chain in [false, true] {
+        let settled = assert_matches_substitution(ignore_case_chain, &script(2));
+        assert_eq!(
+            assert_matches_substitution(ignore_case_chain, &script(4)),
+            settled
+        );
+    }
+}
+
+/// Literal values equal to the selection name stay values on both select paths.
+#[test]
+fn self_reference_and_equal_literals_agree_on_both_select_paths() {
+    let count = |session: &mut patinae_scene::Session, name: &str| {
+        selected_atoms(session, &format!("%{name}")).map_or(0, |atoms| atoms.len())
+    };
+    for (name, chain, resi) in [("A", "\"A\"", "10A"), ("A", "A", "10A"), ("B", "B", "5")] {
+        let mut session = accumulation_session(false);
+        for command in [
+            format!("select {name}, model prot and index 0"),
+            // Pick-group operand: compact accumulation path.
+            format!("select {name}, {name} or (model prot and chain {chain} and resi {resi})"),
+            format!("select refset, %{name} or (model prot and chain {chain} and name CA)"),
+            // Other operand: general substitution path.
+            format!("select {name}, {name} or (model prot and chain {chain} and name CA)"),
+        ] {
+            run_command(&mut session, &command);
+        }
+        let expected = count(&mut session, "refset");
+        assert!(
+            expected > 2,
+            "{name}/{chain}: reference selection too small"
+        );
+        assert_eq!(count(&mut session, name), expected, "{name}/{chain}");
+
+        // Explicit references and values of other selectors.
+        for (command, reference) in [
+            (
+                format!("select {name}, %{name} and not (name CA and resi 11)"),
+                "%refset and not (name CA and resi 11)".to_owned(),
+            ),
+            (
+                format!("select {name}, %{name} or (name {name} or resn {name})"),
+                format!("(%refset and not (name CA and resi 11)) or name {name} or resn {name}"),
+            ),
+        ] {
+            run_command(&mut session, &command);
+            let expected = selected_atoms(&mut session, &reference);
+            let stored = session.selections.get_expression(name).unwrap().to_owned();
+            assert_eq!(selected_atoms(&mut session, &stored), expected, "{stored}");
+        }
+    }
+}
+
+/// `select` freezes recent-atom aliases into atom paths in one pass.
+#[test]
+fn select_freezes_recent_atom_aliases_once() {
+    use patinae_mol::AtomIndex;
+    use patinae_settings::groups::RecentPickLimit;
+
+    let mut session = accumulation_session(false);
+    run_command(&mut session, "select s, pk* or (name pk and chain pk)");
+    assert_eq!(
+        session.selections.get_expression("s"),
+        None,
+        "pk* without recent atoms selects nothing"
+    );
+    run_command(&mut session, "select s, pk* or model lig");
+    assert_eq!(
+        session.selections.get_expression("s"),
+        Some("(none) or model lig")
+    );
+
+    let paths: Vec<String> = [0usize, 3]
+        .into_iter()
+        .map(|index| {
+            let molecule = session.registry.get_molecule("prot").unwrap();
+            patinae_scene::canonical_atom_path_for_atom(
+                "prot",
+                molecule.molecule(),
+                AtomIndex::from(index),
+            )
+            .unwrap()
+        })
+        .collect();
+    for path in &paths {
+        session
+            .recent_atoms
+            .insert(path.clone(), RecentPickLimit::Unlimited);
+    }
+    run_command(&mut session, "select s, pk2 or pk* or chain pk");
+    let expected = format!(
+        "({}) or (({}) or ({})) or chain pk",
+        paths[1], paths[0], paths[1]
+    );
+    assert_eq!(
+        session.selections.get_expression("s"),
+        Some(expected.as_str())
+    );
 }

@@ -2,14 +2,14 @@
 //!
 //! On `submit`, we issue a `copy_texture_to_buffer` for a small region around
 //! the cursor, then `mapAsync`. The host calls `try_collect` next frame; if
-//! ready, the nearest non-empty pixel decodes to a `PickHit` (or `None`).
+//! ready, the nearest non-empty pixel supplies the hit. A background miss and a discarded readback are distinct outcomes.
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc,
 };
 
-use crate::picking::{decode_pixel, PickHit, RepKind};
+use crate::picking::{decode_pixel, PickHit, PickOutcome, RepKind};
 use crate::{memory::buffer_usage, GpuMemoryUsage};
 
 /// 256-byte aligned bytes_per_row for `Rg32Uint` (8 B / pixel). 256 is the
@@ -25,10 +25,51 @@ const READBACK_PENDING: u8 = 1;
 const READBACK_READY: u8 = 2;
 const READBACK_FAILED: u8 = 3;
 
+/// Snapshot of renderer state that determines whether a picking target or
+/// in-flight readback is still valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickingStateKey {
+    generation: u64,
+    view_proj_hash: u64,
+    viewport: (u32, u32),
+}
+
+impl PickingStateKey {
+    pub(crate) const fn new(generation: u64, view_proj_hash: u64, viewport: (u32, u32)) -> Self {
+        Self {
+            generation,
+            view_proj_hash,
+            viewport,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickReadbackTarget {
     Hover,
     Click,
+}
+
+/// Both staging buffers have the same lifetime. A busy hover never delays a click.
+pub(crate) struct PickReadbacks {
+    pub(crate) click: PickingReadback,
+    pub(crate) hover: PickingReadback,
+}
+
+impl PickReadbacks {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            click: PickingReadback::new(device),
+            hover: PickingReadback::new(device),
+        }
+    }
+
+    pub(crate) fn get(&self, target: PickReadbackTarget) -> &PickingReadback {
+        match target {
+            PickReadbackTarget::Click => &self.click,
+            PickReadbackTarget::Hover => &self.hover,
+        }
+    }
 }
 
 /// Exact ID texel rectangle copied by a cursor query.
@@ -68,7 +109,6 @@ pub struct PickingReadback {
     center: std::cell::Cell<(u32, u32)>,
     dims: std::cell::Cell<(u32, u32)>,
     state: Arc<AtomicU8>,
-    token: Arc<()>,
 }
 
 impl PickingReadback {
@@ -85,7 +125,6 @@ impl PickingReadback {
             center: std::cell::Cell::new((0, 0)),
             dims: std::cell::Cell::new((1, 1)),
             state: Arc::new(AtomicU8::new(READBACK_IDLE)),
-            token: Arc::new(()),
         }
     }
 
@@ -103,6 +142,7 @@ impl PickingReadback {
         x: u32,
         y: u32,
         target: PickReadbackTarget,
+        state_key: PickingStateKey,
     ) -> Option<PendingPick> {
         if self
             .state
@@ -147,8 +187,9 @@ impl PickingReadback {
         );
         Some(PendingPick {
             state: Arc::clone(&self.state),
-            token: Arc::clone(&self.token),
+            collected: std::cell::Cell::new(false),
             target,
+            state_key: Some(state_key),
         })
     }
 
@@ -172,24 +213,35 @@ impl PickingReadback {
         buffer_usage(&self.buffer)
     }
 
-    /// Collect the mapped pixel and unmap. Returns `None` if no atom was hit
-    /// (cleared pixel == sentinel).
-    pub fn try_collect(&self, pending: &PendingPick) -> Option<Option<PickHit>> {
-        if !pending.belongs_to(&self.token) {
-            return Some(None);
+    /// Collect the mapped pixel and unmap.
+    ///
+    /// Returns `None` while the readback is still in flight, or
+    /// `Some(PickOutcome)` once resolved (`Hit`, genuine background `Miss`, or
+    /// `Discarded` for a failed, cancelled, or mismatched request).
+    pub fn try_collect(&self, pending: &PendingPick) -> Option<PickOutcome> {
+        if !Arc::ptr_eq(&pending.state, &self.state) || pending.collected.get() {
+            return Some(PickOutcome::Discarded);
         }
-        match pending.status() {
-            READBACK_PENDING | READBACK_IDLE => return None,
-            READBACK_FAILED => {
-                self.state.store(READBACK_IDLE, Ordering::Release);
-                return Some(None);
+        let outcome = match pending.status() {
+            READBACK_PENDING => return None,
+            READBACK_READY => {
+                let outcome = if pending.state_key.is_some() {
+                    self.mapped_hit()
+                        .map_or(PickOutcome::Miss, PickOutcome::Hit)
+                } else {
+                    PickOutcome::Discarded
+                };
+                self.buffer.unmap();
+                outcome
             }
-            READBACK_READY => {}
-            _ => {
-                self.state.store(READBACK_IDLE, Ordering::Release);
-                return Some(None);
-            }
-        }
+            _ => PickOutcome::Discarded,
+        };
+        pending.collected.set(true);
+        self.state.store(READBACK_IDLE, Ordering::Release);
+        Some(outcome)
+    }
+
+    fn mapped_hit(&self) -> Option<PickHit> {
         let slice = self.buffer.slice(..);
         let data = slice
             .get_mapped_range()
@@ -224,10 +276,7 @@ impl PickingReadback {
                 }
             }
         }
-        drop(data);
-        self.buffer.unmap();
-        self.state.store(READBACK_IDLE, Ordering::Release);
-        Some(best.map(|ranked| ranked.hit))
+        best.map(|ranked| ranked.hit)
     }
 }
 
@@ -282,14 +331,9 @@ fn rep_pick_priority(kind: RepKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    };
-
     use crate::picking::{ObjectId, PickHit, RepKind};
 
-    use super::{PendingPick, PickReadbackTarget, RankedHit, READBACK_READY};
+    use super::RankedHit;
 
     #[test]
     fn pick_regions_clip_to_targets_and_cover_only_their_neighborhood() {
@@ -336,48 +380,110 @@ mod tests {
 
         assert!(near < far);
     }
-
-    #[test]
-    fn pending_pick_matches_only_issuing_readback_token() {
-        let issuing_token = Arc::new(());
-        let replacement_token = Arc::new(());
-        let pending = PendingPick {
-            state: Arc::new(AtomicU8::new(READBACK_READY)),
-            token: Arc::clone(&issuing_token),
-            target: PickReadbackTarget::Hover,
-        };
-
-        assert!(pending.belongs_to(&issuing_token));
-        assert!(!pending.belongs_to(&replacement_token));
-        assert!(pending.is_ready());
-        assert_eq!(pending.state.load(Ordering::Acquire), READBACK_READY);
-    }
 }
 
-#[derive(Clone)]
+/// Unique handle to one submitted copy, including its cancellation and completion.
 pub struct PendingPick {
     state: Arc<AtomicU8>,
-    token: Arc<()>,
+    collected: std::cell::Cell<bool>,
     target: PickReadbackTarget,
+    state_key: Option<PickingStateKey>,
 }
 
 impl PendingPick {
     pub fn is_ready(&self) -> bool {
-        matches!(
-            self.state.load(Ordering::Acquire),
-            READBACK_READY | READBACK_FAILED
-        )
+        self.collected.get()
+            || matches!(
+                self.state.load(Ordering::Acquire),
+                READBACK_READY | READBACK_FAILED
+            )
     }
 
     pub fn target(&self) -> PickReadbackTarget {
         self.target
     }
 
+    /// Discard this request's result. Keep polling it until the staging buffer is released.
+    pub fn cancel(&mut self) {
+        self.state_key = None;
+    }
+
+    pub(crate) fn matches_state(&self, key: PickingStateKey) -> bool {
+        self.state_key.is_some_and(|submitted| {
+            submitted.generation == key.generation
+                && submitted.viewport == key.viewport
+                // A click belongs to the displayed frame at pointer-down. Hover follows the camera.
+                && (self.target == PickReadbackTarget::Click
+                    || submitted.view_proj_hash == key.view_proj_hash)
+        })
+    }
+
     fn status(&self) -> u8 {
         self.state.load(Ordering::Acquire)
     }
+}
 
-    fn belongs_to(&self, token: &Arc<()>) -> bool {
-        Arc::ptr_eq(&self.token, token)
+#[test]
+#[ignore = "requires a GPU for the picking readback buffer"]
+fn readback_discards_failed_cancelled_and_mismatched_requests() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .expect("GPU adapter required for readback test");
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+        .expect("GPU device required for readback test");
+
+    let readback = PickingReadback::new(&device);
+    let key = PickingStateKey::new(1, 7, (64, 64));
+
+    // Simulate map_async failure (`READBACK_FAILED`): must return Discarded (never Miss)
+    // and reset the readback slot back to idle.
+    readback.state.store(READBACK_FAILED, Ordering::Release);
+    let failed = PendingPick {
+        state: Arc::clone(&readback.state),
+        collected: std::cell::Cell::new(false),
+        target: PickReadbackTarget::Click,
+        state_key: Some(key),
+    };
+    assert!(failed.is_ready());
+    assert_eq!(readback.try_collect(&failed), Some(PickOutcome::Discarded));
+    assert!(readback.is_idle());
+
+    // Mismatched readback token (e.g. after renderer/readback replacement) -> Discarded.
+    let foreign = PendingPick {
+        state: Arc::new(AtomicU8::new(READBACK_READY)),
+        collected: std::cell::Cell::new(false),
+        target: PickReadbackTarget::Click,
+        state_key: Some(key),
+    };
+    assert_eq!(readback.try_collect(&foreign), Some(PickOutcome::Discarded));
+
+    // Cancel a real background copy, drain it, then use the same slot again.
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::frame::PICKING_FORMAT,
+        usage: wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    for expected in [PickOutcome::Discarded, PickOutcome::Miss] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut request = readback
+            .issue_copy(&mut encoder, &texture, 0, 0, PickReadbackTarget::Click, key)
+            .unwrap();
+        queue.submit([encoder.finish()]);
+        readback.map_async(&request);
+        if expected == PickOutcome::Discarded {
+            request.cancel();
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(readback.try_collect(&request), Some(expected));
+        assert!(readback.is_idle());
     }
 }

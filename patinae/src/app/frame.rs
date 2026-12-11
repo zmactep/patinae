@@ -175,7 +175,7 @@ impl App {
             if let Some(stats) = gpu_stats.as_ref() {
                 eprintln!(
                     "  [gpu] shadow={:.2}  opaque={:.2}  translucent={:.2}  composite={:.2}  \
-	                     marking={:.2}  picking={:.2}  reproject={:.2}  silhouette={:.2}  \
+	                     marking={:.2}  picking={:.2}  silhouette={:.2}  \
 	                     cull={:.2}  atlas_ao={:.2}  total={:.2} ms",
                     stats.gpu_shadow_ms,
                     stats.gpu_opaque_ms,
@@ -183,7 +183,6 @@ impl App {
                     stats.gpu_composite_ms,
                     stats.gpu_marking_ms,
                     stats.gpu_picking_ms,
-                    stats.gpu_picking_reproject_ms,
                     stats.gpu_silhouette_ms,
                     stats.gpu_cull_ms,
                     stats.gpu_atlas_ao_ms,

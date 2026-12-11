@@ -23,7 +23,7 @@ pub enum GpuMemoryCategory {
     RepresentationScratch,
     /// Surface-specific persistent scratch or support buffers.
     SurfaceScratch,
-    /// Hit-test picking, reprojection, and id-pass resources.
+    /// Hit-test picking and ID-pass resources.
     Picking,
     /// Visual overlay id, mask, silhouette, and marking resources.
     Overlay,

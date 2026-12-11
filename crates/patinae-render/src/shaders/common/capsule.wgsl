@@ -2,10 +2,6 @@
 // Requires INCLUDE_FRAME. Ray origins and normals stay near the capsule;
 // no quadratic discriminant contains the squared camera distance.
 
-fn capsule_perspective() -> bool {
-    return frame.proj[3][3] == 0.0;
-}
-
 fn capsule_quad_uv(vid: u32) -> vec2<f32> {
     let id = vid % 6u;
     return vec2<f32>(select(-1.0, 1.0, id == 1u || id == 4u || id == 5u),
@@ -15,7 +11,7 @@ fn capsule_quad_uv(vid: u32) -> vec2<f32> {
 // Conservative NDC bounds for an endpoint sphere. In perspective, projecting
 // its view-aligned enclosing box is safe as long as it does not cross the eye.
 fn capsule_endpoint_bounds(center: vec3<f32>, radius: f32) -> vec4<f32> {
-    if !capsule_perspective() {
+    if !frame_perspective() {
         let clip = frame.proj * vec4<f32>(center, 1.0);
         let pad = radius * abs(vec2<f32>(frame.proj[0][0], frame.proj[1][1]));
         return vec4<f32>(clip.xy - pad, clip.xy + pad);
@@ -35,10 +31,10 @@ fn capsule_endpoint_bounds(center: vec3<f32>, radius: f32) -> vec4<f32> {
 }
 
 fn capsule_billboard(uv: vec2<f32>, pa: vec3<f32>, pb: vec3<f32>, radius: f32) -> vec4<f32> {
-    if capsule_perspective() && max(pa.z, pb.z) + radius >= 0.0 {
+    if frame_perspective() && max(pa.z, pb.z) + radius >= 0.0 {
         // Crossing the eye plane has an unbounded projection. Fragment hits
         // still enforce the actual near/far planes and forward ray interval.
-        return vec4<f32>(uv, 0.0, 1.0);
+        return vec4<f32>(uv, depth_near(), 1.0);
     }
     let ca = frame.proj * vec4<f32>(pa, 1.0);
     let cb = frame.proj * vec4<f32>(pb, 1.0);
@@ -64,7 +60,7 @@ fn capsule_billboard(uv: vec2<f32>, pa: vec3<f32>, pb: vec3<f32>, radius: f32) -
     let xy = axis * point.x + side * point.y;
     // Rasterize at the near plane; clipping the proxy at mid.z would drop
     // valid surface intersections when only part of the capsule is in view.
-    return vec4<f32>(xy, 0.0, 1.0);
+    return vec4<f32>(xy, depth_near(), 1.0);
 }
 
 struct CapsuleRay {
@@ -74,12 +70,12 @@ struct CapsuleRay {
 };
 
 fn capsule_ray(ndc: vec2<f32>, center: vec3<f32>) -> CapsuleRay {
-    let near_h = frame.proj_inv * vec4<f32>(ndc, 0.0, 1.0);
+    let near_h = frame.proj_inv * vec4<f32>(ndc, depth_near(), 1.0);
     let near = near_h.xyz / near_h.w;
     var ray: CapsuleRay;
     ray.direction = vec3<f32>(0.0, 0.0, -1.0);
     var plane_xy = near.xy;
-    if capsule_perspective() {
+    if frame_perspective() {
         ray.direction = normalize(near);
         plane_xy = near.xy * (center.z / near.z);
     }
@@ -166,8 +162,4 @@ fn capsule_hit(ndc: vec2<f32>, pa: vec3<f32>, pb: vec3<f32>, radius: f32) -> Cap
     var hit = capsule_intersection(ray, -half_axis, half_axis, radius);
     hit.point += center;
     return hit;
-}
-
-fn capsule_view_direction(point: vec3<f32>) -> vec3<f32> {
-    return select(vec3<f32>(0.0, 0.0, 1.0), -point, capsule_perspective());
 }

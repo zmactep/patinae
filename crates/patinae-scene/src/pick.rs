@@ -33,6 +33,11 @@ pub struct PickHit {
 }
 
 impl PickHit {
+    /// Source atom used for hover highlighting, shared across assembly copies.
+    pub fn source_atom(&self) -> (&str, Option<AtomIndex>) {
+        (&self.object_name, self.atom_index)
+    }
+
     /// Check if this hit an atom
     pub fn is_atom(&self) -> bool {
         self.atom_index.is_some()
@@ -291,48 +296,47 @@ pub fn expand_pick_to_selection(
         None => return SelectionResult::none(atom_count),
     };
 
-    // C-alphas: select the CA atom of the hit residue
-    if mode == 6 {
-        let indices = molecule.atoms_indexed().filter_map(|(idx, atom)| {
-            if &*atom.name == "CA"
-                && atom.residue.key.chain == ref_atom.residue.key.chain
-                && atom.residue.key.resv == ref_atom.residue.key.resv
-                && atom.residue.key.inscode == ref_atom.residue.key.inscode
-            {
-                Some(idx)
-            } else {
-                None
+    let index = molecule.hierarchy_index();
+    let mut result = SelectionResult::new(atom_count);
+    let res_key = (ref_atom.residue.key.resv, ref_atom.residue.key.inscode);
+
+    match mode {
+        1 | 6 => {
+            if let Some(chain) = index.chain(&ref_atom.residue.key.chain) {
+                for span in chain.residues_between(res_key, res_key) {
+                    let range = span.run.as_range();
+                    if mode == 1 {
+                        result.set_range(range);
+                    } else {
+                        for i in range {
+                            if molecule.atoms_slice()[i].name.as_ref() == "CA" {
+                                result.set_index(i);
+                            }
+                        }
+                    }
+                }
             }
-        });
-        return SelectionResult::from_indices(atom_count, indices);
+        }
+        2 => {
+            // Chains: same chain
+            if let Some(chain) = index.chain(&ref_atom.residue.key.chain) {
+                for run in chain.runs() {
+                    result.set_range(run.as_range());
+                }
+            }
+        }
+        3 => {
+            // Segments: same segi
+            if let Some(runs) = index.segment(&ref_atom.residue.segi) {
+                for run in runs {
+                    result.set_range(run.as_range());
+                }
+            }
+        }
+        _ => {}
     }
 
-    let indices = molecule.atoms_indexed().filter_map(|(idx, atom)| {
-        let matches = match mode {
-            1 => {
-                // Residues: same chain + resv + inscode
-                atom.residue.key.chain == ref_atom.residue.key.chain
-                    && atom.residue.key.resv == ref_atom.residue.key.resv
-                    && atom.residue.key.inscode == ref_atom.residue.key.inscode
-            }
-            2 => {
-                // Chains: same chain
-                atom.residue.key.chain == ref_atom.residue.key.chain
-            }
-            3 => {
-                // Segments: same segi
-                atom.residue.segi == ref_atom.residue.segi
-            }
-            _ => false,
-        };
-        if matches {
-            Some(idx)
-        } else {
-            None
-        }
-    });
-
-    SelectionResult::from_indices(atom_count, indices)
+    result
 }
 
 /// Generate a selection expression string for a pick hit.
@@ -880,4 +884,66 @@ mod tests {
             "model test"
         );
     }
+}
+
+#[test]
+fn expand_pick_to_selection_handles_noncontiguous_runs_inscodes_and_mutation() {
+    use patinae_mol::{AtomBuilder, Element};
+    use std::sync::Arc;
+
+    let mut mol = ObjectMolecule::new("noncontig");
+    let specs = [
+        ("N", "A", "ALA", 10, ' ', "S1"),
+        ("CA", "A", "ALA", 10, ' ', "S1"),
+        ("CA", "A", "ALA", 10, 'A', "S1"),
+        ("CA", "B", "GLY", 10, ' ', "S2"),
+        ("CB", "A", "ALA", 10, ' ', "S2"), // noncontiguous A:10 in S2
+    ];
+    for (name, chain, resn, resv, inscode, segi) in specs {
+        mol.add_atom(
+            AtomBuilder::new()
+                .name(name)
+                .element(Element::Carbon)
+                .chain(chain)
+                .resn(resn)
+                .resv(resv)
+                .inscode(inscode)
+                .segi(segi)
+                .build(),
+        );
+    }
+
+    let hit_at = |idx: u32| PickHit {
+        object_name: "noncontig".to_string(),
+        object_type: ObjectType::Molecule,
+        atom_index: Some(AtomIndex(idx)),
+        instance: None,
+        position: Vec3::new(0.0, 0.0, 0.0),
+        distance: 1.0,
+    };
+
+    // Mode 1 (residue): A:10 ' ' includes noncontiguous atom 4, excludes 10A (atom 2)
+    let res = expand_pick_to_selection(&hit_at(0), 1, &mol);
+    assert_eq!(res.raw_indices().collect::<Vec<_>>(), vec![0, 1, 4]);
+
+    // Mode 6 (CA): only CA of A:10 ' ' (atom 1), not CA of A:10A (atom 2)
+    let ca = expand_pick_to_selection(&hit_at(0), 6, &mol);
+    assert_eq!(ca.raw_indices().collect::<Vec<_>>(), vec![1]);
+
+    // Mode 2 (chain): noncontiguous chain A -> 0, 1, 2, 4
+    let chain = expand_pick_to_selection(&hit_at(0), 2, &mol);
+    assert_eq!(chain.raw_indices().collect::<Vec<_>>(), vec![0, 1, 2, 4]);
+
+    // Mode 3 (segment): S2 -> 3, 4
+    let segi = expand_pick_to_selection(&hit_at(3), 3, &mol);
+    assert_eq!(segi.raw_indices().collect::<Vec<_>>(), vec![3, 4]);
+
+    // Mutate atom 4 to chain B and verify hierarchy index invalidation
+    let atom = mol.get_atom_mut(AtomIndex(4)).unwrap();
+    let mut updated = (*atom.residue).clone();
+    updated.key.chain = "B".to_string();
+    atom.residue = Arc::new(updated);
+
+    let res_after = expand_pick_to_selection(&hit_at(0), 1, &mol);
+    assert_eq!(res_after.raw_indices().collect::<Vec<_>>(), vec![0, 1]);
 }

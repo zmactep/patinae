@@ -7,13 +7,14 @@ use std::rc::Rc;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
+use patinae_cmd::commands::selecting::build_sele_command;
 use patinae_color::ThemedPalette;
 use patinae_framework::kernel::AppKernel;
 use patinae_framework::model::sequence::{
     chain_to_fasta, collect_all_sequences, compress_resi_list, ResidueKind, ResidueRef, SeqChain,
     SequenceColorContext, SequenceModel,
 };
-use patinae_select::{build_sele_command, format_exact_selector_value};
+use patinae_select::format_exact_selector_value;
 
 use crate::{
     AppWindow, ComponentMetrics, SeqChainRow, SequenceMetrics, SequenceState, Theme as ThemeGlobal,

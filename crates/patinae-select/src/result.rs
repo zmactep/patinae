@@ -79,6 +79,17 @@ impl SelectionResult {
         }
     }
 
+    /// Set all atoms in the half-open raw index range `[range.start, range.end)` as selected.
+    #[inline]
+    pub fn set_range(&mut self, range: std::ops::Range<usize>) {
+        let len = self.bits.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start < end {
+            self.bits[start..end].fill(true);
+        }
+    }
+
     /// Unset (deselect) an atom
     #[inline]
     pub fn unset(&mut self, idx: AtomIndex) {

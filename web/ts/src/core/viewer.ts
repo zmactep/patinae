@@ -86,7 +86,7 @@ export class ViewerCore {
    * Initialise the viewer.
    *
    * @param options.picking — whether to allocate hit-test picking readback
-   *   resources (Rg32Uint half-res target + readbacks/reprojection).
+   *   resources (Rg32Uint half-res target + readback buffers).
    *   Read-only viewers should leave it `false` to save VRAM. Defaults to
    *   `false`. The choice is baked in at WASM construction; changing
    *   later requires re-creating the viewer.
