@@ -17,7 +17,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::{build_draw_pair, build_fast_overlay_pipeline};
+use crate::pipelines::build_draw_pair;
 use crate::representations::mesh::StdVertex;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::MESH_WGSL;
@@ -74,7 +74,6 @@ impl MeshParamsLayout {
 pub struct MeshPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub pipeline_opaque: wgpu::RenderPipeline,
-    pub pipeline_fast_overlay: wgpu::RenderPipeline,
 }
 
 impl MeshPipeline {
@@ -97,18 +96,9 @@ impl MeshPipeline {
             StdVertex::vertex_layout(),
             wgpu::PrimitiveTopology::LineList,
         );
-        let pipeline_fast_overlay = build_fast_overlay_pipeline(
-            ctx,
-            "patinae.mesh.fast_overlay",
-            MESH_WGSL,
-            &layouts,
-            StdVertex::vertex_layout(),
-            wgpu::PrimitiveTopology::LineList,
-        );
         Self {
             pipeline: pair.translucent,
             pipeline_opaque: pair.opaque,
-            pipeline_fast_overlay,
         }
     }
 }

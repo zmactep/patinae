@@ -197,7 +197,6 @@ impl RepCatalogEntry {
     ) -> Option<&'a wgpu::RenderPipeline> {
         match self.kind {
             RepKind::Dot => Some(&geometry.dot_pipeline.pipeline_fast_overlay),
-            RepKind::Mesh => Some(&geometry.mesh_pipeline.pipeline_fast_overlay),
             _ => None,
         }
     }

@@ -75,6 +75,12 @@ pub fn capture_rgba(
         .sync(input)
         .map_err(|error| CaptureError::Gpu(error.to_string()))?;
 
+    capture_synced_rgba(state)
+}
+
+/// Draw the current viewport and read its pixels without synchronizing the scene again.
+pub(crate) fn capture_synced_rgba(state: &mut RenderState) -> Result<Vec<u8>, CaptureError> {
+    let (width, height) = (state.targets.width, state.targets.height);
     let format = state.ctx.color_format;
     let color_texture = state.ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("patinae.capture.color"),

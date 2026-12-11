@@ -54,7 +54,7 @@ use crate::pipelines::mesh::MeshParamsLayout;
 use crate::pipelines::surface::{SurfaceParams, SurfaceParamsLayout};
 use crate::render_input::{RenderObjectInput, SceneLod};
 use crate::representations::surface::constants::{SAS_ALPHA, SAS_ISO};
-use crate::representations::{BuildCtx, DrawPhase, Representation};
+use crate::representations::{BuildCtx, Representation};
 use patinae_mol::{Atom, AtomIndex, DirtyFlags, RepMask};
 
 /// Mode flag for `SurfaceRep` — selects between solid triangulated
@@ -80,14 +80,6 @@ impl SurfaceMode {
         match self {
             SurfaceMode::Surface => 0,
             SurfaceMode::Mesh => 1,
-        }
-    }
-
-    fn draw_phase(self, is_opaque: bool) -> DrawPhase {
-        match (self, is_opaque) {
-            (SurfaceMode::Mesh, true) => DrawPhase::FastOverlay,
-            (_, true) => DrawPhase::Opaque,
-            (_, false) => DrawPhase::Wboit,
         }
     }
 
@@ -1439,10 +1431,6 @@ impl Representation for SurfaceRep {
 
     fn is_opaque(&self) -> bool {
         self.is_opaque_cache
-    }
-
-    fn draw_phase(&self) -> DrawPhase {
-        self.mode.draw_phase(self.is_opaque_cache)
     }
 
     fn casts_shadow(&self) -> bool {
@@ -2985,19 +2973,14 @@ mod tests {
             surface_parts_hash(&two_parts)
         );
     }
+}
 
-    #[test]
-    fn mesh_draw_policy_uses_overlay_without_shadow() {
-        assert_eq!(SurfaceMode::Mesh.draw_phase(true), DrawPhase::FastOverlay);
-        assert_eq!(SurfaceMode::Mesh.draw_phase(false), DrawPhase::Wboit);
-        assert!(!SurfaceMode::Mesh.casts_shadow(true));
-        assert!(!SurfaceMode::Mesh.casts_shadow(false));
-
-        assert_eq!(SurfaceMode::Surface.draw_phase(true), DrawPhase::Opaque);
-        assert_eq!(SurfaceMode::Surface.draw_phase(false), DrawPhase::Wboit);
-        assert!(SurfaceMode::Surface.casts_shadow(true));
-        assert!(!SurfaceMode::Surface.casts_shadow(false));
-    }
+#[test]
+fn only_opaque_solid_surfaces_cast_shadows() {
+    assert!(!SurfaceMode::Mesh.casts_shadow(true));
+    assert!(!SurfaceMode::Mesh.casts_shadow(false));
+    assert!(SurfaceMode::Surface.casts_shadow(true));
+    assert!(!SurfaceMode::Surface.casts_shadow(false));
 }
 
 #[cfg(test)]

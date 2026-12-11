@@ -303,12 +303,15 @@ pub struct SurfaceMcInputs {
 /// `StdVertex` records (24 B each). Reuse across frames as long as the cap
 /// is unchanged.
 pub fn create_vertex_buffer(device: &wgpu::Device, max_vertices: u32) -> wgpu::Buffer {
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC;
+    // GPU tests replay ordered line primitives through the normal draw path.
+    #[cfg(test)]
+    let usage = usage | wgpu::BufferUsages::COPY_DST;
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patinae.surface_mc.vertices"),
         size: (max_vertices as u64) * 24,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::VERTEX
-            | wgpu::BufferUsages::COPY_SRC,
+        usage,
         mapped_at_creation: false,
     })
 }

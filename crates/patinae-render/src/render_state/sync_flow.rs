@@ -1570,7 +1570,7 @@ fn gpu_representation_transparency_updates_cached_draw_phase() {
                 );
                 assert_eq!(
                     renderer.count_fast_overlay_reps(),
-                    u32::from(rep == RepMask::MESH && transparency == 0.0),
+                    0,
                     "{setting_name}={transparency}, object_override={object_override}",
                 );
             }
@@ -1763,15 +1763,13 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
     }
 }
 
-#[test]
-#[ignore = "requires a real GPU; explicit compact/materialized parity acceptance"]
-fn gpu_compact_copies_match_materialized_all_representations() {
+#[cfg(test)]
+fn instance_test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .expect("GPU required");
     eprintln!("Instance parity adapter: {:?}", adapter.get_info());
-    let memory = RenderMemoryPolicy::performance();
     let (device, queue) = pollster::block_on(
         adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: crate::required_device_limits(&adapter.limits())
@@ -1780,8 +1778,134 @@ fn gpu_compact_copies_match_materialized_all_representations() {
         }),
     )
     .unwrap();
-    let device = Arc::new(device);
-    let queue = Arc::new(queue);
+    (Arc::new(device), Arc::new(queue))
+}
+
+#[cfg(test)]
+fn drawn_mesh_parts(
+    state: &RenderState,
+) -> impl Iterator<Item = crate::representations::surface::SurfaceExportPart<'_>> {
+    use crate::representations::surface::SurfaceRep;
+
+    state
+        .scene
+        .draw_order
+        .iter()
+        .filter(|key| key.1 == RepKind::Mesh)
+        .flat_map(|key| {
+            state.scene.reps[key]
+                .rep
+                .as_any()
+                .downcast_ref::<SurfaceRep>()
+                .unwrap()
+                .export_parts()
+        })
+}
+
+#[cfg(test)]
+fn capture_mesh_in_edge_order(state: &mut RenderState) -> Vec<u8> {
+    use super::geometry_export_flow::{read_buffer_prefix, read_surface_vertex_count};
+    use crate::representations::mesh::StdVertex;
+
+    let (device, queue) = (&state.ctx.device, &state.ctx.queue);
+    for part in drawn_mesh_parts(state) {
+        let n =
+            read_surface_vertex_count(device, queue, part.indirect_buf, part.max_vertices).unwrap();
+        assert_eq!(n % 2, 0, "LineList requires complete edges");
+        if n == 0 {
+            continue;
+        }
+        let mut edges = read_buffer_prefix::<[StdVertex; 2]>(
+            device,
+            queue,
+            part.vertex_buf,
+            n as usize / 2,
+            "mesh parity edges",
+        )
+        .unwrap();
+        // Sort whole directed edges by their bits, preserving both vertices and all attributes.
+        edges.sort_unstable_by(|a, b| bytemuck::bytes_of(a).cmp(bytemuck::bytes_of(b)));
+        queue.write_buffer(part.vertex_buf, 0, bytemuck::cast_slice(&edges));
+    }
+    crate::capture::capture_synced_rgba(state).unwrap()
+}
+
+#[test]
+#[ignore = "requires a real GPU; validates depth between opaque wireframe edges"]
+fn gpu_nearest_opaque_mesh_edge_wins_in_both_orders() {
+    use crate::representations::mesh::StdVertex;
+    let (device, queue) = instance_test_device();
+    let mut state = RenderState::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (64, 64));
+    let molecule = instance_test_molecule(RepMask::MESH);
+    let mut colors = vec![[1.0, 0.0, 0.0, 1.0]; molecule.atom_count()];
+    colors[1] = [0.0, 1.0, 0.0, 1.0];
+    let mut object = instance_test_object(&molecule, &colors, RepMask::MESH, 1, None);
+    object.transform[3][0] = -1000.0;
+    let settings = ResolvedSettings::resolve(&Settings::default(), None);
+    let input = RenderInput {
+        objects: &[object],
+        maps: &[],
+        strokes: &[],
+        settings: &settings,
+        lod: SceneLod::Auto,
+    };
+    let frame = state
+        .uniforms
+        .with_test_camera(10.0, 4.0, false, (0.0, 20.0))
+        .with_flat_lighting();
+    capture_rgba(&mut state, 64, 64, &frame, &input).unwrap();
+    let (vertices, draw_args) = {
+        let mut parts = drawn_mesh_parts(&state);
+        let part = parts.next().unwrap();
+        assert!(parts.next().is_none());
+        (part.vertex_buf.clone(), part.indirect_buf.clone())
+    };
+    let edge = |z, owner| {
+        [-2.0, 2.0].map(|x| StdVertex {
+            position: [1000.0 + x, 0.0, z],
+            normal_oct: 0,
+            group_id: owner,
+            flags: owner,
+        })
+    };
+    let front = edge(1.0, 0);
+    let back = edge(-1.0, 1);
+    let mut draw = |edges: &[[StdVertex; 2]]| {
+        state
+            .ctx
+            .queue
+            .write_buffer(&vertices, 0, bytemuck::cast_slice(edges));
+        let args = [edges.len() as u32 * 2, 1, 0, 0];
+        state
+            .ctx
+            .queue
+            .write_buffer(&draw_args, 0, bytemuck::cast_slice(&args));
+        crate::capture::capture_synced_rgba(&mut state).unwrap()
+    };
+    let front_only = draw(&[front]);
+    let back_only = draw(&[back]);
+    assert!(
+        front_only
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(back_only.as_chunks::<4>().0)
+            .any(|(a, b)| { a != b && a != &front_only[..4] && b != &back_only[..4] }),
+        "expected overlapping edges with distinct colors"
+    );
+    for order in [[front, back], [back, front]] {
+        assert!(
+            draw(&order) == front_only,
+            "the nearer opaque edge must win in both orders"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a real GPU; explicit compact/materialized parity acceptance"]
+fn gpu_compact_copies_match_materialized_all_representations() {
+    let (device, queue) = instance_test_device();
+    let memory = RenderMemoryPolicy::performance();
     let make_state = || {
         RenderState::with_config(
             Arc::clone(&device),
@@ -1974,53 +2098,34 @@ fn gpu_compact_copies_match_materialized_all_representations() {
                 .collect();
             let control_pixels =
                 capture_rgba(&mut explicit, 256, 256, &frame, &input(&controls)).unwrap();
-            let control_error: u64 = compact_pixels
-                .iter()
-                .zip(&control_pixels)
-                .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                .sum();
-            eprintln!("exact geometry transform control {rep:?}/{count}: channel error sum={control_error}");
-            if rep == RepMask::MESH {
-                let background = &compact_pixels[..4];
-                let changed_pixels = compact_pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(control_pixels.as_chunks::<4>().0.iter())
-                    .filter(|(left, right)| left != right)
-                    .count();
-                let changed_coverage = compact_pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(control_pixels.as_chunks::<4>().0.iter())
-                    .filter(|(left, right)| (*left == background) != (*right == background))
-                    .count();
-                let occupied = compact_pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter(|pixel| *pixel != background)
-                    .count();
+            let (compact_pixels, control_pixels) = if rep == RepMask::MESH {
                 image::RgbaImage::from_raw(256, 256, control_pixels.clone())
                     .unwrap()
                     .save(format!("/tmp/patinae-instance-256-{count}-control.png"))
                     .unwrap();
-                eprintln!("mesh transform coverage {count}: changed_pixels={changed_pixels}, changed_coverage={changed_coverage}, occupied={occupied}");
-                // Independent compute appends can reorder overlapping wireframe
-                // edges. Require identical geometric coverage, permitting only
-                // the line-intersection shading ambiguity already present in
-                // the explicit mesh renderer.
-                assert_eq!(changed_coverage, 0, "same-geometry mesh changes coverage");
-                let occupied_mean_error = control_error as f64 / (occupied.max(1) * 4) as f64;
-                assert!(occupied_mean_error < 1.0, "mesh transform shading changes by at least one channel code per occupied pixel");
-                assert_eq!(pixel_bounds(&control_pixels), compact_bounds);
-            } else {
-                assert_eq!(
-                    control_error, 0,
-                    "same-geometry explicit transform differs: {rep:?}/{count}"
+                let background = &compact_pixels[..4];
+                assert!(
+                    compact_pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(control_pixels.as_chunks::<4>().0)
+                        .all(|(a, b)| (a == background) == (b == background)),
+                    "independently built meshes differ in coverage: {count} copies"
                 );
-            }
+                // MC appends voxels in arbitrary order. Give equal-depth fragments the
+                // same draw order in both paths before comparing transform and lighting.
+                (
+                    capture_mesh_in_edge_order(&mut compact),
+                    capture_mesh_in_edge_order(&mut explicit),
+                )
+            } else {
+                (compact_pixels, control_pixels)
+            };
+            assert!(
+                compact_pixels == control_pixels,
+                "same-geometry explicit transform differs: {rep:?}/{count}"
+            );
 
             assert_eq!(
                 compact.scene.scene_store.atoms.cpu().len(),

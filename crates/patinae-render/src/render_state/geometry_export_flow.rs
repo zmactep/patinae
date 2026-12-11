@@ -574,7 +574,7 @@ fn transform_dir(m: &[[f32; 4]; 4], n: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn read_surface_vertex_count(
+pub(super) fn read_surface_vertex_count(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     indirect: &wgpu::Buffer,
@@ -590,7 +590,7 @@ fn read_surface_vertex_count(
     Ok(values.first().copied().unwrap_or(0).min(max_vertices))
 }
 
-fn read_buffer_prefix<T: Pod>(
+pub(super) fn read_buffer_prefix<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &wgpu::Buffer,
