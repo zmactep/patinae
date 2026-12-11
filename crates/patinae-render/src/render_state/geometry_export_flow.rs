@@ -125,7 +125,10 @@ impl RenderState {
                         let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
                             continue;
                         };
-                        for (part_index, part) in rep.export_parts().enumerate() {
+                        for (part_index, part) in rep
+                            .export_parts(&self.ctx, &self.geometry.triangle_expand)
+                            .enumerate()
+                        {
                             let count = read_surface_vertex_count(
                                 &self.ctx.device,
                                 &self.ctx.queue,
@@ -138,7 +141,7 @@ impl RenderState {
                             let vertices = read_buffer_prefix::<StdVertex>(
                                 &self.ctx.device,
                                 &self.ctx.queue,
-                                part.vertex_buf,
+                                &part.vertex_buf,
                                 count as usize,
                                 &format!("patinae.export.surface_vertices.{part_index}"),
                             )?;
@@ -187,7 +190,7 @@ impl RenderState {
     ) -> Result<(), GeometryExportError> {
         for (buffer, count) in rep.export_parts(
             &self.ctx,
-            &self.geometry.cartoon_compute,
+            &self.geometry.triangle_expand,
             TRACE_MESH_READBACK_VERTICES as u32,
         ) {
             for_each_buffer_range(
@@ -294,7 +297,7 @@ impl RenderState {
                         let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
                             continue;
                         };
-                        for part in rep.export_parts() {
+                        for part in rep.export_parts(&self.ctx, &self.geometry.triangle_expand) {
                             let count = read_surface_vertex_count(
                                 &self.ctx.device,
                                 &self.ctx.queue,
@@ -307,7 +310,7 @@ impl RenderState {
                             for_each_buffer_range::<StdVertex>(
                                 &self.ctx.device,
                                 &self.ctx.queue,
-                                part.vertex_buf,
+                                &part.vertex_buf,
                                 count as usize,
                                 TRACE_MESH_READBACK_VERTICES,
                                 "patinae.trace.surface_vertices",

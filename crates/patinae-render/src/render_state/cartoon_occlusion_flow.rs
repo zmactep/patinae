@@ -41,8 +41,7 @@ impl RenderState {
                         .rep
                         .as_any()
                         .downcast_ref::<SurfaceRep>()
-                        .and_then(SurfaceRep::packed_opaque_draw)
-                        .is_some();
+                        .is_some_and(SurfaceRep::is_large_occluder);
                     RepMask::SURFACE
                 }
                 RepKind::Cartoon => RepMask::CARTOON,

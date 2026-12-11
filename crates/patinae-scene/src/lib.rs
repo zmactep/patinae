@@ -61,8 +61,8 @@ pub use gpu_runtime::{
     GpuTextureFormat, GpuTextureSampleType, GpuTextureUsage, GpuTextureViewDescriptor,
     GpuTextureViewDimension, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
     GpuVertexState, GpuVertexStepMode, RenderArtifactBufferDescriptor, RenderArtifactBufferRole,
-    RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor, RenderArtifactRepKind,
-    RenderArtifactSnapshotDescriptor,
+    RenderArtifactIndexRange, RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor,
+    RenderArtifactRepKind, RenderArtifactSnapshotDescriptor,
 };
 pub use highlight_state::HighlightState;
 pub use input::{ButtonState, CameraDelta, InputState, Modifiers, MouseButton, ScrollDelta};

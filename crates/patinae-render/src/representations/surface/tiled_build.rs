@@ -4,8 +4,8 @@
 use wgpu::util::DeviceExt;
 
 use super::{
-    build_compute_scratch, create_vertex_buffer, DrawResources, PendingDispatch, SurfaceFields,
-    SurfacePart, SurfaceRep,
+    build_compute_scratch, create_vertex_buffer, PendingDispatch, SurfaceFields, SurfacePart,
+    SurfaceRep, TileGeometry,
 };
 use crate::compute::{read_words, readback_buffer};
 use crate::representations::{mesh::StdVertex, BuildCtx};
@@ -13,8 +13,8 @@ use crate::representations::{mesh::StdVertex, BuildCtx};
 /// Number of reusable logical-size staging slots used by slot emission.
 ///
 /// Parts with at most this many tiles keep the regular path, because one batch would not
-/// reduce the transient allocation. The transient peak is `EXACT_SLOT_COUNT * limit * 24`
-/// bytes; the number of blocking count readbacks is `ceil(tiles / EXACT_SLOT_COUNT)`.
+/// reduce the transient allocation. Each slot holds vertices and indices, and all slots share
+/// one tile of marching-cubes scratch. There is one blocking count readback per batch.
 const EXACT_SLOT_COUNT: usize = 8;
 
 /// Minimum atom count of the object for exact-size buffers.
@@ -35,6 +35,31 @@ pub(super) fn uses_slot_emission(
     tiles: usize,
 ) -> bool {
     enabled && is_triangle_surface && object_atoms >= MIN_EXACT_ATOMS && tiles > EXACT_SLOT_COUNT
+}
+
+/// Fit the indexed slots and shared scratch within the old eight flat-slot allocation.
+fn indexed_slot_count(limit: u32) -> usize {
+    let corners = u64::from(limit);
+    let budget = EXACT_SLOT_COUNT as u64 * corners * StdVertex::SIZE;
+    let scratch = crate::compute::surface_index::TileStream::scratch_bytes(limit);
+    let slot = corners * (StdVertex::SIZE + 4);
+    ((budget - scratch) / slot).min(EXACT_SLOT_COUNT as u64) as usize
+}
+
+#[test]
+fn indexed_staging_fits_flat_budget_at_tile_limits() {
+    for limit in [64, 4095, 65_536, 2_097_153, super::MAX_VERTICES] {
+        let slots = indexed_slot_count(limit);
+        assert!(slots > 0);
+        let mut bytes = crate::compute::surface_index::TileStream::scratch_bytes(limit);
+        bytes += slots as u64 * u64::from(limit) * (StdVertex::SIZE + 4);
+        assert!(bytes <= EXACT_SLOT_COUNT as u64 * u64::from(limit) * StdVertex::SIZE);
+    }
+}
+
+struct IndexedSlot {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
 }
 
 /// Creates the exact flat buffer for `corners` vertices.
@@ -73,18 +98,27 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
     };
     let (device, queue) = (ctx.device, ctx.queue);
     let mc = &ctx.pipelines.surface_mc_compute;
-    let slots: Vec<wgpu::Buffer> = (0..EXACT_SLOT_COUNT.min(pending.len()))
-        .map(|_| create_vertex_buffer(device, limit))
+    let slots: Vec<_> = (0..indexed_slot_count(limit).min(pending.len()))
+        .map(|_| IndexedSlot {
+            vertices: create_vertex_buffer(device, limit),
+            indices: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("patinae.surface.index_slot"),
+                size: u64::from(limit) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+        })
         .collect();
+    let stream = crate::compute::surface_index::TileStream::new(device, limit);
     // Written by marching cubes, copied into `staging` after every batch.
     let overflow = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("patinae.surface.exact.overflow"),
         contents: bytemuck::bytes_of(&0u32),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     });
-    // One word per slot plus the part overflow mask; reused (mapped and unmapped) per batch.
-    let staging = readback_buffer(device, "patinae.surface.exact.counts", slots.len() + 1);
-    let mask_offset = slots.len() as u64 * 4;
+    // Each slot returns the corner and unique vertex counts. The last word reports overflow.
+    let staging = readback_buffer(device, "patinae.surface.exact.counts", 2 * slots.len() + 1);
+    let mask_offset = slots.len() as u64 * 8;
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut restored = false;
     for batch in pending.chunks(slots.len()) {
@@ -96,16 +130,12 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
             for (slot, (index, prep)) in batch.iter().enumerate() {
                 let draw = &part.chunks[*index].draw;
                 mc.reset_counter(queue, &draw.counter_buf);
-                let target = DrawResources {
-                    vertex_buf: slots[slot].clone(),
-                    counter_buf: draw.counter_buf.clone(),
-                    indirect_buf: draw.indirect_buf.clone(),
-                    max_vertices: prep.mc_params.max_vertices,
-                };
+                sub.encoder.clear_buffer(&draw.counter_buf, 8, Some(4));
                 let scratch = build_compute_scratch(
                     device,
                     prep,
-                    &target,
+                    &stream.flat,
+                    &draw.counter_buf,
                     fields,
                     &overflow,
                     &ctx.pipelines.surface_density_compute,
@@ -114,14 +144,38 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
                     mc,
                 );
                 scratch.record_field(&mut sub, None);
-                mc.dispatch(sub.encoder, &scratch.mc_inputs);
+                {
+                    let mut pass = sub.encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&mc.exact_pipeline);
+                    pass.set_bind_group(0, &scratch.mc_inputs.bind_group, &[]);
+                    crate::compute::surface_density::dispatch_surface_grid(
+                        &mut pass,
+                        scratch.mc_inputs.dims,
+                        None,
+                    );
+                }
+                ctx.pipelines.surface_index_compute.stream(
+                    device,
+                    sub.encoder,
+                    &stream,
+                    &draw.counter_buf,
+                    &slots[slot].vertices,
+                    &slots[slot].indices,
+                );
+                sub.encoder.copy_buffer_to_buffer(
+                    &draw.counter_buf,
+                    8,
+                    &staging,
+                    (slot as u64) * 8 + 4,
+                    4,
+                );
                 sub.encoder
                     .copy_buffer_to_buffer(&draw.counter_buf, 0, &draw.indirect_buf, 0, 4);
                 sub.encoder.copy_buffer_to_buffer(
                     &draw.counter_buf,
                     0,
                     &staging,
-                    slot as u64 * 4,
+                    slot as u64 * 8,
                     4,
                 );
             }
@@ -136,41 +190,80 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
             restored = true;
             break;
         };
-        if counts[slots.len()] & 1 != 0 {
+        if counts[slots.len() * 2] & 1 != 0 {
             restored = true;
             break;
         }
-        // The copies are recorded before the next batch overwrites the slots.
+        // The readback already provides both exact sizes. Copy each slot once into
+        // its final batch and retire it before the next group is emitted.
+        if finish_batch(
+            part,
+            device,
+            &mut encoder,
+            &ctx.pipelines.surface_index_compute,
+            batch,
+            &counts,
+            &slots,
+        ) {
+            continue;
+        }
+
         for (slot, (index, prep)) in batch.iter().enumerate() {
-            let corners = counts[slot];
+            let corners = counts[slot * 2];
+            let unique = counts[slot * 2 + 1];
+            assert!(unique <= corners);
             assert!(
-                corners <= prep.mc_params.max_vertices && corners % 3 == 0,
+                corners <= prep.mc_params.max_vertices && corners.is_multiple_of(3),
                 "emitted count must be whole triangles within the logical limit"
             );
-            let flat = exact_flat_buffer(device, corners);
-            if corners > 0 {
-                encoder.copy_buffer_to_buffer(
-                    &slots[slot],
-                    0,
-                    &flat,
-                    0,
-                    u64::from(corners) * StdVertex::SIZE,
-                );
+            if corners == 0 {
+                continue;
             }
+            let compact = exact_flat_buffer(device, unique);
+            let indices = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("patinae.surface.tile.indices"),
+                size: u64::from(corners.max(1)) * 4,
+                usage: wgpu::BufferUsages::INDEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(
+                &slots[slot].vertices,
+                0,
+                &compact,
+                0,
+                u64::from(unique) * StdVertex::SIZE,
+            );
+            encoder.copy_buffer_to_buffer(
+                &slots[slot].indices,
+                0,
+                &indices,
+                0,
+                u64::from(corners) * 4,
+            );
             let draw = &mut part.chunks[*index].draw;
-            draw.vertex_buf = flat;
+            draw.geometry = TileGeometry::Indexed(super::PackedSurface {
+                vertices: compact,
+                indices,
+                index_count: corners,
+            });
             draw.max_vertices = corners;
         }
     }
     queue.submit([encoder.finish()]);
     // Submitted copies keep their sources alive; release the slots before any reallocation.
     drop(slots);
+    drop(stream);
     if restored {
         // Logical overflow keeps the semantics of the regular path: logical buffers and the
         // shared coarser retry of the whole part.
+        part.batches.clear();
         for (index, prep) in pending {
             let chunk = &mut part.chunks[index];
-            chunk.draw.vertex_buf = create_vertex_buffer(device, prep.mc_params.max_vertices);
+            chunk.draw.geometry =
+                TileGeometry::Flat(create_vertex_buffer(device, prep.mc_params.max_vertices));
             chunk.draw.max_vertices = prep.mc_params.max_vertices;
             chunk.pending = Some(prep);
         }
@@ -179,7 +272,7 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
 }
 
 impl SurfaceRep {
-    /// Emit eligible parts during scene sync, then index a fully tiled opaque surface.
+    /// Emit and index eligible tiled surfaces during scene sync.
     /// Returns true if the entire build finished. Any remaining parts use regular emission.
     pub(super) fn try_build_in_slots(&mut self, ctx: &mut BuildCtx<'_>) -> bool {
         // A policy withdrawn after `build()` leaves pending slot parts to the regular path.
@@ -191,7 +284,6 @@ impl SurfaceRep {
         {
             return false;
         }
-        self.packed = None;
         let (dims, ses) = self
             .parts
             .iter()
@@ -217,20 +309,7 @@ impl SurfaceRep {
             return false;
         }
         self.needs_dispatch = false;
-        if self.is_opaque_cache && self.parts.iter().all(|part| part.slot_emission) {
-            let tiles: Vec<_> = self
-                .parts
-                .iter()
-                .flat_map(|part| &part.chunks)
-                .map(|chunk| (&chunk.draw.vertex_buf, chunk.draw.max_vertices))
-                .collect();
-            self.packed = ctx.pipelines.surface_index_compute.build(
-                ctx.device,
-                ctx.queue,
-                ctx.encoder,
-                &tiles,
-            );
-        }
+
         true
     }
 }
@@ -256,4 +335,100 @@ fn slot_emission_requires_enabled_triangles_large_objects_and_many_tiles() {
         MIN_EXACT_ATOMS,
         EXACT_SLOT_COUNT + 1
     ));
+}
+
+fn finish_batch(
+    part: &mut SurfacePart,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    indexer: &crate::compute::surface_index::SurfaceIndexCompute,
+    batch: &[(usize, PendingDispatch)],
+    counts: &[u32],
+    slots: &[IndexedSlot],
+) -> bool {
+    use crate::compute::surface_index::PackedSurface;
+    let limits = device.limits();
+    let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
+    let stride = StdVertex::SIZE;
+    let vertex_alignment = alignment / alignment.min(8);
+    let mut vertices = 0u64;
+    let mut corners = 0u64;
+    let mut ranges = Vec::with_capacity(batch.len());
+    for (slot, (_, prep)) in batch.iter().enumerate() {
+        let n = counts[slot * 2];
+        let unique = counts[slot * 2 + 1];
+        assert!(n <= prep.mc_params.max_vertices && n.is_multiple_of(3) && unique <= n);
+        vertices = vertices.next_multiple_of(vertex_alignment);
+        if vertices + u64::from(unique) > u64::from(u32::MAX)
+            || corners + u64::from(n) > u64::from(u32::MAX)
+            || (corners * 4) % alignment + u64::from(n) * 4 > limits.max_storage_buffer_binding_size
+        {
+            return false;
+        }
+        ranges.push(super::TileRange {
+            vertex: vertices as u32,
+            vertices: unique,
+            index: corners as u32,
+            batch: part.batches.len(),
+            first: corners == 0 && n > 0,
+        });
+        vertices += u64::from(unique);
+        corners += u64::from(n);
+    }
+    if corners == 0
+        || vertices * stride > limits.max_buffer_size
+        || corners * 4 > limits.max_buffer_size
+    {
+        return false;
+    }
+    let make = |label, size, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let packed = PackedSurface {
+        vertices: make(
+            "surface.batch.vertices",
+            vertices * stride,
+            wgpu::BufferUsages::VERTEX,
+        ),
+        indices: make(
+            "surface.batch.indices",
+            corners * 4,
+            wgpu::BufferUsages::INDEX,
+        ),
+        index_count: corners as u32,
+    };
+    for (slot, ((tile, _), range)) in batch.iter().zip(ranges).enumerate() {
+        let n = counts[slot * 2];
+        if n > 0 {
+            indexer.rebase_tile(device, encoder, &slots[slot].indices, range.vertex, n);
+            encoder.copy_buffer_to_buffer(
+                &slots[slot].indices,
+                0,
+                &packed.indices,
+                u64::from(range.index) * 4,
+                u64::from(n) * 4,
+            );
+            encoder.copy_buffer_to_buffer(
+                &slots[slot].vertices,
+                0,
+                &packed.vertices,
+                u64::from(range.vertex) * stride,
+                u64::from(range.vertices) * stride,
+            );
+        }
+        if n != 0 {
+            part.chunks[*tile].draw.geometry = TileGeometry::Batch(range);
+        }
+        part.chunks[*tile].draw.max_vertices = n;
+    }
+    part.batches.push(packed);
+    true
 }

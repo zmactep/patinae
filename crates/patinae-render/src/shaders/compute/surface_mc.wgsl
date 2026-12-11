@@ -335,3 +335,8 @@ fn emit_cube(gid: vec3<u32>, stride: u32) {
         }
     }
 }
+
+@compute @workgroup_size(4,4,4)
+fn cs_exact(@builtin(global_invocation_id) gid: vec3<u32>) {
+    emit_cube(gid, 1u);
+}

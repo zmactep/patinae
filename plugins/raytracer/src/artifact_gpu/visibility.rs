@@ -84,5 +84,6 @@ pub(super) fn visible_triangle_params(
         counter_index: window.counter_index,
         _pad0: 0,
         _pad1: 0,
+        source: rep.source,
     }
 }

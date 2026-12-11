@@ -320,6 +320,7 @@ impl RenderState {
                 dot_compute,
                 ellipsoid_compute,
                 cartoon_compute,
+                triangle_expand: Default::default(),
                 surface_density_compute,
                 surface_vdw_sdf_compute,
                 surface_ses_morph_compute,

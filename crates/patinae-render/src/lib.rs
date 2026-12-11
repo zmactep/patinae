@@ -68,8 +68,9 @@ pub use picking::{
     ObjectId, PackedId, PickHit, PickOutcome, PickingMode, PickingStateKey, RenderConfig, RepKind,
 };
 pub use render_artifacts::{
-    RenderArtifactBufferRef, RenderArtifactBufferRole, RenderArtifactPrimitiveTopology,
-    RenderArtifactRep, RenderArtifactSnapshot, RENDER_ARTIFACT_LAYOUT_VERSION,
+    RenderArtifactBufferRef, RenderArtifactBufferRole, RenderArtifactIndexRange,
+    RenderArtifactPrimitiveTopology, RenderArtifactRep, RenderArtifactSnapshot,
+    RENDER_ARTIFACT_LAYOUT_VERSION,
 };
 pub use render_input::{
     pack_rep_rgb8, AtomColorSource, ColorLutEntry, MarkerUpdate, RecentAtomMarker,

@@ -13,6 +13,7 @@ struct ConvertParams {
     counter_index: u32,
     _pad0: u32,
     _pad1: u32,
+    source: TriangleSource,
 }
 
 // {{INCLUDE_ARTIFACT_TRIANGLE}}
@@ -26,6 +27,7 @@ struct ConvertParams {
 @group(0) @binding(4) var<storage, read> draw_args: array<u32>;
 @group(0) @binding(5) var<storage, read_write> visible_counts: array<atomic<u32>>;
 @group(0) @binding(6) var<uniform> params: ConvertParams;
+@group(0) @binding(7) var<storage, read> triangle_indices: array<u32>;
 
 const CLIP_EPS: f32 = 0.0001;
 
@@ -88,10 +90,13 @@ fn build_visible_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let base_vertex = source_triangle_index * 3u;
-    let v0 = base_vertex;
-    let v1 = base_vertex + 1u;
-    let v2 = base_vertex + 2u;
+    let base_corner = source_triangle_index * 3u;
+    let v0 = corner_vertex(base_corner);
+    let v1 = corner_vertex(base_corner + 1u);
+    let v2 = corner_vertex(base_corner + 2u);
+    if !(corner_vertex_in_range(v0) && corner_vertex_in_range(v1) && corner_vertex_in_range(v2)) {
+        return;
+    }
     if !triangle_intersects_output(
         vertex_position(v0),
         vertex_position(v1),

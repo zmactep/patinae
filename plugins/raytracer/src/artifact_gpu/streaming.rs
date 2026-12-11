@@ -611,6 +611,7 @@ fn planner_selects_streaming_fallback_for_reported_3j3q_surface_capacity() {
             atom_count: 8,
             material_rgba: [0.5, 0.5, 0.5, 1.0],
             transparency: 0.5,
+            indexing: None,
         }],
     };
     let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
@@ -683,6 +684,7 @@ fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.0,
+                indexing: None,
             },
             RenderArtifactRepDescriptor {
                 object_id: 1,
@@ -697,6 +699,7 @@ fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.5,
+                indexing: None,
             },
         ],
     };
@@ -764,6 +767,7 @@ fn streaming_budget_reserves_surface_capacity_when_direct_fills_chunk() {
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.0,
+                indexing: None,
             },
             RenderArtifactRepDescriptor {
                 object_id: 1,
@@ -778,6 +782,7 @@ fn streaming_budget_reserves_surface_capacity_when_direct_fills_chunk() {
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.5,
+                indexing: None,
             },
         ],
     };

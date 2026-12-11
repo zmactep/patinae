@@ -3,8 +3,9 @@ use patinae_scene::{
     GpuBatchCommand, GpuHandle, RenderArtifactRepDescriptor, RenderArtifactRepKind,
 };
 
-use super::layout::PrimitiveCounts;
-use super::resources::{create_buffer, direct_draw_args_buffer, storage_usage};
+use super::layout::{PrimitiveCounts, TriangleSourceParams};
+use super::resources::{buffer_entry, create_buffer, direct_draw_args_buffer, storage_usage};
+use patinae_scene::GpuBindGroupEntry;
 
 const DRAW_ARGS_BYTES: u64 = std::mem::size_of::<[u32; 4]>() as u64;
 
@@ -75,17 +76,49 @@ impl CapsuleArtifactRep<'_> {
     }
 }
 
+/// Bound index range of an indexed triangle artifact.
+///
+/// The bindings start at offsets rounded down to the device's storage alignment;
+/// `source` carries the word offsets that address the declared range inside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TriangleIndexBinding {
+    pub(super) indices: GpuHandle,
+    pub(super) offset: u64,
+    pub(super) size: u64,
+}
+
 pub(super) struct TriangleArtifactRep<'a> {
     pub(super) rep: &'a RenderArtifactRepDescriptor,
     pub(super) triangle_offset: u32,
     pub(super) triangle_count: u32,
+    /// Triangle corners of the representation (flat vertices or indices).
     pub(super) vertex_count: u32,
+    pub(super) geometry_binding_offset: u64,
     pub(super) geometry_binding_size: u64,
+    pub(super) index_binding: Option<TriangleIndexBinding>,
+    pub(super) source: TriangleSourceParams,
     pub(super) rep_slot: u32,
     pub(super) visibility_counter_index: Option<u32>,
 }
 
 impl TriangleArtifactRep<'_> {
+    pub(super) fn geometry_entry(&self, binding: u32) -> GpuBindGroupEntry {
+        buffer_entry(
+            binding,
+            self.rep.geometry,
+            self.geometry_binding_offset,
+            Some(self.geometry_binding_size),
+        )
+    }
+
+    /// Index binding; flat lists bind their geometry, which the shader never reads as indices.
+    pub(super) fn index_entry(&self, binding: u32) -> GpuBindGroupEntry {
+        match self.index_binding {
+            Some(index) => buffer_entry(binding, index.indices, index.offset, Some(index.size)),
+            None => self.geometry_entry(binding),
+        }
+    }
+
     pub(super) fn indirect_or_direct_args(
         &self,
         viewer: &mut dyn ViewerLike,

@@ -975,11 +975,21 @@ ctx.viewer
     .map_err(CmdError::execution)?;
 ```
 
-Artifact descriptors expose roles such as `SceneColorLut`, `SphereInstances`,
-`StickInstances`, `LineInstances`, `StdVertices`, `InstanceCount`, and
-`IndirectDraw`. They are metadata plus opaque GPU handles, not borrowed
-`wgpu::Buffer` references. Handles expire at the command boundary and should
-not be cached by the plugin.
+Artifact layout v4 exposes renderer buffers through command-scoped GPU handles.
+Check the layout version before interpreting the descriptors. Instance draws
+use roles such as `SphereInstances`, `StickInstances`, and `LineInstances`.
+The `count` or `indirect` buffer supplies the draw count when present.
+Otherwise use `element_count`.
+
+For a triangle list, `geometry` refers to 24-byte `StdVertices`. When
+`indexing` is absent, consecutive triples form triangles. When it is present,
+read `element_count` unsigned 32-bit corners from `indexing.indices` (role
+`TriangleIndices`), beginning at `first_index`. Each index is absolute in the
+geometry buffer and lies in `first_vertex..first_vertex + vertex_count`.
+Several draws can share a buffer. Use the specified ranges when binding or
+reading a draw. For indexed surfaces, all three corners use the first
+corner's atom owner and flags. Cartoon and ribbon preserve each corner's
+attributes. Close the snapshot after use. Its handles expire with the command.
 
 The portable GPU runtime is exposed through `ViewerLike` methods such as
 `gpu_device_limits_for_plugins`, `gpu_create_buffer`, `gpu_write_buffer`,

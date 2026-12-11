@@ -9,6 +9,9 @@ pub(super) fn render_artifact_buffer_usage(role: RenderArtifactBufferRole) -> Gp
         | RenderArtifactBufferRole::StdVertices => {
             GpuBufferUsage::VERTEX.union(GpuBufferUsage::STORAGE)
         }
+        RenderArtifactBufferRole::TriangleIndices => GpuBufferUsage::INDEX
+            .union(GpuBufferUsage::STORAGE)
+            .union(GpuBufferUsage::COPY_SRC),
         RenderArtifactBufferRole::IndirectDraw => {
             GpuBufferUsage::INDIRECT.union(GpuBufferUsage::STORAGE)
         }
@@ -67,6 +70,9 @@ pub(super) fn map_render_artifact_buffer_role(
         }
         patinae_render::RenderArtifactBufferRole::LineInstances => {
             RenderArtifactBufferRole::LineInstances
+        }
+        patinae_render::RenderArtifactBufferRole::TriangleIndices => {
+            RenderArtifactBufferRole::TriangleIndices
         }
         patinae_render::RenderArtifactBufferRole::StdVertices => {
             RenderArtifactBufferRole::StdVertices

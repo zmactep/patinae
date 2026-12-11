@@ -75,6 +75,7 @@ fn surface_visibility_assigns_gpu_cursor_metadata_without_compacting_cpu_offsets
                 atom_count: 1,
                 material_rgba: [1.0, 0.0, 0.0, 1.0],
                 transparency: 0.0,
+                indexing: None,
             },
             RenderArtifactRepDescriptor {
                 object_id: 1,
@@ -89,6 +90,7 @@ fn surface_visibility_assigns_gpu_cursor_metadata_without_compacting_cpu_offsets
                 atom_count: 1,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.25,
+                indexing: None,
             },
         ],
     };

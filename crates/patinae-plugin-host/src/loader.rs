@@ -2412,7 +2412,7 @@ impl<'a> HostCommandRuntimeState<'a> {
                 .iter()
                 .map(|buffer| HostRenderArtifactBuffer {
                     role: map_render_artifact_buffer_role(buffer.role),
-                    buffer: buffer.buffer.as_ref().clone(),
+                    buffer: buffer.buffer.clone(),
                     size: buffer.size,
                     stride: buffer.stride,
                     element_count: buffer.element_count,
@@ -2427,6 +2427,7 @@ impl<'a> HostCommandRuntimeState<'a> {
                     rep_kind: map_render_artifact_rep_kind(rep.rep_kind),
                     topology: map_render_artifact_topology(rep.topology),
                     geometry_buffer_index: rep.geometry_buffer_index,
+                    indexing: rep.indexing,
                     count_buffer_index: rep.count_buffer_index,
                     indirect_buffer_index: rep.indirect_buffer_index,
                     element_count: rep.element_count,
@@ -2503,6 +2504,20 @@ impl<'a> HostCommandRuntimeState<'a> {
                 rep_kind: rep.rep_kind,
                 topology: rep.topology,
                 geometry,
+                indexing: rep
+                    .indexing
+                    .map(|range| {
+                        let buffer = buffer_descriptors
+                            .get(range.index_buffer_index)
+                            .ok_or("render artifact rep referenced missing index buffer")?;
+                        Ok::<_, String>(patinae_scene::RenderArtifactIndexRange {
+                            indices: buffer.handle,
+                            first_index: range.first_index,
+                            first_vertex: range.first_vertex,
+                            vertex_count: range.vertex_count,
+                        })
+                    })
+                    .transpose()?,
                 count,
                 indirect,
                 element_count: rep.element_count,
@@ -3868,6 +3883,7 @@ struct HostRenderArtifactRep {
     rep_kind: RenderArtifactRepKind,
     topology: RenderArtifactPrimitiveTopology,
     geometry_buffer_index: usize,
+    indexing: Option<patinae_render::RenderArtifactIndexRange>,
     count_buffer_index: Option<usize>,
     indirect_buffer_index: Option<usize>,
     element_count: u64,
@@ -4643,6 +4659,7 @@ fn gpu_device_limits_from_viewer(viewer: &dyn ViewerLike) -> Result<GpuDeviceLim
     let features = device.features();
     Ok(GpuDeviceLimits {
         max_buffer_size: limits.max_buffer_size,
+        min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
         max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
         max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
         max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,

@@ -6,19 +6,10 @@
 //! visible representation buffers with enough metadata for a plugin to decide
 //! whether it understands each layout.
 //!
-//! Sphere, stick, and line representations expose their renderer instance
-//! buffers and optional GPU culling count or indirect buffers. Cartoon and
-//! ribbon expose direct `StdVertices` triangle lists. Surface exposes
-//! `StdVertices` parts with indirect draw buffers because marching-cubes output
-//! is GPU-counted. Mesh uses the same surface path but marks topology as
-//! `LineList`.
-//!
-//! Per-representation metadata is deliberately neutral: object id, rep kind,
-//! topology, atom range, material color, transparency, direct count, capacity,
-//! and optional count-source handles. Raytracing, export, analysis, or overlay
-//! plugins decide their own interpretation after checking these fields.
+//! Instance and flat surface draws may expose GPU count or indirect buffers.
+//! Indexed surfaces, cartoons and ribbons expose their resident vertex and
+//! index buffers with direct corner counts. Mesh wireframes expose line lists.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::state::*;
@@ -49,11 +40,11 @@ impl RenderState {
     ///
     /// # Errors
     /// Returns a resource size error rather than exporting a partially synced scene.
-    pub fn render_artifact_snapshot(
-        &mut self,
+    pub fn render_artifact_snapshot<'a>(
+        &'a mut self,
         input: &RenderInput<'_>,
         frame: &crate::FrameUniforms,
-    ) -> Result<RenderArtifactSnapshot<'_>, crate::BufferSizeError> {
+    ) -> Result<RenderArtifactSnapshot<'a>, crate::BufferSizeError> {
         self.sync(input)?;
         self.uniforms = *frame;
         self.ctx.upload_frame(frame);
@@ -68,6 +59,7 @@ impl RenderState {
 
         let mut buffers = Vec::new();
         let mut reps = Vec::new();
+        let mut mesh_buffers = HashMap::new();
         let object_metadata = object_metadata(input, self);
         let (scene_bounds_min, scene_bounds_max) = scene_bounds_min_max(self);
         push_scene_store_buffers(self, &mut buffers);
@@ -137,106 +129,84 @@ impl RenderState {
                         },
                     );
                 }
-                RepKind::Cartoon | RepKind::Ribbon => {
-                    let Some(rep) = entry.rep.as_any().downcast_ref::<CartoonRep>() else {
-                        continue;
-                    };
-                    if let Some((buffer, vertex_count)) =
-                        rep.export_artifact(&self.ctx, &self.geometry.cartoon_compute)?
+                RepKind::Cartoon | RepKind::Ribbon | RepKind::Surface | RepKind::Mesh => {
+                    let metadata = object_metadata.get(&object_id).copied().unwrap_or_default();
+                    let mut push =
+                        |mesh: crate::compute::triangle_expand::TriangleBuffers<'a>,
+                         indirect: Option<&'a wgpu::Buffer>| {
+                            let mut intern = |buffer, role, stride| {
+                                // Each tile borrows the same buffer field of its resident batch.
+                                let key = std::ptr::from_ref(buffer);
+                                *mesh_buffers.entry(key).or_insert_with(|| {
+                                    push_buffer(
+                                        &mut buffers,
+                                        role,
+                                        buffer,
+                                        stride,
+                                        buffer.size() / stride,
+                                    )
+                                })
+                            };
+                            let geometry_buffer_index = intern(
+                                mesh.vertices,
+                                RenderArtifactBufferRole::StdVertices,
+                                StdVertex::SIZE,
+                            );
+                            let indexing =
+                                mesh.indexing.map(|range| crate::RenderArtifactIndexRange {
+                                    index_buffer_index: intern(
+                                        range.buffer,
+                                        RenderArtifactBufferRole::TriangleIndices,
+                                        4,
+                                    ),
+                                    first_index: range.first_index,
+                                    first_vertex: range.first_vertex,
+                                    vertex_count: range.vertex_count,
+                                });
+                            let indirect_buffer_index = indirect.map(|buffer| {
+                                push_buffer(
+                                    &mut buffers,
+                                    RenderArtifactBufferRole::IndirectDraw,
+                                    buffer,
+                                    16,
+                                    1,
+                                )
+                            });
+                            reps.push(RenderArtifactRep {
+                                object_id,
+                                rep_kind,
+                                topology: if rep_kind == RepKind::Mesh {
+                                    RenderArtifactPrimitiveTopology::LineList
+                                } else {
+                                    RenderArtifactPrimitiveTopology::TriangleList
+                                },
+                                geometry_buffer_index,
+                                indexing,
+                                count_buffer_index: None,
+                                indirect_buffer_index,
+                                element_count: if indirect_buffer_index.is_some() {
+                                    0
+                                } else {
+                                    u64::from(mesh.corners)
+                                },
+                                max_element_count: u64::from(mesh.corners),
+                                atom_offset: metadata.atom_offset,
+                                atom_count: metadata.atom_count,
+                                material_rgba: metadata.material_rgba,
+                                transparency: metadata.transparency_for(rep_kind),
+                            });
+                        };
+                    if let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() {
+                        for (mesh, indirect) in rep.geometry_parts() {
+                            push(mesh, mesh.indexing.is_none().then_some(indirect));
+                        }
+                    } else if let Some(mesh) = entry
+                        .rep
+                        .as_any()
+                        .downcast_ref::<CartoonRep>()
+                        .and_then(CartoonRep::artifact_triangles)
                     {
-                        let geometry_index = push_buffer(
-                            &mut buffers,
-                            RenderArtifactBufferRole::StdVertices,
-                            Cow::Owned(buffer),
-                            StdVertex::SIZE,
-                            u64::from(vertex_count),
-                        );
-                        reps.push(RenderArtifactRep {
-                            object_id,
-                            rep_kind,
-                            topology: RenderArtifactPrimitiveTopology::TriangleList,
-                            geometry_buffer_index: geometry_index,
-                            count_buffer_index: None,
-                            indirect_buffer_index: None,
-                            element_count: u64::from(vertex_count),
-                            max_element_count: u64::from(vertex_count),
-                            atom_offset: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .atom_offset,
-                            atom_count: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .atom_count,
-                            material_rgba: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .material_rgba,
-                            transparency: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .transparency_for(rep_kind),
-                        });
-                    }
-                }
-                RepKind::Surface | RepKind::Mesh => {
-                    let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
-                        continue;
-                    };
-                    let topology = if rep_kind == RepKind::Mesh {
-                        RenderArtifactPrimitiveTopology::LineList
-                    } else {
-                        RenderArtifactPrimitiveTopology::TriangleList
-                    };
-                    for part in rep.export_parts() {
-                        let geometry_index = push_buffer(
-                            &mut buffers,
-                            RenderArtifactBufferRole::StdVertices,
-                            Cow::Borrowed(part.vertex_buf),
-                            StdVertex::SIZE,
-                            u64::from(part.max_vertices),
-                        );
-                        let indirect_index = push_buffer(
-                            &mut buffers,
-                            RenderArtifactBufferRole::IndirectDraw,
-                            Cow::Borrowed(part.indirect_buf),
-                            16,
-                            1,
-                        );
-                        reps.push(RenderArtifactRep {
-                            object_id,
-                            rep_kind,
-                            topology,
-                            geometry_buffer_index: geometry_index,
-                            count_buffer_index: None,
-                            indirect_buffer_index: Some(indirect_index),
-                            element_count: 0,
-                            max_element_count: u64::from(part.max_vertices),
-                            atom_offset: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .atom_offset,
-                            atom_count: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .atom_count,
-                            material_rgba: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .material_rgba,
-                            transparency: object_metadata
-                                .get(&object_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .transparency_for(rep_kind),
-                        });
+                        push(mesh, None);
                     }
                 }
                 _ => {}
@@ -456,7 +426,7 @@ fn push_instance_rep<'a>(source: InstanceArtifactSource<'a>, sink: InstanceArtif
     let geometry_index = push_buffer(
         sink.buffers,
         source.geometry_role,
-        Cow::Borrowed(geometry),
+        geometry,
         source.stride,
         u64::from(capacity),
     );
@@ -464,7 +434,7 @@ fn push_instance_rep<'a>(source: InstanceArtifactSource<'a>, sink: InstanceArtif
         push_buffer(
             sink.buffers,
             RenderArtifactBufferRole::InstanceCount,
-            Cow::Borrowed(buffer),
+            buffer,
             4,
             1,
         )
@@ -473,7 +443,7 @@ fn push_instance_rep<'a>(source: InstanceArtifactSource<'a>, sink: InstanceArtif
         push_buffer(
             sink.buffers,
             RenderArtifactBufferRole::IndirectDraw,
-            Cow::Borrowed(buffer),
+            buffer,
             16,
             1,
         )
@@ -483,6 +453,7 @@ fn push_instance_rep<'a>(source: InstanceArtifactSource<'a>, sink: InstanceArtif
         rep_kind: source.rep_kind,
         topology: source.topology,
         geometry_buffer_index: geometry_index,
+        indexing: None,
         count_buffer_index,
         indirect_buffer_index,
         element_count: 0,
@@ -502,19 +473,13 @@ fn push_optional_buffer<'a>(
     element_count: u64,
 ) -> Option<usize> {
     let buffer = buffer?;
-    Some(push_buffer(
-        buffers,
-        role,
-        Cow::Borrowed(buffer),
-        stride,
-        element_count,
-    ))
+    Some(push_buffer(buffers, role, buffer, stride, element_count))
 }
 
 fn push_buffer<'a>(
     buffers: &mut Vec<RenderArtifactBufferRef<'a>>,
     role: RenderArtifactBufferRole,
-    buffer: Cow<'a, wgpu::Buffer>,
+    buffer: &'a wgpu::Buffer,
     stride: u64,
     element_count: u64,
 ) -> usize {
@@ -587,7 +552,6 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
         let buf = &snapshot.buffers[rep.geometry_buffer_index];
         assert_eq!(buf.role, RenderArtifactBufferRole::StdVertices);
         assert_eq!(buf.stride, StdVertex::SIZE);
-        assert_eq!(buf.element_count, rep.element_count);
         for buffer in &snapshot.buffers {
             assert_eq!(buffer.size, buffer.buffer.size());
         }
@@ -595,19 +559,32 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
             .buffer
             .usage()
             .contains(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX));
-        let staging = readback_buffer(&device, "cartoon snapshot", mesh.vertices.len() * 6);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(
-            buf.buffer.as_ref(),
-            0,
-            &staging,
-            0,
-            rep.element_count * StdVertex::SIZE,
-        );
-        queue.submit([encoder.finish()]);
-        let words = read_words(&device, &staging).unwrap();
-        for (raw, v) in words.as_chunks::<6>().0.iter().zip(&mesh.vertices) {
+        let read = |b: &RenderArtifactBufferRef<'_>| {
+            let staging = readback_buffer(&device, "snapshot check", (b.size / 4) as usize);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(b.buffer, 0, &staging, 0, b.size);
+            queue.submit([encoder.finish()]);
+            read_words(&device, &staging).unwrap()
+        };
+        let words = read(buf);
+        let indices = rep.indexing.map(|range| {
+            let index_buffer = &snapshot.buffers[range.index_buffer_index];
+            assert_eq!(index_buffer.role, RenderArtifactBufferRole::TriangleIndices);
+            read(index_buffer)
+        });
+        let vertices = words.as_chunks::<6>().0;
+        for (corner, v) in mesh.vertices.iter().enumerate() {
+            let index = indices
+                .as_ref()
+                .map_or(corner, |values| values[corner] as usize);
+            let raw = vertices[index];
             assert_eq!(v.position.map(f32::to_bits), raw[..3]);
+            let normal = crate::geometry_export::analytic::oct_decode(raw[3]);
+            assert!(v
+                .normal
+                .iter()
+                .zip(normal)
+                .all(|(a, b)| (a - b).abs() < 1e-6));
             assert_eq!(v.owner_atom_id, raw[4]);
             assert_eq!(v.flags, raw[5]);
             assert_eq!(v.material.base_rgba, colors[v.owner_atom_id as usize]);
@@ -626,4 +603,113 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
             }
         }
     }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+#[ignore = "requires Metal and builds an exact multi-tile surface"]
+fn gpu_indexed_surface_snapshot_tracks_rebuilds_and_opacity() {
+    use super::sync_flow::instance_test_object;
+    use crate::{FrameUniforms, RenderConfig, RenderMemoryPolicy};
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, Element, MoleculeBuilder, RepMask};
+    use patinae_settings::{ResolvedSettings, Settings};
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: crate::required_device_limits(&adapter.limits()).unwrap(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut state = RenderState::with_config(
+        std::sync::Arc::new(device),
+        std::sync::Arc::new(queue),
+        wgpu::TextureFormat::Rgba8Unorm,
+        (64, 64),
+        RenderConfig {
+            memory: RenderMemoryPolicy::performance(),
+            ..Default::default()
+        },
+    );
+    let mut builder = MoleculeBuilder::new("sparse surface");
+    for i in 0..100_000 {
+        let mut atom = Atom::new("C", Element::Carbon);
+        let x = if i < 12 {
+            atom.repr.visible_reps = RepMask::SURFACE;
+            i as f32 * 180.0
+        } else {
+            atom.repr.visible_reps = RepMask::NONE;
+            0.0
+        };
+        builder = builder.add_atom(atom, Vec3::new(x, 0., 0.));
+    }
+    let mut mol = builder.build();
+    let colors = vec![[1.; 4]; mol.atom_count()];
+    let frame = FrameUniforms::default();
+    let mut settings = ResolvedSettings::resolve(&Settings::default(), None);
+    settings.surface.mode = patinae_settings::SurfaceMode::Visible;
+    settings.surface.solvent = true;
+    let mut previous = Vec::new();
+    for (opacity, budgeted) in [(0.0, false), (0.5, false), (0.0, true)] {
+        settings.surface.transparency = opacity;
+        if budgeted {
+            state.memory.policy.budget_bytes = Some(8 << 30);
+        }
+        let mut obj = instance_test_object(&mol, &colors, RepMask::SURFACE, 1, None);
+        if !previous.is_empty() {
+            obj.dirty = patinae_mol::DirtyFlags::TRANSPARENCY;
+        }
+        let input = RenderInput {
+            objects: &[obj],
+            maps: &[],
+            strokes: &[],
+            settings: &settings,
+            lod: crate::render_input::SceneLod::Auto,
+        };
+        let snapshot = state.render_artifact_snapshot(&input, &frame).unwrap();
+        let indices: Vec<_> = snapshot
+            .reps
+            .iter()
+            .filter_map(|r| r.indexing)
+            .map(|range| {
+                assert!(range.vertex_count > 0);
+                let b = &snapshot.buffers[range.index_buffer_index];
+                assert_eq!(b.role, RenderArtifactBufferRole::TriangleIndices);
+                (b.buffer.clone(), range.first_index, range.first_vertex)
+            })
+            .collect();
+        assert!(
+            indices.len() > 8,
+            "{} indexed tiles, transparency {opacity}, budgeted {budgeted}",
+            indices.len()
+        );
+        assert!(indices.iter().any(|x| x.1 > 0 && x.2 > 0));
+        if !previous.is_empty() {
+            assert_eq!(previous, indices);
+        }
+        previous = indices;
+        let rep = state.scene.reps[&(1, RepKind::Surface)]
+            .rep
+            .as_any()
+            .downcast_ref::<SurfaceRep>()
+            .unwrap();
+        assert!(
+            !rep.is_large_occluder(),
+            "sparse exact tiles do not justify Hi-Z"
+        );
+    }
+    for atom in mol.atoms_mut() {
+        atom.repr.visible_reps = RepMask::NONE;
+    }
+    let obj = instance_test_object(&mol, &colors, RepMask::SURFACE, 1, None);
+    let input = RenderInput {
+        objects: &[obj],
+        maps: &[],
+        strokes: &[],
+        settings: &settings,
+        lod: crate::render_input::SceneLod::Auto,
+    };
+    let snapshot = state.render_artifact_snapshot(&input, &frame).unwrap();
+    assert!(snapshot.reps.is_empty());
 }

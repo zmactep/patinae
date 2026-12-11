@@ -85,6 +85,7 @@ fn output_layout_rejects_oversized_ray_images() {
     use RaytraceDispatchTarget::{CpuReadback, ViewportGpu};
 
     let limits = GpuDeviceLimits {
+        min_storage_buffer_offset_alignment: 256,
         max_buffer_size: 256 << 20,
         max_storage_buffer_binding_size: 128 << 20,
         max_compute_workgroups_per_dimension: 65_535,

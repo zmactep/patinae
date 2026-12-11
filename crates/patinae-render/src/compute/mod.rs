@@ -19,6 +19,7 @@ pub(crate) mod surface_index;
 pub mod surface_mc;
 pub mod surface_ses_morph;
 pub mod surface_vdw_sdf;
+pub(crate) mod triangle_expand;
 
 /// WebGPU caps each `dispatch_workgroups` dimension at 65535. For 1D
 /// dispatches with > 65535 workgroups (assemblies with millions of atoms /

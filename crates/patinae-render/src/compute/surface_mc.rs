@@ -60,6 +60,7 @@ impl McParams {
 
 pub struct SurfaceMcCompute {
     pub pipeline: wgpu::ComputePipeline,
+    pub(crate) exact_pipeline: wgpu::ComputePipeline,
     prepare_retry_pipeline: wgpu::ComputePipeline,
     budgeted_pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
@@ -184,6 +185,7 @@ impl SurfaceMcCompute {
         });
 
         Self {
+            exact_pipeline: pipeline("cs_exact"),
             pipeline: pipeline("cs_main"),
             prepare_retry_pipeline: pipeline("cs_prepare_retry"),
             budgeted_pipeline: pipeline("cs_budgeted"),

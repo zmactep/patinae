@@ -7,6 +7,7 @@ struct ConvertParams {
     rep_slot: u32,
     transparency: f32,
     dispatch_width: u32,
+    source: TriangleSource,
 }
 
 // {{INCLUDE_ARTIFACT_TRIANGLE}}
@@ -19,6 +20,7 @@ struct ConvertParams {
 @group(0) @binding(3) var<storage, read> scene_atoms: array<AtomGpu>;
 @group(0) @binding(4) var<storage, read> draw_args: array<u32>;
 @group(0) @binding(5) var<uniform> params: ConvertParams;
+@group(0) @binding(6) var<storage, read> triangle_indices: array<u32>;
 
 // {{INCLUDE_ARTIFACT_STD_VERTEX}}
 
@@ -37,10 +39,15 @@ fn build_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let out_index = params.triangle_offset + triangle_index;
-    let base_vertex = source_triangle_index * 3u;
-    let v0 = base_vertex;
-    let v1 = base_vertex + 1u;
-    let v2 = base_vertex + 2u;
+    let base_corner = source_triangle_index * 3u;
+    let v0 = corner_vertex(base_corner);
+    let v1 = corner_vertex(base_corner + 1u);
+    let v2 = corner_vertex(base_corner + 2u);
+    if !(corner_vertex_in_range(v0) && corner_vertex_in_range(v1) && corner_vertex_in_range(v2)) {
+        // Keep the slot inert: a zero-area triangle at the origin is never hit.
+        triangles[out_index] = Triangle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u));
+        return;
+    }
     let material = material_for_group(vertex_group_id(v0));
 
     triangles[out_index] = Triangle(

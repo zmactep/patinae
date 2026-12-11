@@ -1798,7 +1798,7 @@ fn drawn_mesh_parts(
                 .as_any()
                 .downcast_ref::<SurfaceRep>()
                 .unwrap()
-                .export_parts()
+                .export_parts(&state.ctx, &state.geometry.triangle_expand)
         })
 }
 
@@ -1818,14 +1818,14 @@ fn capture_mesh_in_edge_order(state: &mut RenderState) -> Vec<u8> {
         let mut edges = read_buffer_prefix::<[StdVertex; 2]>(
             device,
             queue,
-            part.vertex_buf,
+            &part.vertex_buf,
             n as usize / 2,
             "mesh parity edges",
         )
         .unwrap();
         // Sort whole directed edges by their bits, preserving both vertices and all attributes.
         edges.sort_unstable_by(|a, b| bytemuck::bytes_of(a).cmp(bytemuck::bytes_of(b)));
-        queue.write_buffer(part.vertex_buf, 0, bytemuck::cast_slice(&edges));
+        queue.write_buffer(&part.vertex_buf, 0, bytemuck::cast_slice(&edges));
     }
     crate::capture::capture_synced_rgba(state).unwrap()
 }
@@ -1858,7 +1858,7 @@ fn gpu_nearest_opaque_mesh_edge_wins_in_both_orders() {
         let mut parts = drawn_mesh_parts(&state);
         let part = parts.next().unwrap();
         assert!(parts.next().is_none());
-        (part.vertex_buf.clone(), part.indirect_buf.clone())
+        (part.vertex_buf.into_owned(), part.indirect_buf.clone())
     };
     let edge = |z, owner| {
         [-2.0, 2.0].map(|x| StdVertex {

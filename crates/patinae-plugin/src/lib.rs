@@ -95,8 +95,9 @@ pub mod prelude {
         GpuTextureFormat, GpuTextureSampleType, GpuTextureUsage, GpuTextureViewDescriptor,
         GpuTextureViewDimension, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
         GpuVertexState, GpuVertexStepMode, ObjectRegistry, RenderArtifactBufferDescriptor,
-        RenderArtifactBufferRole, RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor,
-        RenderArtifactRepKind, RenderArtifactSnapshotDescriptor, SelectionManager,
+        RenderArtifactBufferRole, RenderArtifactIndexRange, RenderArtifactPrimitiveTopology,
+        RenderArtifactRepDescriptor, RenderArtifactRepKind, RenderArtifactSnapshotDescriptor,
+        SelectionManager,
     };
     pub use patinae_select::select;
 

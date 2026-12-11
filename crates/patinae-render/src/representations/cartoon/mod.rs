@@ -343,28 +343,27 @@ impl CartoonRep {
         }
     }
 
-    /// The artifact ABI exposes one storage binding for this triangle list.
-    pub(crate) fn export_artifact(
+    pub(crate) fn artifact_triangles(
         &self,
-        ctx: &crate::RenderContext,
-        compute: &crate::compute::cartoon_extrude::CartoonExtrudeCompute,
-    ) -> Result<Option<(wgpu::Buffer, u32)>, crate::BufferSizeError> {
-        let bytes = u64::from(self.vertex_count) * StdVertex::SIZE;
-        let limit = cartoon_storage_buffer_limit(ctx.device.limits());
-        if bytes > limit {
-            return Err(crate::BufferSizeError {
-                label: "cartoon triangle-list artifact",
-                required_bytes: Some(bytes),
-                limit_bytes: limit,
-            });
-        }
-        Ok(self.export_parts(ctx, compute, u32::MAX).next())
+    ) -> Option<crate::compute::triangle_expand::TriangleBuffers<'_>> {
+        use crate::compute::triangle_expand::{IndexWindow, TriangleBuffers};
+        let r = self.resources.as_ref()?;
+        (self.vertex_count > 0).then(|| TriangleBuffers {
+            vertices: &r.vertex_buf,
+            indexing: r.indexed.then(|| IndexWindow {
+                buffer: &r.index_buf,
+                first_index: 0,
+                first_vertex: 0,
+                vertex_count: (r.vertex_buf.size() / StdVertex::SIZE) as u32,
+            }),
+            corners: self.vertex_count,
+        })
     }
 
     pub(crate) fn export_parts<'a>(
         &'a self,
         ctx: &'a crate::RenderContext,
-        compute: &'a crate::compute::cartoon_extrude::CartoonExtrudeCompute,
+        compute: &'a crate::compute::triangle_expand::TriangleExpand,
         max_corners: u32,
     ) -> impl Iterator<Item = (wgpu::Buffer, u32)> + 'a {
         let binding_capacity = cartoon_storage_buffer_limit(ctx.device.limits()) / StdVertex::SIZE;
@@ -1033,7 +1032,9 @@ impl Representation for CartoonRep {
             let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("patinae.cartoon.indices"),
                 size: index_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDEX
+                    | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             self.resources = Some(CartoonResources {

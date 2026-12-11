@@ -58,7 +58,7 @@ pub const SILHOUETTE_WGSL: &str = include_str!("shaders/postprocess/silhouette.w
 // Run-aware extrusion kernel. Reads `ExtrudePoint[]` + `RunDescriptor[]`
 // produced by `tessellation`, branches on `RunDescriptor.car_type`, emits
 // `StdVertex` triangles per the per-CartoonType emission rules.
-pub const CARTOON_EXPAND_WGSL: &str = include_str!("shaders/compute/cartoon_expand.wgsl");
+pub const TRIANGLE_EXPAND_WGSL: &str = include_str!("shaders/compute/triangle_expand.wgsl");
 pub const CARTOON_EXTRUDE_WGSL: &str = include_str!("shaders/compute/cartoon_extrude.wgsl");
 
 pub const BUILD_SPHERE_WGSL: &str = include_str!("shaders/compute/build_sphere.wgsl");
@@ -73,6 +73,10 @@ pub const SURFACE_DENSITY_WGSL: &str = include_str!("shaders/compute/surface_den
 pub const SURFACE_VDW_SDF_WGSL: &str = include_str!("shaders/compute/surface_vdw_sdf.wgsl");
 pub const SURFACE_SES_MORPH_WGSL: &str = include_str!("shaders/compute/surface_ses_morph.wgsl");
 pub(crate) const SURFACE_INDEX_WGSL: &str = include_str!("shaders/compute/surface_index.wgsl");
+pub(crate) const SURFACE_INDEX_PREPARE_WGSL: &str =
+    include_str!("shaders/compute/surface_index_prepare.wgsl");
+pub(crate) const SURFACE_INDEX_REBASE_WGSL: &str =
+    include_str!("shaders/compute/surface_index_rebase.wgsl");
 pub(crate) const CARTOON_OCCLUSION_WGSL: &str =
     include_str!("shaders/compute/cartoon_occlusion.wgsl");
 pub const SURFACE_MC_WGSL: &str = include_str!("shaders/compute/surface_mc.wgsl");
@@ -276,7 +280,7 @@ mod tests {
             ("patinae.wboit_composite", WBOIT_COMPOSITE_WGSL),
             ("patinae.silhouette", SILHOUETTE_WGSL),
             ("patinae.cartoon_extrude", CARTOON_EXTRUDE_WGSL),
-            ("patinae.cartoon_expand", CARTOON_EXPAND_WGSL),
+            ("patinae.triangle_expand", TRIANGLE_EXPAND_WGSL),
             ("patinae.build_sphere", BUILD_SPHERE_WGSL),
             ("patinae.build_stick", BUILD_STICK_WGSL),
             ("patinae.stick_lod_count", STICK_LOD_COUNT_WGSL),
@@ -287,6 +291,8 @@ mod tests {
             ("patinae.surface_vdw_sdf", SURFACE_VDW_SDF_WGSL),
             ("patinae.surface_ses_morph", SURFACE_SES_MORPH_WGSL),
             ("patinae.surface_index", SURFACE_INDEX_WGSL),
+            ("patinae.surface_index_prepare", SURFACE_INDEX_PREPARE_WGSL),
+            ("patinae.surface_index_rebase", SURFACE_INDEX_REBASE_WGSL),
             ("patinae.cartoon_occlusion", CARTOON_OCCLUSION_WGSL),
             ("patinae.surface_mc", SURFACE_MC_WGSL),
             ("patinae.ray_buffer_to_texture", RAY_BUFFER_TO_TEXTURE_WGSL),

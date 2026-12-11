@@ -81,7 +81,6 @@ impl ExtrudePointGpu {
 const _: () = assert!(std::mem::size_of::<ExtrudePointGpu>() == 32);
 
 pub struct CartoonExtrudeCompute {
-    expand: std::sync::OnceLock<wgpu::ComputePipeline>,
     pub pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -170,72 +169,9 @@ impl CartoonExtrudeCompute {
         });
 
         Self {
-            expand: Default::default(),
             pipeline,
             bind_group_layout,
         }
-    }
-
-    /// Expands a triangle-list range for consumers of the flat geometry format.
-    pub(crate) fn expand_range(
-        &self,
-        ctx: &crate::RenderContext,
-        vertices: &wgpu::Buffer,
-        indices: &wgpu::Buffer,
-        first: u32,
-        count: u32,
-    ) -> wgpu::Buffer {
-        use wgpu::util::DeviceExt;
-        let device = &ctx.device;
-        let pipeline = self.expand.get_or_init(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("patinae.cartoon.expand"),
-                source: wgpu::ShaderSource::Wgsl(
-                    shader_source::expand(shader_source::CARTOON_EXPAND_WGSL).into(),
-                ),
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("patinae.cartoon.expand"),
-                layout: None,
-                module: &module,
-                entry_point: Some("expand"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        });
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("patinae.cartoon.export_corners"),
-            size: u64::from(count) * crate::representations::mesh::StdVertex::SIZE,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let offset = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("patinae.cartoon.export_offset"),
-            contents: bytemuck::bytes_of(&first),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let buffers = [vertices, indices, &output, &offset];
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("patinae.cartoon.export"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: buffers[i].as_entire_binding(),
-            }),
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (x, y) = super::split_1d_dispatch(count.div_ceil(WORKGROUP));
-            pass.dispatch_workgroups(x, y, 1);
-        }
-        ctx.queue.submit([encoder.finish()]);
-        output
     }
 
     pub fn make_bind_group(

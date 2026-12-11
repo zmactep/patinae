@@ -91,6 +91,14 @@ pub struct GpuDeviceLimits {
     pub max_compute_workgroup_size_z: u32,
     pub buffer_binding_array: bool,
     pub storage_resource_binding_array: bool,
+    /// Byte alignment of storage-buffer binding offsets on this device.
+    #[serde(default = "legacy_storage_offset_alignment")]
+    pub min_storage_buffer_offset_alignment: u32,
+}
+
+// Older hosts did not report this limit. WebGPU guarantees 256-byte alignment suffices.
+fn legacy_storage_offset_alignment() -> u32 {
+    256
 }
 
 /// Portable buffer usage flags understood by the plugin GPU runtime.
@@ -918,6 +926,8 @@ pub enum RenderArtifactBufferRole {
     StdVertices,
     InstanceCount,
     IndirectDraw,
+    /// Absolute u32 indices into the associated StdVertices buffer.
+    TriangleIndices,
 }
 
 /// Displayed representation kind for renderer artifact snapshots.
@@ -955,6 +965,17 @@ pub struct RenderArtifactBufferDescriptor {
     pub element_count: u64,
 }
 
+/// The draw reads corner indices starting at `first_index`. Each absolute index
+/// lies in `first_vertex..first_vertex + vertex_count` of the geometry buffer.
+/// For surfaces the first corner carries both atom owners of the triangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderArtifactIndexRange {
+    pub indices: GpuHandle,
+    pub first_index: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+}
+
 /// One displayed representation in a render artifact snapshot.
 ///
 /// `element_count` is the direct draw/dispatch count when no count or indirect
@@ -967,6 +988,8 @@ pub struct RenderArtifactRepDescriptor {
     pub rep_kind: RenderArtifactRepKind,
     pub topology: RenderArtifactPrimitiveTopology,
     pub geometry: GpuHandle,
+    #[serde(default)]
+    pub indexing: Option<RenderArtifactIndexRange>,
     pub count: Option<GpuHandle>,
     pub indirect: Option<GpuHandle>,
     pub element_count: u64,

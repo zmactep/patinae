@@ -424,6 +424,7 @@ fn fixture_limits(
     max_storage_buffer_binding_size: u64,
 ) -> patinae_scene::GpuDeviceLimits {
     patinae_scene::GpuDeviceLimits {
+        min_storage_buffer_offset_alignment: 256,
         max_buffer_size,
         max_storage_buffer_binding_size,
         max_compute_workgroups_per_dimension: 65_535,
@@ -731,6 +732,7 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
                 rep_slot: 6,
                 transparency: 0.25,
                 dispatch_width: 128,
+                source: Default::default(),
             }],
             true,
         );
@@ -744,6 +746,7 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
                 (3, &atoms),
                 (4, &draw),
                 (5, &params),
+                (6, &source),
             ],
         );
         let words = gpu.read::<u32>(&output);
@@ -810,6 +813,7 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
                 counter_index: 1,
                 _pad0: 0,
                 _pad1: 0,
+                source: Default::default(),
             }],
             true,
         );
@@ -824,6 +828,7 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
                 (4, &draw),
                 (5, &counters),
                 (6, &params),
+                (7, &source),
             ],
         );
         assert_eq!(
@@ -863,6 +868,170 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
             assert_eq!(depths, expected, "{label}: visible set");
         }
     }
+}
+
+/// Packs `fixture_vertices` as one shared vertex range behind `padding` unused
+/// vertices, the way a renderer tile sits inside a larger buffer. Every corner
+/// of triangle `t` maps to the compact vertex holding the same flat corner.
+#[cfg(test)]
+fn indexed_fixture(padding: u32) -> (Vec<[u32; 6]>, Vec<u32>) {
+    let flat = fixture_vertices();
+    let mut vertices = vec![[0xbad0_0000_u32; 6]; padding as usize];
+    vertices.extend(flat.iter().rev().copied());
+    let last = padding + flat.len() as u32 - 1;
+    // Reverse storage order so indices differ from corner numbers.
+    let indices = (0..flat.len() as u32).map(|corner| last - corner).collect();
+    (vertices, indices)
+}
+
+#[test]
+#[ignore = "requires a real GPU; run make test-gpu"]
+fn gpu_artifact_indexed_triangles_match_flat_and_reject_foreign_vertices() {
+    use self::layout::{ArtifactTriangleParams, TriangleSourceParams};
+    let gpu = ArtifactGpu::new();
+    let (colors, atoms) = triangle_material_buffers(&gpu);
+    let flat_vertices = fixture_vertices();
+    // 70 padding vertices = 1680 bytes: the bound range starts at 1536 (word 384).
+    let padding = 70_u32;
+    let (vertices, mut indices) = indexed_fixture(padding);
+    let words: Vec<u32> = vertices.iter().flatten().copied().collect();
+    let bound_vertices = gpu.buffer(&words[384..], false);
+    // Index prefix of 5 words; the last triangle points outside the declared range.
+    let mut index_words = vec![u32::MAX; 5];
+    indices[10] = padding - 1;
+    index_words.extend(&indices);
+    let bound_indices = gpu.buffer(&index_words, false);
+    let run = |source: &wgpu::Buffer, index: &wgpu::Buffer, source_params: TriangleSourceParams| {
+        let output = gpu.buffer(&[0xdead_beef_u32; 5 * 20], false);
+        let draw = gpu.buffer(&[12_u32, 1, 0, 0], false);
+        let params = gpu.buffer(
+            &[ArtifactTriangleParams {
+                vertex_capacity: 12,
+                triangle_offset: 1,
+                source_triangle_start: 0,
+                output_triangle_count: 4,
+                atom_offset: 1,
+                rep_slot: 4,
+                transparency: 0.0,
+                dispatch_width: 128,
+                source: source_params,
+            }],
+            true,
+        );
+        gpu.dispatch(
+            &shaders::artifact_triangles(),
+            "build_triangles",
+            &[
+                (0, source),
+                (1, &colors),
+                (2, &output),
+                (3, &atoms),
+                (4, &draw),
+                (5, &params),
+                (6, index),
+            ],
+        );
+        gpu.read::<u32>(&output)
+    };
+    let flat_source = gpu.buffer(&flat_vertices, false);
+    let flat = run(&flat_source, &flat_source, TriangleSourceParams::default());
+    let indexed = run(
+        &bound_vertices,
+        &bound_indices,
+        TriangleSourceParams {
+            index_mode: 1,
+            index_word_base: 5,
+            vertex_word_base: 384,
+            vertex_begin: padding,
+            vertex_end: padding + flat_vertices.len() as u32,
+            ..TriangleSourceParams::default()
+        },
+    );
+    assert_eq!(
+        &indexed[..4 * 20],
+        &flat[..4 * 20],
+        "valid triangles match the flat list"
+    );
+    assert!(
+        indexed[4 * 20..5 * 20].iter().all(|word| *word == 0),
+        "a triangle with a vertex outside the declared range stays inert"
+    );
+}
+
+#[test]
+#[ignore = "requires a real GPU; run make test-gpu"]
+fn gpu_artifact_indexed_visible_compaction_matches_flat() {
+    use self::layout::TriangleSourceParams;
+    let gpu = ArtifactGpu::new();
+    let (colors, atoms) = triangle_material_buffers(&gpu);
+    let identity = crate::gpu::RaytraceParams::new(1, 1).view_matrix;
+    let padding = 70_u32;
+    let (vertices, indices) = indexed_fixture(padding);
+    let words: Vec<u32> = vertices.iter().flatten().copied().collect();
+    let bound_vertices = gpu.buffer(&words[384..], false);
+    let bound_indices = gpu.buffer(&indices, false);
+    let flat_source = gpu.buffer(&fixture_vertices(), false);
+    let run = |source: &wgpu::Buffer, index: &wgpu::Buffer, source_params: TriangleSourceParams| {
+        let output = gpu.buffer(&[0xdead_beef_u32; 6 * 20], false);
+        let counters = gpu.buffer(&[0_u32], false);
+        let draw = gpu.buffer(&[12_u32, 1, 0, 0], false);
+        let params = gpu.buffer(
+            &[ArtifactVisibleTriangleParams {
+                view_matrix: identity,
+                proj_matrix: identity,
+                source_vertex_count: 12,
+                source_triangle_start: 0,
+                source_triangle_count: 4,
+                triangle_offset: 1,
+                output_triangle_capacity: 4,
+                atom_offset: 1,
+                rep_slot: 6,
+                transparency: 0.25,
+                dispatch_width: 128,
+                counter_index: 0,
+                _pad0: 0,
+                _pad1: 0,
+                source: source_params,
+            }],
+            true,
+        );
+        gpu.dispatch(
+            &shaders::artifact_visible_triangles(),
+            "build_visible_triangles",
+            &[
+                (0, source),
+                (1, &colors),
+                (2, &output),
+                (3, &atoms),
+                (4, &draw),
+                (5, &counters),
+                (6, &params),
+                (7, index),
+            ],
+        );
+        let count = gpu.read::<u32>(&counters)[0] as usize;
+        let words = gpu.read::<u32>(&output);
+        let mut triangles: Vec<Vec<u32>> = (0..count)
+            .map(|i| words[(i + 1) * 20..(i + 2) * 20].to_vec())
+            .collect();
+        triangles.sort();
+        triangles
+    };
+    let flat = run(&flat_source, &flat_source, TriangleSourceParams::default());
+    let indexed = run(
+        &bound_vertices,
+        &bound_indices,
+        TriangleSourceParams {
+            index_mode: 1,
+            index_word_base: 0,
+            vertex_word_base: 384,
+            vertex_begin: padding,
+            vertex_end: padding + 12,
+            ..TriangleSourceParams::default()
+        },
+    );
+    assert_eq!(flat.len(), 3, "the fixture keeps three visible triangles");
+    assert_eq!(indexed, flat, "indexed visibility emits the flat triangles");
 }
 
 #[test]

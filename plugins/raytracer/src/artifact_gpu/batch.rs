@@ -424,7 +424,7 @@ pub(super) fn build_triangles(
                 label: Some("ray.artifact.build_visible_triangles.bind_group".to_string()),
                 layout: visible_pipeline.layout,
                 entries: vec![
-                    buffer_entry(0, rep.rep.geometry, 0, Some(rep.geometry_binding_size)),
+                    rep.geometry_entry(0),
                     buffer_entry(1, input.color_lut, 0, None),
                     buffer_entry(2, input.triangle_buffer, 0, None),
                     buffer_entry(3, scene_atoms, 0, None),
@@ -441,6 +441,7 @@ pub(super) fn build_triangles(
                         0,
                         Some(std::mem::size_of::<ArtifactVisibleTriangleParams>() as u64),
                     ),
+                    rep.index_entry(7),
                 ],
             })?;
             batch_commands.push(GpuBatchCommand::DispatchCompute {
@@ -467,6 +468,7 @@ pub(super) fn build_triangles(
             rep_slot: rep.rep_slot,
             transparency: rep.rep.transparency,
             dispatch_width: grid.invocation_width,
+            source: rep.source,
         };
         batch_commands.push(GpuBatchCommand::WriteBuffer {
             buffer: triangle_pipeline.params_buffer,
@@ -477,7 +479,7 @@ pub(super) fn build_triangles(
             label: Some("ray.artifact.build_triangles.bind_group".to_string()),
             layout: triangle_pipeline.layout,
             entries: vec![
-                buffer_entry(0, rep.rep.geometry, 0, Some(rep.geometry_binding_size)),
+                rep.geometry_entry(0),
                 buffer_entry(1, input.color_lut, 0, None),
                 buffer_entry(2, input.triangle_buffer, 0, None),
                 buffer_entry(3, scene_atoms, 0, None),
@@ -488,6 +490,7 @@ pub(super) fn build_triangles(
                     0,
                     Some(std::mem::size_of::<ArtifactTriangleParams>() as u64),
                 ),
+                rep.index_entry(6),
             ],
         })?;
         batch_commands.push(GpuBatchCommand::DispatchCompute {
@@ -553,12 +556,7 @@ pub(super) fn build_triangle_window(
             label: Some("ray.artifact.build_visible_triangle_window.bind_group".to_string()),
             layout: visible_pipeline.layout,
             entries: vec![
-                buffer_entry(
-                    0,
-                    input.rep.rep.geometry,
-                    0,
-                    Some(input.rep.geometry_binding_size),
-                ),
+                input.rep.geometry_entry(0),
                 buffer_entry(1, input.color_lut, 0, None),
                 buffer_entry(2, input.triangle_buffer, 0, None),
                 buffer_entry(3, scene_atoms, 0, None),
@@ -575,6 +573,7 @@ pub(super) fn build_triangle_window(
                     0,
                     Some(std::mem::size_of::<ArtifactVisibleTriangleParams>() as u64),
                 ),
+                input.rep.index_entry(7),
             ],
         })?;
         batch_commands.push(GpuBatchCommand::DispatchCompute {
@@ -605,6 +604,7 @@ pub(super) fn build_triangle_window(
         rep_slot: input.rep.rep_slot,
         transparency: input.rep.rep.transparency,
         dispatch_width: grid.invocation_width,
+        source: input.rep.source,
     };
     batch_commands.push(GpuBatchCommand::WriteBuffer {
         buffer: triangle_pipeline.params_buffer,
@@ -615,12 +615,7 @@ pub(super) fn build_triangle_window(
         label: Some("ray.artifact.build_triangle_window.bind_group".to_string()),
         layout: triangle_pipeline.layout,
         entries: vec![
-            buffer_entry(
-                0,
-                input.rep.rep.geometry,
-                0,
-                Some(input.rep.geometry_binding_size),
-            ),
+            input.rep.geometry_entry(0),
             buffer_entry(1, input.color_lut, 0, None),
             buffer_entry(2, input.triangle_buffer, 0, None),
             buffer_entry(3, scene_atoms, 0, None),
@@ -631,6 +626,7 @@ pub(super) fn build_triangle_window(
                 0,
                 Some(std::mem::size_of::<ArtifactTriangleParams>() as u64),
             ),
+            input.rep.index_entry(6),
         ],
     })?;
     batch_commands.push(GpuBatchCommand::DispatchCompute {
@@ -672,6 +668,7 @@ fn create_triangle_build_pipeline(
                 storage_layout(3, GpuBufferBindingType::StorageReadOnly),
                 storage_layout(4, GpuBufferBindingType::StorageReadOnly),
                 storage_layout(5, GpuBufferBindingType::Uniform),
+                storage_layout(6, GpuBufferBindingType::StorageReadOnly),
             ],
         })?
         .handle;
@@ -726,6 +723,7 @@ fn create_visible_triangle_build_pipeline(
                 storage_layout(4, GpuBufferBindingType::StorageReadOnly),
                 storage_layout(5, GpuBufferBindingType::StorageReadWrite),
                 storage_layout(6, GpuBufferBindingType::Uniform),
+                storage_layout(7, GpuBufferBindingType::StorageReadOnly),
             ],
         })?
         .handle;

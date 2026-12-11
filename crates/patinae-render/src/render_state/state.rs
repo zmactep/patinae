@@ -156,6 +156,7 @@ pub struct GeometryRuntime {
     pub(crate) dot_compute: DotBuildPipeline,
     pub(crate) ellipsoid_compute: EllipsoidBuildPipeline,
     pub(crate) cartoon_compute: CartoonExtrudeCompute,
+    pub(crate) triangle_expand: crate::compute::triangle_expand::TriangleExpand,
     pub(crate) surface_density_compute: SurfaceDensityCompute,
     pub(crate) surface_vdw_sdf_compute: SurfaceVdwSdfCompute,
     pub(crate) surface_ses_morph_compute: SurfaceSesMorphCompute,

@@ -1273,6 +1273,7 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let ctx =
         crate::RenderContext::new(device.into(), queue.into(), wgpu::TextureFormat::Rgba8Unorm);
+    let expand = crate::compute::triangle_expand::TriangleExpand::default();
     let compute = CartoonExtrudeCompute::new(&ctx.device);
     let geom = GeomSettings {
         quality: 7,
@@ -1366,7 +1367,7 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
             // Cross run and CPU-suffix boundaries in the range export.
             for first in (0..total).step_by(93) {
                 let count = (total - first).min(93);
-                let part = compute.expand_range(&ctx, &vertices, &indices, first, count);
+                let part = expand.expand_range(&ctx, &vertices, &indices, first, count);
                 encoder.copy_buffer_to_buffer(
                     &part,
                     0,

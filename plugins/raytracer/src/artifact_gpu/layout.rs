@@ -12,6 +12,7 @@ pub(super) const SPHERE_INSTANCE_STRIDE: u64 = 32;
 pub(super) const STICK_INSTANCE_STRIDE: u64 = 48;
 pub(super) const LINE_INSTANCE_STRIDE: u64 = 48;
 pub(super) const STD_VERTEX_STRIDE: u64 = 24;
+pub(super) const TRIANGLE_INDEX_STRIDE: u64 = 4;
 pub(super) const MAX_OUTPUT_READBACK_BYTES: u64 = patinae_render::mib_to_bytes(64);
 pub(super) const MAX_ENCODED_PRIMITIVE_INDEX: u32 = 0x3fff_ffff;
 pub(super) const RAY_LINE_RADIUS: f32 = 0.035;
@@ -39,7 +40,32 @@ pub(super) struct ArtifactTriangleParams {
     pub(super) rep_slot: u32,
     pub(super) transparency: f32,
     pub(super) dispatch_width: u32,
+    pub(super) source: TriangleSourceParams,
 }
+
+const _: () = assert!(std::mem::size_of::<ArtifactTriangleParams>() == 64);
+
+/// How a triangle shader reads corners. Mirrors `TriangleSource` in
+/// `shaders/artifacts/std_vertex.wgsl`.
+///
+/// `index_mode == 0` reads corner `c` as vertex `c`. Otherwise corner `c` reads
+/// `triangle_indices[index_word_base + c]`, a vertex index that must lie in
+/// `[vertex_begin, vertex_end)`. Vertex words are addressed relative to the
+/// bound geometry range, which starts at word `vertex_word_base`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub(super) struct TriangleSourceParams {
+    pub(super) index_mode: u32,
+    pub(super) index_word_base: u32,
+    pub(super) vertex_word_base: u32,
+    pub(super) vertex_begin: u32,
+    pub(super) vertex_end: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+    pub(super) _pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TriangleSourceParams>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -58,7 +84,10 @@ pub(super) struct ArtifactVisibleTriangleParams {
     pub(super) counter_index: u32,
     pub(super) _pad0: u32,
     pub(super) _pad1: u32,
+    pub(super) source: TriangleSourceParams,
 }
+
+const _: () = assert!(std::mem::size_of::<ArtifactVisibleTriangleParams>() == 208);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -244,7 +273,10 @@ fn finalize_streaming_metadata_params_layout_matches_wgsl() {
 
 #[test]
 fn visible_triangle_params_uniform_layout_matches_wgsl() {
-    assert_eq!(std::mem::size_of::<ArtifactVisibleTriangleParams>(), 176);
+    assert_eq!(
+        std::mem::offset_of!(ArtifactVisibleTriangleParams, source),
+        176
+    );
 }
 
 #[test]

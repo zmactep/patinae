@@ -7,7 +7,8 @@
 //!
 //! A snapshot is a command-scoped view of renderer state after `RenderState`
 //! has synchronized its scene store and representation buffers. The snapshot
-//! borrows shared buffers and owns any triangle lists expanded for the command.
+//! borrows geometry in its rendered layout. Version 4 exposes indexed triangles as
+//! StdVertices and TriangleIndices. Indexed draw counts count corners.
 //! Callers must not retain it across mutable renderer
 //! work, device recreation, or plugin command boundaries.
 //!
@@ -49,15 +50,13 @@
 //! lanes. `max_element_count` remains the allocation capacity for validation
 //! and bounds checks even when a GPU-side count source is authoritative.
 
-use std::borrow::Cow;
-
 use crate::picking::RepKind;
 
 /// Layout version for renderer GPU artifacts exposed to plugins.
 ///
 /// Bump this when a plugin-visible artifact role, stride, topology semantic,
 /// representation color slot, or count-source rule changes.
-pub const RENDER_ARTIFACT_LAYOUT_VERSION: u32 = 3;
+pub const RENDER_ARTIFACT_LAYOUT_VERSION: u32 = 4;
 
 /// Semantic role of a renderer-owned GPU buffer.
 ///
@@ -82,12 +81,14 @@ pub enum RenderArtifactBufferRole {
     StdVertices,
     InstanceCount,
     IndirectDraw,
+    TriangleIndices,
 }
 
 /// Primitive topology represented by a render artifact.
 ///
-/// Instance topologies reference renderer instance formats. `TriangleList` and
-/// `LineList` reference `StdVertices`, grouped by threes or twos respectively.
+/// Instance topologies reference renderer instance formats. Triangle lists group
+/// consecutive corners in threes, optionally reading each vertex through an index.
+/// Line lists group consecutive standard vertices in pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderArtifactPrimitiveTopology {
     SphereInstances,
@@ -106,7 +107,7 @@ pub enum RenderArtifactPrimitiveTopology {
 #[derive(Debug, Clone)]
 pub struct RenderArtifactBufferRef<'a> {
     pub role: RenderArtifactBufferRole,
-    pub buffer: Cow<'a, wgpu::Buffer>,
+    pub buffer: &'a wgpu::Buffer,
     pub size: u64,
     pub stride: u64,
     pub element_count: u64,
@@ -115,7 +116,7 @@ pub struct RenderArtifactBufferRef<'a> {
 impl<'a> RenderArtifactBufferRef<'a> {
     pub(crate) fn new(
         role: RenderArtifactBufferRole,
-        buffer: Cow<'a, wgpu::Buffer>,
+        buffer: &'a wgpu::Buffer,
         stride: u64,
         element_count: u64,
     ) -> Self {
@@ -129,6 +130,15 @@ impl<'a> RenderArtifactBufferRef<'a> {
     }
 }
 
+/// Window of absolute u32 indices into the geometry buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderArtifactIndexRange {
+    pub index_buffer_index: usize,
+    pub first_index: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+}
+
 /// One displayed representation backed by renderer GPU artifacts.
 ///
 /// The geometry buffer index points into the same snapshot's `buffers` vector.
@@ -140,6 +150,7 @@ pub struct RenderArtifactRep {
     pub rep_kind: RepKind,
     pub topology: RenderArtifactPrimitiveTopology,
     pub geometry_buffer_index: usize,
+    pub indexing: Option<RenderArtifactIndexRange>,
     pub count_buffer_index: Option<usize>,
     pub indirect_buffer_index: Option<usize>,
     pub element_count: u64,

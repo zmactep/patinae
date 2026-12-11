@@ -1433,6 +1433,7 @@ mod tests {
             scene_bounds_max: [1.0, 2.0, 3.0],
             cull_pass_initialized: true,
             device_limits: GpuDeviceLimits {
+                min_storage_buffer_offset_alignment: 256,
                 max_buffer_size: 1024,
                 max_storage_buffer_binding_size: 512,
                 max_compute_workgroups_per_dimension: 65_535,
@@ -1455,6 +1456,7 @@ mod tests {
                 rep_kind: RenderArtifactRepKind::Cartoon,
                 topology: RenderArtifactPrimitiveTopology::TriangleList,
                 geometry: handle,
+                indexing: None,
                 count: None,
                 indirect: None,
                 element_count: 10,
