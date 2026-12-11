@@ -89,7 +89,7 @@ pub use pick::{
     expand_pick_to_selection, pick_expression_for_hit, AtomPathError, PickHit,
 };
 #[doc(inline)]
-pub use recent_atoms::{RecentAtomId, RecentAtomRow, RecentAtoms};
+pub use recent_atoms::{RecentAtomAliases, RecentAtomId, RecentAtomRow, RecentAtoms};
 pub use render_target::{resolve_pixel_dimensions, CaptureRenderer};
 pub use scene::{Scene, SceneManager, SceneObjectData, ScenePerAtomData, SceneStoreMask};
 pub use selection::{SelectionEntry, SelectionManager};

@@ -380,55 +380,53 @@ impl Session {
 
     /// Returns whether a canonical recent-atom path resolves to exactly one atom.
     pub fn recent_atom_path_is_singleton(&self, path: &str) -> bool {
-        self.resolve_recent_atom(path).is_some_and(|(name, index)| {
-            let (instance, _) = split_instance_path(path);
-            recent_atom_identity_exists(&self.registry, &name, index, instance)
-        })
-    }
-
-    /// Resolves every valid recent path to an object-local atom index.
-    pub fn resolved_recent_atoms(&self) -> Vec<(String, patinae_mol::AtomIndex)> {
         let contexts = recent_atom_evaluation_contexts(
             &self.registry,
             &self.selections,
             &self.settings,
             &self.named_palette,
         );
-        self.recent_atoms
-            .paths()
-            .filter_map(|path| resolve_recent_atom_in_contexts(path, &contexts))
+        self.resolve_recent_anchor(path, &contexts).is_some()
+    }
+
+    /// Resolves every valid recent path to an object-local atom index.
+    pub fn resolved_recent_atoms(&self) -> Vec<(String, patinae_mol::AtomIndex)> {
+        self.resolved_recent_atom_paths()
+            .map(|(_, anchor)| (anchor.object_name, anchor.atom_index))
             .collect()
     }
 
     /// Resolves durable recent paths including their assembly copy identities.
     pub fn resolved_recent_atom_anchors(&self) -> Vec<crate::AtomAnchor> {
-        let contexts = recent_atom_evaluation_contexts(
-            &self.registry,
-            &self.selections,
-            &self.settings,
-            &self.named_palette,
-        );
-        self.recent_atoms
-            .paths()
-            .filter_map(|path| {
-                let (name, index) = resolve_recent_atom_in_contexts(path, &contexts)?;
-                let (instance, _) = split_instance_path(path);
-                if !recent_atom_identity_exists(&self.registry, &name, index, instance) {
-                    return None;
-                }
-                Some(crate::AtomAnchor::with_instance(name, index, instance))
-            })
+        self.resolved_recent_atom_paths()
+            .map(|(_, anchor)| anchor)
             .collect()
     }
 
-    fn resolve_recent_atom(&self, path: &str) -> Option<(String, patinae_mol::AtomIndex)> {
+    pub(crate) fn resolved_recent_atom_paths(
+        &self,
+    ) -> impl Iterator<Item = (&str, crate::AtomAnchor)> {
         let contexts = recent_atom_evaluation_contexts(
             &self.registry,
             &self.selections,
             &self.settings,
             &self.named_palette,
         );
-        resolve_recent_atom_in_contexts(path, &contexts)
+        self.recent_atoms.paths().filter_map(move |path| {
+            self.resolve_recent_anchor(path, &contexts)
+                .map(|anchor| (path, anchor))
+        })
+    }
+
+    fn resolve_recent_anchor(
+        &self,
+        path: &str,
+        contexts: &[EvalContext<'_>],
+    ) -> Option<crate::AtomAnchor> {
+        let (name, index) = resolve_recent_atom_in_contexts(path, contexts)?;
+        let (instance, _) = split_instance_path(path);
+        recent_atom_identity_exists(&self.registry, &name, index, instance)
+            .then(|| crate::AtomAnchor::with_instance(name, index, instance))
     }
 
     fn reconcile_recent_atoms_with_model_rename(&mut self, rename: Option<(&str, &str)>) -> bool {

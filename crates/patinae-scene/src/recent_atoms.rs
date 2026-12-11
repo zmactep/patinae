@@ -1,9 +1,117 @@
 //! Ordered recent atom paths with transient runtime identities.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
+use ahash::AHashMap;
+use patinae_select::{replace_selection_references, EvalContext, ParseError, SelectionResult};
 use patinae_settings::groups::RecentPickLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{AtomAnchor, Session};
+
+impl Session {
+    /// Returns the stored definition visible under this selection name.
+    pub fn referenced_selection(&self, name: &str) -> Option<&str> {
+        if RecentAtomAliases::suffix(name).is_some() {
+            return None;
+        }
+        self.selections.get_expression(name)
+    }
+}
+
+/// Recent-atom references bound during one selection evaluation.
+pub struct RecentAtomAliases<'a> {
+    session: &'a Session,
+    rows: Vec<(&'a str, AtomAnchor)>,
+    bindings: AHashMap<String, Range<usize>>,
+}
+
+impl<'a> RecentAtomAliases<'a> {
+    /// Starts an evaluation without resolving any atom paths.
+    pub fn new(session: &'a Session) -> Self {
+        Self {
+            session,
+            rows: Vec::new(),
+            bindings: AHashMap::new(),
+        }
+    }
+
+    fn suffix(name: &str) -> Option<&str> {
+        name.strip_prefix("pk").filter(|s| {
+            *s == "*"
+                || (matches!(s.as_bytes().first(), Some(b'1'..=b'9'))
+                    && s.bytes().all(|digit| digit.is_ascii_digit()))
+        })
+    }
+
+    /// Returns whether the binding supplies this name to the evaluation context.
+    pub fn is_bound(&self, name: &str) -> bool {
+        self.bindings.contains_key(name)
+    }
+
+    /// Binds a recent-atom reference, returning false for ordinary names.
+    ///
+    /// # Errors
+    /// Returns an error when the requested numbered row is unavailable.
+    pub fn bind(&mut self, name: &str) -> Result<bool, String> {
+        let Some(suffix) = Self::suffix(name) else {
+            return Ok(false);
+        };
+        if self.bindings.is_empty() {
+            self.rows = self.session.resolved_recent_atom_paths().collect();
+        }
+        let count = self.rows.len();
+        let range = if suffix == "*" {
+            0..count
+        } else {
+            let Some(position) = suffix.parse::<usize>().ok().filter(|n| *n <= count) else {
+                return Err(format!(
+                    "recent atom alias '{name}' is unavailable; Recent Atoms has {count} entries"
+                ));
+            };
+            position - 1..position
+        };
+        self.bindings.insert(name.to_owned(), range);
+        Ok(true)
+    }
+
+    /// Adds the bound atoms that belong to this object and assembly copy.
+    pub fn add_to_context(&self, ctx: &mut EvalContext<'_>, object: &str) {
+        for (name, range) in &self.bindings {
+            let indices = self.rows[range.clone()].iter().filter_map(|(_, anchor)| {
+                (anchor.object_name == object && anchor.instance == ctx.active_instance)
+                    .then_some(anchor.atom_index)
+            });
+            ctx.add_selection(
+                name,
+                SelectionResult::from_indices(ctx.total_atoms(), indices),
+            );
+        }
+    }
+
+    /// Replaces bound references with the durable paths of the evaluated atoms.
+    ///
+    /// # Errors
+    /// Returns a parse error if the expression containing bound references is invalid.
+    pub fn freeze(&self, expression: String) -> Result<String, ParseError> {
+        if self.bindings.is_empty() {
+            return Ok(expression);
+        }
+        replace_selection_references(&expression, |name| {
+            let rows = &self.rows[self.bindings.get(name)?.clone()];
+            Some(match rows {
+                [] => "none".into(),
+                [(path, _)] => (*path).to_owned(),
+                _ => rows
+                    .iter()
+                    .map(|(path, _)| format!("({path})"))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+            })
+        })
+    }
+}
 
 /// Opaque identity for one runtime recent-atom row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

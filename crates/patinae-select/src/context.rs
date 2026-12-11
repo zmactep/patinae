@@ -250,16 +250,34 @@ impl<'a> EvalContext<'a> {
         expressions: &[(String, crate::SelectionExpr)],
         explicit_state: bool,
     ) -> Result<(), crate::EvalError> {
+        self.resolve_named_expressions_with_inputs(expressions, explicit_state, |_| false)
+    }
+
+    /// Refreshes definitions that depend on the current state, copy, or bound inputs.
+    ///
+    /// Bound inputs are already present in this context and shadow stored definitions.
+    ///
+    /// # Errors
+    /// Returns an error for cyclic or invalid dependent expressions.
+    pub fn resolve_named_expressions_with_inputs(
+        &mut self,
+        expressions: &[(String, crate::SelectionExpr)],
+        explicit_state: bool,
+        is_input: impl Fn(&str) -> bool,
+    ) -> Result<(), crate::EvalError> {
         let mut sensitive = std::collections::BTreeSet::new();
         loop {
             let before = sensitive.len();
             for (name, expression) in expressions {
+                if is_input(name) {
+                    continue;
+                }
                 if explicit_state
                     || expression.uses_instances()
                     || expression
                         .selection_references()
                         .iter()
-                        .any(|reference| sensitive.contains(*reference))
+                        .any(|reference| is_input(reference) || sensitive.contains(*reference))
                 {
                     sensitive.insert(name.clone());
                 }

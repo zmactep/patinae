@@ -6,7 +6,7 @@ use crate::command_help;
 use crate::error::{CmdError, CmdResult};
 use crate::ArgHint;
 
-use patinae_scene::Object;
+use patinae_scene::{Object, RecentAtomAliases};
 use patinae_select::{SelectionOptions, SelectionResult};
 
 /// Build a `select sele, ...` command that adds to, removes from,
@@ -34,14 +34,6 @@ pub fn register(registry: &mut CommandRegistry) {
 // Selection evaluation helper
 // ============================================================================
 
-fn is_recent_atom_alias(name: &str) -> bool {
-    name == "pk*"
-        || name.strip_prefix("pk").is_some_and(|digits| {
-            matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))
-                && digits.bytes().all(|digit| digit.is_ascii_digit())
-        })
-}
-
 /// Evaluate a selection expression with support for named selections from the viewer.
 ///
 /// This function:
@@ -62,18 +54,39 @@ pub fn select_with_context(
     viewer: &dyn ViewerLike,
     selection: &str,
 ) -> CmdResult<(usize, Vec<(String, SelectionResult)>)> {
+    let selected = project_selection(viewer, selection)?;
+    Ok((selected.count, selected.results))
+}
+
+struct EvaluatedSelection<'a> {
+    count: usize,
+    results: Vec<(String, SelectionResult)>,
+    aliases: RecentAtomAliases<'a>,
+}
+
+fn project_selection<'a>(
+    viewer: &'a dyn ViewerLike,
+    selection: &str,
+) -> CmdResult<EvaluatedSelection<'a>> {
     let mut results: Vec<(String, SelectionResult)> = Vec::new();
-    visit_selected_instances(viewer, selection, |name, _, _, atoms| {
-        // Copies are emitted consecutively for each object. Project only after
-        // each copy's Boolean expression and membership have been resolved.
-        if let Some((_, projected)) = results.last_mut().filter(|(previous, _)| previous == name) {
-            projected.union_with(&atoms);
-        } else {
-            results.push((name.to_owned(), atoms));
-        }
-    })?;
+    let aliases =
+        visit_selected_instances_at_state(viewer, selection, None, |name, _, _, atoms| {
+            // Copies are emitted consecutively for each object. Project only after
+            // each copy's Boolean expression and membership have been resolved.
+            if let Some((_, projected)) =
+                results.last_mut().filter(|(previous, _)| previous == name)
+            {
+                projected.union_with(&atoms);
+            } else {
+                results.push((name.to_owned(), atoms));
+            }
+        })?;
     let count = results.iter().map(|(_, atoms)| atoms.count()).sum();
-    Ok((count, results))
+    Ok(EvaluatedSelection {
+        count,
+        results,
+        aliases,
+    })
 }
 
 /// Visit source-indexed selections while retaining copy identity.
@@ -86,16 +99,17 @@ pub(crate) fn visit_selected_instances(
     selection: &str,
     visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
 ) -> CmdResult {
-    visit_selected_instances_at_state(viewer, selection, None, visit)
+    visit_selected_instances_at_state(viewer, selection, None, visit).map(|_| ())
 }
 
 /// Evaluate at an explicit coordinate state without changing the displayed frame.
-pub(crate) fn visit_selected_instances_at_state(
-    viewer: &dyn ViewerLike,
+pub(crate) fn visit_selected_instances_at_state<'a>(
+    viewer: &'a dyn ViewerLike,
     selection: &str,
     state: Option<usize>,
     mut visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
-) -> CmdResult {
+) -> CmdResult<RecentAtomAliases<'a>> {
+    let mut recent = RecentAtomAliases::new(viewer.session());
     // Gather all molecules from the registry
     let object_names: Vec<String> = viewer.objects().names().map(|s| s.to_string()).collect();
 
@@ -132,7 +146,7 @@ pub(crate) fn visit_selected_instances_at_state(
                         visit(&name, object, None, atoms);
                     }
                 }
-                return Ok(());
+                return Ok(recent);
             }
             return Err(CmdError::invalid_arg(
                 "selection",
@@ -144,13 +158,13 @@ pub(crate) fn visit_selected_instances_at_state(
     // Only refresh names reachable from this expression in the requested state.
     let mut named = Vec::new();
     let mut visited = ahash::AHashSet::new();
-    let mut pending = parsed_expr
-        .selection_references()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let references = parsed_expr.selection_references();
+    let mut pending: Vec<_> = references.iter().map(|name| (*name).to_owned()).collect();
     while let Some(name) = pending.pop() {
         if !visited.insert(name.clone()) {
+            continue;
+        }
+        if recent.bind(&name).map_err(CmdError::selection)? {
             continue;
         }
         if let Some(entry) = viewer.selections().get(&name) {
@@ -158,43 +172,7 @@ pub(crate) fn visit_selected_instances_at_state(
                 pending.extend(ast.selection_references().into_iter().map(str::to_owned));
                 named.push((name, ast));
             }
-        }
-    }
-    let recent_aliases = parsed_expr
-        .selection_references()
-        .into_iter()
-        .chain(named.iter().flat_map(|(_, ast)| ast.selection_references()))
-        .filter(|name| is_recent_atom_alias(name))
-        .collect::<Vec<_>>();
-    let recent_atoms = if recent_aliases.is_empty() {
-        Vec::new()
-    } else {
-        viewer.session().resolved_recent_atom_anchors()
-    };
-    for alias in &recent_aliases {
-        if *alias == "pk*" {
-            continue;
-        }
-        let position = alias
-            .strip_prefix("pk")
-            .and_then(|digits| digits.parse::<usize>().ok());
-        if !matches!(position, Some(position) if position <= recent_atoms.len()) {
-            return Err(CmdError::selection(format!(
-                "recent atom alias '{alias}' is unavailable; Recent Atoms has {} entries",
-                recent_atoms.len()
-            )));
-        }
-    }
-
-    // Validate all name references in the expression against known selections/objects
-    let known_selections = viewer.selection_names();
-    for name in parsed_expr.selection_references() {
-        if is_recent_atom_alias(name) {
-            continue;
-        }
-        let is_known =
-            known_selections.iter().any(|s| s == name) || object_names.iter().any(|s| s == name);
-        if !is_known {
+        } else if !viewer.objects().contains(&name) && references.contains(&name.as_str()) {
             return Err(CmdError::invalid_arg(
                 "selection",
                 format!("'{}' is not a known selection or object name", name),
@@ -203,7 +181,7 @@ pub(crate) fn visit_selected_instances_at_state(
     }
 
     if object_names.is_empty() {
-        return Ok(());
+        return Ok(recent);
     }
 
     let labels_by_source =
@@ -272,18 +250,7 @@ pub(crate) fn visit_selected_instances_at_state(
             );
             ctx.instances = table;
             ctx.active_instance = instance;
-            if !recent_aliases.is_empty() {
-                let mut union = SelectionResult::none(mol.atom_count());
-                for (index, anchor) in recent_atoms.iter().enumerate() {
-                    let mut singleton = SelectionResult::none(mol.atom_count());
-                    if anchor.object_name == *obj_name && anchor.instance == instance {
-                        singleton.set(anchor.atom_index);
-                        union.set(anchor.atom_index);
-                    }
-                    ctx.add_selection(format!("pk{}", index + 1), singleton);
-                }
-                ctx.add_selection("pk*", union);
-            }
+            recent.add_to_context(&mut ctx, obj_name);
             if let Some(labels) = labels_by_source.get(obj_name.as_str()) {
                 for &(atom_index, copy, text) in labels {
                     if copy == instance && mol.get_atom(atom_index).is_some() {
@@ -291,8 +258,10 @@ pub(crate) fn visit_selected_instances_at_state(
                     }
                 }
             }
-            ctx.resolve_named_expressions(&named, state.is_some())
-                .map_err(|error| CmdError::selection(error.to_string()))?;
+            ctx.resolve_named_expressions_with_inputs(&named, state.is_some(), |name| {
+                recent.is_bound(name)
+            })
+            .map_err(|error| CmdError::selection(error.to_string()))?;
             let selected = match patinae_select::evaluate(&parsed_expr, &ctx) {
                 Ok(result) => result,
                 Err(error) => {
@@ -308,7 +277,7 @@ pub(crate) fn visit_selected_instances_at_state(
         }
     }
 
-    Ok(())
+    Ok(recent)
 }
 
 /// Clip a source-indexed result to the atoms actually present in a copy.
@@ -407,34 +376,6 @@ pub fn evaluate_selection(
 
 struct SelectCommand;
 
-fn freeze_recent_atoms(expression: String, recent: &patinae_scene::RecentAtoms) -> String {
-    if !expression.contains("pk") {
-        return expression;
-    }
-    patinae_select::replace_selection_references(&expression, |alias| {
-        if alias == "pk*" {
-            return Some(if recent.is_empty() {
-                "none".into()
-            } else {
-                recent
-                    .paths()
-                    .map(|p| format!("({p})"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            });
-        }
-        if !is_recent_atom_alias(alias) {
-            return None;
-        }
-        let position = alias.strip_prefix("pk")?.parse::<usize>().ok()?;
-        recent
-            .rows()
-            .get(position - 1)
-            .map(|row| row.path().to_owned())
-    })
-    .unwrap_or(expression)
-}
-
 impl Command for SelectCommand {
     fn name(&self) -> &str {
         "select"
@@ -480,18 +421,18 @@ impl Command for SelectCommand {
             .ok_or_else(|| CmdError::missing_argument("selection".to_string()))?;
 
         // Store a self-contained expression that can be replayed after loading a session.
-        let expanded = if let Some(old_expr) = ctx.viewer.get_selection(name) {
+        let expanded = if let Some(old_expr) = ctx.viewer.session().referenced_selection(name) {
             patinae_select::redefine_selection(name, old_expr, selection)
                 .unwrap_or_else(|_| selection.to_owned())
         } else {
             selection.to_string()
         };
 
-        let expanded = freeze_recent_atoms(expanded, &ctx.viewer.session().recent_atoms);
-
-        // Evaluate the selection to count atoms and cache results
-
-        let (total_count, results) = select_with_context(ctx.viewer, &expanded)?;
+        let EvaluatedSelection {
+            count: total_count,
+            results,
+            aliases,
+        } = project_selection(ctx.viewer, &expanded)?;
 
         if total_count == 0 {
             // Remove empty selections instead of keeping them around
@@ -503,7 +444,9 @@ impl Command for SelectCommand {
                 ));
             }
         } else {
-            // Store the expanded expression with cached evaluation results
+            let expanded = aliases
+                .freeze(expanded)
+                .map_err(|error| CmdError::selection(error.to_string()))?;
             ctx.viewer
                 .define_selection_with_results(name, &expanded, results);
 
@@ -665,8 +608,7 @@ impl Command for IndicateCommand {
                 }
             }
             Some(sel) => {
-                // Check if this is an existing named selection
-                if ctx.viewer.get_selection(sel).is_some() {
+                if ctx.viewer.session().referenced_selection(sel).is_some() {
                     // Make the existing selection visible
                     ctx.viewer.set_selection_visible(sel, true);
                     let (count, _) = select_with_context(ctx.viewer, sel)?;
@@ -675,9 +617,16 @@ impl Command for IndicateCommand {
                     }
                 } else {
                     // It's a selection expression - create/update "indicate" selection
-                    let (count, results) = select_with_context(ctx.viewer, sel)?;
+                    let EvaluatedSelection {
+                        count,
+                        results,
+                        aliases,
+                    } = project_selection(ctx.viewer, sel)?;
+                    let stored = aliases
+                        .freeze(sel.to_owned())
+                        .map_err(|error| CmdError::selection(error.to_string()))?;
                     ctx.viewer
-                        .define_selection_with_results("indicate", sel, results);
+                        .define_selection_with_results("indicate", &stored, results);
                     ctx.viewer.set_selection_visible("indicate", true);
                     if !ctx.quiet {
                         ctx.print(&format!(" Indicating \"{}\" ({} atoms)", sel, count));
@@ -1197,12 +1146,70 @@ fn self_reference_and_equal_literals_agree_on_both_select_paths() {
     }
 }
 
+#[test]
+fn recent_alias_wins_over_a_copy_sensitive_selection_in_pick_and_select() {
+    let mut session = accumulation_session(false);
+    run_command(&mut session, "pick model prot and instance 1 and index 1");
+    let picked = selected_atoms(&mut session, "pk1").unwrap();
+    run_command(
+        &mut session,
+        "select pk1, model prot and instance 2 and index 1",
+    );
+    run_command(&mut session, "select saved, %pk1");
+    run_command(&mut session, "indicate pk1");
+    run_command(&mut session, "pick pk1");
+    assert_eq!(
+        session.recent_atoms.len(),
+        1,
+        "picking the same atom is a no-op"
+    );
+    assert_eq!(selected_atoms(&mut session, "saved"), Some(picked.clone()));
+    assert_eq!(
+        selected_atoms(&mut session, "indicate"),
+        Some(picked.clone())
+    );
+
+    run_command(&mut session, "select pk1, pk1");
+    let stored = session.selections.get_expression("pk1").unwrap().to_owned();
+    run_command(&mut session, "unpick");
+    assert_eq!(selected_atoms(&mut session, &stored), Some(picked.clone()));
+    assert_eq!(selected_atoms(&mut session, "saved"), Some(picked));
+}
+
+#[test]
+fn nested_stored_references_follow_the_bound_copy_even_with_cached_results() {
+    let mut session = accumulation_session(false);
+    run_command(&mut session, "pick model prot and instance 1 and index 1");
+    run_command(
+        &mut session,
+        "select pk1, model prot and instance 2 and index 1",
+    );
+    // Older sessions can store raw recent aliases, including in the indicate selection.
+    for (name, expression) in [("indicate", "pk1"), ("outer", "%indicate")] {
+        run_command(&mut session, &format!("select {name}, model lig"));
+        session.selections.get_mut(name).unwrap().expression = expression.to_owned();
+    }
+    let expected = selected_atoms(&mut session, "model prot and instance 1 and index 1").unwrap();
+    assert_eq!(selected_atoms(&mut session, "outer"), Some(expected));
+}
+
+#[test]
+fn live_and_stored_aliases_skip_the_same_stale_rows() {
+    let mut session = accumulation_session(false);
+    session.recent_atoms.insert(
+        "/missing",
+        patinae_settings::groups::RecentPickLimit::Unlimited,
+    );
+    run_command(&mut session, "pick model prot and instance 2 and index 1");
+    let atom = selected_atoms(&mut session, "pk1").unwrap();
+    run_command(&mut session, "select saved, pk1 and pk*");
+    run_command(&mut session, "unpick");
+    assert_eq!(selected_atoms(&mut session, "saved"), Some(atom));
+}
+
 /// `select` freezes recent-atom aliases into atom paths in one pass.
 #[test]
 fn select_freezes_recent_atom_aliases_once() {
-    use patinae_mol::AtomIndex;
-    use patinae_settings::groups::RecentPickLimit;
-
     let mut session = accumulation_session(false);
     run_command(&mut session, "select s, pk* or (name pk and chain pk)");
     assert_eq!(
@@ -1216,23 +1223,9 @@ fn select_freezes_recent_atom_aliases_once() {
         Some("(none) or model lig")
     );
 
-    let paths: Vec<String> = [0usize, 3]
-        .into_iter()
-        .map(|index| {
-            let molecule = session.registry.get_molecule("prot").unwrap();
-            patinae_scene::canonical_atom_path_for_atom(
-                "prot",
-                molecule.molecule(),
-                AtomIndex::from(index),
-            )
-            .unwrap()
-        })
-        .collect();
-    for path in &paths {
-        session
-            .recent_atoms
-            .insert(path.clone(), RecentPickLimit::Unlimited);
-    }
+    run_command(&mut session, "pick model prot and instance 1 and index 0");
+    run_command(&mut session, "pick model prot and instance 2 and index 3");
+    let paths: Vec<_> = session.recent_atoms.paths().map(str::to_owned).collect();
     run_command(&mut session, "select s, pk2 or pk* or chain pk");
     let expected = format!(
         "({}) or (({}) or ({})) or chain pk",
