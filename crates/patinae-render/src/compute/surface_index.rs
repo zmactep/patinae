@@ -5,13 +5,6 @@ use crate::shader_source::SURFACE_INDEX_WGSL;
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
-/// Vertex and index buffers drawn together in one indexed draw.
-pub(crate) struct PackedSurface {
-    pub(crate) vertices: wgpu::Buffer,
-    pub(crate) indices: wgpu::Buffer,
-    pub(crate) index_count: u32,
-}
-
 /// Device pipelines shared by all surfaces built by this renderer.
 struct ExactIndexPipelines {
     rebase: wgpu::ComputePipeline,

@@ -312,7 +312,7 @@ pub fn create_vertex_buffer(device: &wgpu::Device, max_vertices: u32) -> wgpu::B
     let usage = usage | wgpu::BufferUsages::COPY_DST;
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patinae.surface_mc.vertices"),
-        size: (max_vertices as u64) * 24,
+        size: u64::from(max_vertices) * crate::representations::mesh::StdVertex::SIZE,
         usage,
         mapped_at_creation: false,
     })

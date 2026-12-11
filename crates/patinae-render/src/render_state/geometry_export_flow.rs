@@ -15,9 +15,7 @@ use crate::geometry_export::{
 };
 use crate::picking::RepKind;
 use crate::render_input::{RenderInput, RenderMapInput, RenderMapMode};
-use crate::representations::cartoon::CartoonRep;
-use crate::representations::mesh::StdVertex;
-use crate::representations::surface::SurfaceRep;
+use crate::representations::mesh::{MeshDraw, MeshPart, MeshTopology, StdVertex};
 
 /// Vertices per trace mesh readback.
 ///
@@ -103,76 +101,23 @@ impl RenderState {
                     continue;
                 };
 
-                match rep_kind {
-                    RepKind::Cartoon | RepKind::Ribbon => {
-                        let Some(rep) = entry.rep.as_any().downcast_ref::<CartoonRep>() else {
-                            continue;
-                        };
-                        let mut vertices = Vec::new();
-                        self.visit_cartoon_vertices(rep, &mut |chunk| {
+                let object = &mut geometry.objects[target_idx];
+                for part in entry.rep.mesh_parts() {
+                    let mut vertices = Vec::new();
+                    self.visit_mesh_vertices(part, |chunk, count| {
+                        if part.topology == MeshTopology::Lines {
+                            append_mesh_lines(object, chunk, object_input, input.settings);
+                        } else {
+                            if vertices.is_empty() {
+                                vertices.reserve_exact(count as usize);
+                            }
                             vertices.extend(chunk.into_iter().map(|v| {
                                 displayed_mesh_vertex(v, rep_kind, object_input, input.settings)
                             }));
-                            Ok(())
-                        })?;
-                        append_displayed_mesh(
-                            &mut geometry.objects[target_idx],
-                            rep_kind,
-                            vertices,
-                        );
-                    }
-                    RepKind::Surface | RepKind::Mesh => {
-                        let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
-                            continue;
-                        };
-                        for (part_index, part) in rep
-                            .export_parts(&self.ctx, &self.geometry.triangle_expand)
-                            .enumerate()
-                        {
-                            let count = read_surface_vertex_count(
-                                &self.ctx.device,
-                                &self.ctx.queue,
-                                part.indirect_buf,
-                                part.max_vertices,
-                            )?;
-                            if count == 0 {
-                                continue;
-                            }
-                            let vertices = read_buffer_prefix::<StdVertex>(
-                                &self.ctx.device,
-                                &self.ctx.queue,
-                                &part.vertex_buf,
-                                count as usize,
-                                &format!("patinae.export.surface_vertices.{part_index}"),
-                            )?;
-                            if rep_kind == RepKind::Mesh {
-                                append_mesh_lines(
-                                    &mut geometry.objects[target_idx],
-                                    vertices,
-                                    object_input,
-                                    input.settings,
-                                );
-                            } else {
-                                let vertices = vertices
-                                    .into_iter()
-                                    .map(|v| {
-                                        displayed_mesh_vertex(
-                                            v,
-                                            rep_kind,
-                                            object_input,
-                                            input.settings,
-                                        )
-                                    })
-                                    .collect();
-                                append_displayed_mesh(
-                                    &mut geometry.objects[target_idx],
-                                    rep_kind,
-                                    vertices,
-                                );
-                            }
                         }
-                    }
-                    _ => {}
+                        Ok(())
+                    })?;
+                    append_displayed_mesh(object, rep_kind, vertices);
                 }
             }
         }
@@ -183,25 +128,48 @@ impl RenderState {
         Ok(geometry)
     }
 
-    fn visit_cartoon_vertices(
+    /// Keep a single expanded window alive, preserving logical part boundaries
+    /// for displayed geometry and whole primitives for streaming visitors.
+    fn visit_mesh_vertices(
         &self,
-        rep: &CartoonRep,
-        visitor: &mut dyn FnMut(Vec<StdVertex>) -> Result<(), GeometryExportError>,
+        part: MeshPart<'_>,
+        mut visitor: impl FnMut(Vec<StdVertex>, u32) -> Result<(), GeometryExportError>,
     ) -> Result<(), GeometryExportError> {
-        for (buffer, count) in rep.export_parts(
-            &self.ctx,
-            &self.geometry.triangle_expand,
-            TRACE_MESH_READBACK_VERTICES as u32,
-        ) {
-            for_each_buffer_range(
-                &self.ctx.device,
-                &self.ctx.queue,
-                &buffer,
-                count as usize,
-                TRACE_MESH_READBACK_VERTICES,
-                "patinae.export.cartoon_vertices",
-                visitor,
+        let ctx = &self.ctx;
+        let (count, indexing) = match part.draw {
+            MeshDraw::Direct { count, indexing } => (count, indexing),
+            MeshDraw::Indirect { buffer, capacity } => (
+                read_indirect_count(&ctx.device, &ctx.queue, buffer, capacity)?,
+                None,
+            ),
+        };
+        let limits = ctx.device.limits();
+        let capacity = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+            / StdVertex::SIZE;
+        let step = (TRACE_MESH_READBACK_VERTICES as u64).min(capacity) as u32 / 6 * 6;
+        for first in (0..count).step_by(step as usize) {
+            let len = (count - first).min(step);
+            let expanded;
+            let (source, offset) = if let Some(window) = indexing {
+                expanded =
+                    self.geometry
+                        .triangle_expand
+                        .expand(ctx, part.vertices, window, first, len);
+                (&expanded, 0)
+            } else {
+                (part.vertices, first)
+            };
+            let vertices = read_buffer_range(
+                &ctx.device,
+                &ctx.queue,
+                source,
+                offset as usize,
+                len as usize,
+                "patinae.export.mesh_vertices",
             )?;
+            visitor(vertices, count)?;
         }
         Ok(())
     }
@@ -276,65 +244,20 @@ impl RenderState {
                     continue;
                 };
 
-                match rep_kind {
-                    RepKind::Cartoon | RepKind::Ribbon => {
-                        let Some(rep) = entry.rep.as_any().downcast_ref::<CartoonRep>() else {
-                            continue;
-                        };
-                        self.visit_cartoon_vertices(rep, &mut |vertices| {
-                            visit_trace_chunk(
-                                trace_chunk_from_mesh_vertices(
-                                    rep_kind,
-                                    vertices,
-                                    object_input,
-                                    input.settings,
-                                ),
-                                visitor,
+                for part in entry.rep.mesh_parts() {
+                    self.visit_mesh_vertices(part, |vertices, _| {
+                        let chunk = if part.topology == MeshTopology::Lines {
+                            trace_chunk_from_mesh_lines(vertices, object_input, input.settings)
+                        } else {
+                            trace_chunk_from_mesh_vertices(
+                                rep_kind,
+                                vertices,
+                                object_input,
+                                input.settings,
                             )
-                        })?;
-                    }
-                    RepKind::Surface | RepKind::Mesh => {
-                        let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
-                            continue;
                         };
-                        for part in rep.export_parts(&self.ctx, &self.geometry.triangle_expand) {
-                            let count = read_surface_vertex_count(
-                                &self.ctx.device,
-                                &self.ctx.queue,
-                                part.indirect_buf,
-                                part.max_vertices,
-                            )?;
-                            if count == 0 {
-                                continue;
-                            }
-                            for_each_buffer_range::<StdVertex>(
-                                &self.ctx.device,
-                                &self.ctx.queue,
-                                &part.vertex_buf,
-                                count as usize,
-                                TRACE_MESH_READBACK_VERTICES,
-                                "patinae.trace.surface_vertices",
-                                &mut |vertices| {
-                                    let chunk = if rep_kind == RepKind::Mesh {
-                                        trace_chunk_from_mesh_lines(
-                                            vertices,
-                                            object_input,
-                                            input.settings,
-                                        )
-                                    } else {
-                                        trace_chunk_from_mesh_vertices(
-                                            rep_kind,
-                                            vertices,
-                                            object_input,
-                                            input.settings,
-                                        )
-                                    };
-                                    visit_trace_chunk(chunk, visitor)
-                                },
-                            )?;
-                        }
-                    }
-                    _ => {}
+                        visit_trace_chunk(chunk, visitor)
+                    })?;
                 }
             }
         }
@@ -577,57 +500,27 @@ fn transform_dir(m: &[[f32; 4]; 4], n: [f32; 3]) -> [f32; 3] {
     }
 }
 
-pub(super) fn read_surface_vertex_count(
+pub(super) fn read_indirect_count(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     indirect: &wgpu::Buffer,
     max_vertices: u32,
 ) -> Result<u32, GeometryExportError> {
-    let values = read_buffer_prefix::<u32>(
+    if max_vertices == 0 {
+        return Ok(0);
+    }
+    let values = read_buffer_range::<u32>(
         device,
         queue,
         indirect,
+        0,
         1,
-        "patinae.export.surface_indirect",
+        "patinae.export.mesh_indirect",
     )?;
     Ok(values.first().copied().unwrap_or(0).min(max_vertices))
 }
 
-pub(super) fn read_buffer_prefix<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    count: usize,
-    label: &str,
-) -> Result<Vec<T>, GeometryExportError> {
-    read_buffer_range(device, queue, source, 0, count, label)
-}
-
-fn for_each_buffer_range<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    count: usize,
-    chunk_len: usize,
-    label: &str,
-    visitor: &mut dyn FnMut(Vec<T>) -> Result<(), GeometryExportError>,
-) -> Result<(), GeometryExportError> {
-    if count == 0 || chunk_len == 0 {
-        return Ok(());
-    }
-
-    let mut start = 0usize;
-    while start < count {
-        let len = (count - start).min(chunk_len);
-        let vertices = read_buffer_range(device, queue, source, start, len, label)?;
-        visitor(vertices)?;
-        start += len;
-    }
-
-    Ok(())
-}
-
-fn read_buffer_range<T: Pod>(
+pub(super) fn read_buffer_range<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &wgpu::Buffer,

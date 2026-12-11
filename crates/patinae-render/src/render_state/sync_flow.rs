@@ -1784,48 +1784,47 @@ fn instance_test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
 #[cfg(test)]
 fn drawn_mesh_parts(
     state: &RenderState,
-) -> impl Iterator<Item = crate::representations::surface::SurfaceExportPart<'_>> {
-    use crate::representations::surface::SurfaceRep;
+) -> impl Iterator<Item = (&wgpu::Buffer, &wgpu::Buffer, u32)> {
+    use crate::representations::mesh::MeshDraw;
 
     state
         .scene
         .draw_order
         .iter()
         .filter(|key| key.1 == RepKind::Mesh)
-        .flat_map(|key| {
-            state.scene.reps[key]
-                .rep
-                .as_any()
-                .downcast_ref::<SurfaceRep>()
-                .unwrap()
-                .export_parts(&state.ctx, &state.geometry.triangle_expand)
+        .flat_map(|key| state.scene.reps[key].rep.mesh_parts())
+        .map(|part| {
+            let MeshDraw::Indirect { buffer, capacity } = part.draw else {
+                panic!("mesh edges must use indirect draws");
+            };
+            (part.vertices, buffer, capacity)
         })
 }
 
 #[cfg(test)]
 fn capture_mesh_in_edge_order(state: &mut RenderState) -> Vec<u8> {
-    use super::geometry_export_flow::{read_buffer_prefix, read_surface_vertex_count};
+    use super::geometry_export_flow::{read_buffer_range, read_indirect_count};
     use crate::representations::mesh::StdVertex;
 
     let (device, queue) = (&state.ctx.device, &state.ctx.queue);
-    for part in drawn_mesh_parts(state) {
-        let n =
-            read_surface_vertex_count(device, queue, part.indirect_buf, part.max_vertices).unwrap();
+    for (vertices, indirect, capacity) in drawn_mesh_parts(state) {
+        let n = read_indirect_count(device, queue, indirect, capacity).unwrap();
         assert_eq!(n % 2, 0, "LineList requires complete edges");
         if n == 0 {
             continue;
         }
-        let mut edges = read_buffer_prefix::<[StdVertex; 2]>(
+        let mut edges = read_buffer_range::<[StdVertex; 2]>(
             device,
             queue,
-            &part.vertex_buf,
+            vertices,
+            0,
             n as usize / 2,
             "mesh parity edges",
         )
         .unwrap();
         // Sort whole directed edges by their bits, preserving both vertices and all attributes.
         edges.sort_unstable_by(|a, b| bytemuck::bytes_of(a).cmp(bytemuck::bytes_of(b)));
-        queue.write_buffer(&part.vertex_buf, 0, bytemuck::cast_slice(&edges));
+        queue.write_buffer(vertices, 0, bytemuck::cast_slice(&edges));
     }
     crate::capture::capture_synced_rgba(state).unwrap()
 }
@@ -1856,9 +1855,9 @@ fn gpu_nearest_opaque_mesh_edge_wins_in_both_orders() {
     capture_rgba(&mut state, 64, 64, &frame, &input).unwrap();
     let (vertices, draw_args) = {
         let mut parts = drawn_mesh_parts(&state);
-        let part = parts.next().unwrap();
+        let (vertices, indirect, _) = parts.next().unwrap();
         assert!(parts.next().is_none());
-        (part.vertex_buf.into_owned(), part.indirect_buf.clone())
+        (vertices.clone(), indirect.clone())
     };
     let edge = |z, owner| {
         [-2.0, 2.0].map(|x| StdVertex {

@@ -32,17 +32,16 @@ mod constants;
 mod geometry;
 pub mod mc_tables;
 mod tiled_build;
-use crate::compute::triangle_expand::{TriangleBuffers, TriangleExpand};
-use geometry::{TileGeometry, TileRange};
+use crate::representations::mesh::{MeshParts, MeshTopology, StdVertex};
+use geometry::{PackedSurface, TileGeometry, TileRange};
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Pod;
 use patinae_settings::{ResolvedSettings, SurfaceMode as SettingSurfaceMode};
 use wgpu::util::DeviceExt;
 
 use crate::compute::surface_density::{
     DensityParams, SurfaceAccelParams, SurfaceDensityCompute, SurfaceDensityInputs,
 };
-use crate::compute::surface_index::PackedSurface;
 use crate::compute::surface_mc::{
     create_counter_buffer, create_vertex_buffer, McParams, SurfaceMcInputs,
 };
@@ -79,31 +78,20 @@ impl SurfaceMode {
             SurfaceMode::Mesh => RepKind::Mesh,
         }
     }
-    fn emit_lines(self) -> u32 {
+    fn topology(self) -> MeshTopology {
         match self {
-            SurfaceMode::Surface => 0,
-            SurfaceMode::Mesh => 1,
+            SurfaceMode::Surface => MeshTopology::Triangles,
+            SurfaceMode::Mesh => MeshTopology::Lines,
         }
+    }
+
+    fn emit_lines(self) -> u32 {
+        u32::from(self.topology() == MeshTopology::Lines)
     }
 
     fn casts_shadow(self, is_opaque: bool) -> bool {
         self == SurfaceMode::Surface && is_opaque
     }
-}
-
-/// 24-byte vertex emitted by the marching-cubes pass. Mirrors
-/// `representations::mesh::StdVertex`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SurfaceVertex {
-    pub position: [f32; 3],
-    pub normal_oct: u32,
-    pub group_id: u32,
-    pub flags: u32,
-}
-
-impl SurfaceVertex {
-    pub const SIZE: u64 = std::mem::size_of::<Self>() as u64;
 }
 
 const MAX_DIM: u32 = 192;
@@ -194,12 +182,6 @@ impl SurfaceComputeScratch {
             );
         }
     }
-}
-
-pub(crate) struct SurfaceExportPart<'a> {
-    pub(crate) vertex_buf: std::borrow::Cow<'a, wgpu::Buffer>,
-    pub(crate) indirect_buf: &'a wgpu::Buffer,
-    pub(crate) max_vertices: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -295,29 +277,6 @@ impl SurfaceRep {
                     resource: self.render_params_buffer.as_entire_binding(),
                 }],
             }));
-    }
-
-    pub(crate) fn geometry_parts(
-        &self,
-    ) -> impl Iterator<Item = (TriangleBuffers<'_>, &wgpu::Buffer)> {
-        self.parts.iter().flat_map(|part| {
-            part.chunks
-                .iter()
-                .map(|chunk| (chunk.buffers(&part.batches), &chunk.draw.indirect_buf))
-        })
-    }
-
-    pub(crate) fn export_parts<'a>(
-        &'a self,
-        ctx: &'a crate::RenderContext,
-        expand: &'a TriangleExpand,
-    ) -> impl Iterator<Item = SurfaceExportPart<'a>> {
-        self.geometry_parts()
-            .map(move |(buffers, indirect)| SurfaceExportPart {
-                vertex_buf: buffers.surface_corners(ctx, expand),
-                indirect_buf: indirect,
-                max_vertices: buffers.corners,
-            })
     }
 }
 
@@ -1215,6 +1174,15 @@ fn build_compute_scratch(
 }
 
 impl Representation for SurfaceRep {
+    fn mesh_parts(&self) -> MeshParts<'_> {
+        let topology = self.mode.topology();
+        Box::new(self.parts.iter().flat_map(move |part| {
+            part.chunks
+                .iter()
+                .map(move |chunk| chunk.buffers(&part.batches, topology))
+        }))
+    }
+
     fn kind(&self) -> RepKind {
         self.mode.rep_kind()
     }
@@ -1389,7 +1357,7 @@ impl Representation for SurfaceRep {
                         .get(tile_index)
                         .and_then(|chunk| chunk.draw.geometry.flat())
                         .is_none_or(|buffer| {
-                            buffer.size() < u64::from(max_vertices) * SurfaceVertex::SIZE
+                            buffer.size() < u64::from(max_vertices) * StdVertex::SIZE
                         });
                 let alloc = DrawAllocArgs {
                     max_vertices: if slot_emission { 0 } else { max_vertices },
@@ -1677,7 +1645,7 @@ fn surface_estimate(
                     tile.emit_core_min,
                     tile.emit_core_max,
                 ))
-                .saturating_mul(SurfaceVertex::SIZE);
+                .saturating_mul(StdVertex::SIZE);
                 let chunk_bytes = vertex_bytes.saturating_add(20).saturating_add(16);
                 capacity_bytes = capacity_bytes.saturating_add(chunk_bytes);
                 field_dims = SurfaceFields::extend_dims(field_dims, tile.dims);
@@ -1826,6 +1794,7 @@ fn assert_closed_mesh(vertices: &[[f32; 3]], tolerance: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
 
     fn map_gpu_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2220,9 +2189,9 @@ mod tests {
                     &device,
                     &queue,
                     &vertices,
-                    u64::from(count) * SurfaceVertex::SIZE,
+                    u64::from(count) * StdVertex::SIZE,
                 );
-                let gpu: Vec<SurfaceVertex> = bytes
+                let gpu: Vec<StdVertex> = bytes
                     .as_chunks::<24>()
                     .0
                     .iter()
@@ -2351,11 +2320,15 @@ mod tests {
                                 &device,
                                 &queue,
                                 &verts,
-                                u64::from(emitted) * SurfaceVertex::SIZE,
+                                u64::from(emitted) * StdVertex::SIZE,
                             );
-                            points.extend(bytes.as_chunks::<24>().0.iter().map(|b| {
-                                bytemuck::pod_read_unaligned::<SurfaceVertex>(b).position
-                            }));
+                            points.extend(
+                                bytes
+                                    .as_chunks::<24>()
+                                    .0
+                                    .iter()
+                                    .map(|b| bytemuck::pod_read_unaligned::<StdVertex>(b).position),
+                            );
                         }
                         assert_eq!(points.len(), reference.len());
                         assert_closed_mesh(&points, voxel * 1e-4);

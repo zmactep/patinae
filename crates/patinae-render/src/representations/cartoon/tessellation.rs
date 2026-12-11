@@ -1364,10 +1364,18 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
         let staging = readback_buffer(&ctx.device, "cartoon corner comparison", total as usize * 6);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         if indexed {
+            use crate::representations::mesh::{CornerOwners, IndexWindow};
+            let window = IndexWindow {
+                buffer: &indices,
+                first_index: 0,
+                first_vertex: 0,
+                vertex_count: (vertices.size() / StdVertex::SIZE) as u32,
+                owners: CornerOwners::PerCorner,
+            };
             // Cross run and CPU-suffix boundaries in the range export.
             for first in (0..total).step_by(93) {
                 let count = (total - first).min(93);
-                let part = expand.expand_range(&ctx, &vertices, &indices, first, count);
+                let part = expand.expand(&ctx, &vertices, window, first, count);
                 encoder.copy_buffer_to_buffer(
                     &part,
                     0,

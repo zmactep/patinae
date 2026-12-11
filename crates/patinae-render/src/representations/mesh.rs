@@ -9,6 +9,52 @@
 
 use bytemuck::{Pod, Zeroable};
 
+/// One logical mesh in draw order, even when several share a GPU draw.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshPart<'a> {
+    pub topology: MeshTopology,
+    pub vertices: &'a wgpu::Buffer,
+    pub draw: MeshDraw<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshTopology {
+    Triangles,
+    Lines,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MeshDraw<'a> {
+    Direct {
+        count: u32,
+        indexing: Option<IndexWindow<'a>>,
+    },
+    Indirect {
+        buffer: &'a wgpu::Buffer,
+        capacity: u32,
+    },
+}
+
+/// Absolute triangle indices into the resident vertex buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexWindow<'a> {
+    pub buffer: &'a wgpu::Buffer,
+    pub first_index: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub owners: CornerOwners,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CornerOwners {
+    PerCorner,
+    /// Only the first corner carries the triangle's group and flags.
+    Provoking,
+}
+
+/// Only requested by snapshot and offline export, never in the frame loop.
+pub(crate) type MeshParts<'a> = Box<dyn Iterator<Item = MeshPart<'a>> + 'a>;
+
 /// 24-byte standard mesh vertex. `normal_oct` packs an
 /// octahedral-encoded unit normal (16 bits per component); `flags` is reserved
 /// for cap / sheet-arrow style toggles.

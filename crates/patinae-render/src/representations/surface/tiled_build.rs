@@ -4,17 +4,15 @@
 use wgpu::util::DeviceExt;
 
 use super::{
-    build_compute_scratch, create_vertex_buffer, PendingDispatch, SurfaceFields, SurfacePart,
-    SurfaceRep, TileGeometry,
+    build_compute_scratch, create_vertex_buffer, PackedSurface, PendingDispatch, SurfaceFields,
+    SurfacePart, SurfaceRep, TileGeometry, TileRange,
 };
+use crate::compute::triangle_expand::StorageWindow;
 use crate::compute::{read_words, readback_buffer};
 use crate::representations::{mesh::StdVertex, BuildCtx};
 
-/// Number of reusable logical-size staging slots used by slot emission.
-///
-/// Parts with at most this many tiles keep the regular path, because one batch would not
-/// reduce the transient allocation. Each slot holds vertices and indices, and all slots share
-/// one tile of marching-cubes scratch. There is one blocking count readback per batch.
+/// Budget in full flat tiles and the threshold for using slot emission.
+/// The actual number of indexed slots also accounts for shared scratch.
 const EXACT_SLOT_COUNT: usize = 8;
 
 /// Minimum atom count of the object for exact-size buffers.
@@ -60,19 +58,6 @@ fn indexed_staging_fits_flat_budget_at_tile_limits() {
 struct IndexedSlot {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
-}
-
-/// Creates the exact flat buffer for `corners` vertices.
-fn exact_flat_buffer(device: &wgpu::Device, corners: u32) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("patinae.surface.exact_flat"),
-        size: u64::from(corners.max(1)) * StdVertex::SIZE,
-        usage: wgpu::BufferUsages::VERTEX
-            | wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    })
 }
 
 /// Emits the pending tiles of `part` through reusable staging slots into exact buffers.
@@ -196,61 +181,8 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
         }
         // The readback already provides both exact sizes. Copy each slot once into
         // its final batch and retire it before the next group is emitted.
-        if finish_batch(
-            part,
-            device,
-            &mut encoder,
-            &ctx.pipelines.surface_index_compute,
-            batch,
-            &counts,
-            &slots,
-        ) {
-            continue;
-        }
-
-        for (slot, (index, prep)) in batch.iter().enumerate() {
-            let corners = counts[slot * 2];
-            let unique = counts[slot * 2 + 1];
-            assert!(unique <= corners);
-            assert!(
-                corners <= prep.mc_params.max_vertices && corners.is_multiple_of(3),
-                "emitted count must be whole triangles within the logical limit"
-            );
-            if corners == 0 {
-                continue;
-            }
-            let compact = exact_flat_buffer(device, unique);
-            let indices = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("patinae.surface.tile.indices"),
-                size: u64::from(corners.max(1)) * 4,
-                usage: wgpu::BufferUsages::INDEX
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            encoder.copy_buffer_to_buffer(
-                &slots[slot].vertices,
-                0,
-                &compact,
-                0,
-                u64::from(unique) * StdVertex::SIZE,
-            );
-            encoder.copy_buffer_to_buffer(
-                &slots[slot].indices,
-                0,
-                &indices,
-                0,
-                u64::from(corners) * 4,
-            );
-            let draw = &mut part.chunks[*index].draw;
-            draw.geometry = TileGeometry::Indexed(super::PackedSurface {
-                vertices: compact,
-                indices,
-                index_count: corners,
-            });
-            draw.max_vertices = corners;
-        }
+        let sizes = counts[..batch.len() * 2].as_chunks::<2>().0;
+        pack_tiles(part, ctx, &mut encoder, batch, sizes, &slots);
     }
     queue.submit([encoder.finish()]);
     // Submitted copies keep their sources alive; release the slots before any reallocation.
@@ -337,98 +269,138 @@ fn slot_emission_requires_enabled_triangles_large_objects_and_many_tiles() {
     ));
 }
 
-fn finish_batch(
+/// Pack each tile once, splitting draws only at device limits. Empty tiles
+/// keep their zero-capacity placeholder and do not claim a draw.
+fn pack_tiles(
     part: &mut SurfacePart,
-    device: &wgpu::Device,
+    ctx: &BuildCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
-    indexer: &crate::compute::surface_index::SurfaceIndexCompute,
     batch: &[(usize, PendingDispatch)],
-    counts: &[u32],
+    sizes: &[[u32; 2]],
     slots: &[IndexedSlot],
-) -> bool {
-    use crate::compute::surface_index::PackedSurface;
+) {
+    for ((_, prep), &[corners, unique]) in batch.iter().zip(sizes) {
+        assert!(corners <= prep.mc_params.max_vertices && corners.is_multiple_of(3));
+        assert!(unique <= corners && (unique == 0) == (corners == 0));
+    }
+    let device = ctx.device;
     let limits = device.limits();
-    let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
-    let stride = StdVertex::SIZE;
-    let vertex_alignment = alignment / alignment.min(8);
-    let mut vertices = 0u64;
-    let mut corners = 0u64;
-    let mut ranges = Vec::with_capacity(batch.len());
-    for (slot, (_, prep)) in batch.iter().enumerate() {
-        let n = counts[slot * 2];
-        let unique = counts[slot * 2 + 1];
-        assert!(n <= prep.mc_params.max_vertices && n.is_multiple_of(3) && unique <= n);
-        vertices = vertices.next_multiple_of(vertex_alignment);
-        if vertices + u64::from(unique) > u64::from(u32::MAX)
-            || corners + u64::from(n) > u64::from(u32::MAX)
-            || (corners * 4) % alignment + u64::from(n) * 4 > limits.max_storage_buffer_binding_size
-        {
-            return false;
+    let mut start = 0;
+    while start < batch.len() {
+        let layout = BatchLayout::prefix(&sizes[start..], &limits);
+        let end = start + layout.tiles;
+        if layout.corners > 0 {
+            let packed = PackedSurface::new(device, layout.vertices, layout.corners);
+            let mut vertex = 0;
+            let mut index = 0;
+            for slot in start..end {
+                let [corners, vertices] = sizes[slot];
+                if corners == 0 {
+                    continue;
+                }
+                let range = TileRange {
+                    vertex,
+                    vertices,
+                    index,
+                    batch: part.batches.len(),
+                };
+                ctx.pipelines.surface_index_compute.rebase_tile(
+                    device,
+                    encoder,
+                    &slots[slot].indices,
+                    vertex,
+                    corners,
+                );
+                slots[slot].copy_into(encoder, &packed, range, corners);
+                let draw = &mut part.chunks[batch[slot].0].draw;
+                draw.geometry = TileGeometry::Batch(range);
+                draw.max_vertices = corners;
+                vertex += vertices;
+                index += corners;
+            }
+            part.batches.push(packed);
         }
-        ranges.push(super::TileRange {
-            vertex: vertices as u32,
-            vertices: unique,
-            index: corners as u32,
-            batch: part.batches.len(),
-            first: corners == 0 && n > 0,
-        });
-        vertices += u64::from(unique);
-        corners += u64::from(n);
+        start = end;
     }
-    if corners == 0
-        || vertices * stride > limits.max_buffer_size
-        || corners * 4 > limits.max_buffer_size
-    {
-        return false;
+}
+
+impl IndexedSlot {
+    fn copy_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        packed: &PackedSurface,
+        range: TileRange,
+        corners: u32,
+    ) {
+        encoder.copy_buffer_to_buffer(
+            &self.indices,
+            0,
+            &packed.indices,
+            u64::from(range.index) * 4,
+            u64::from(corners) * 4,
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.vertices,
+            0,
+            &packed.vertices,
+            u64::from(range.vertex) * StdVertex::SIZE,
+            u64::from(range.vertices) * StdVertex::SIZE,
+        );
     }
-    let make = |label, size, usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: usage
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+}
+
+#[derive(Default)]
+struct BatchLayout {
+    tiles: usize,
+    vertices: u32,
+    corners: u32,
+}
+
+impl BatchLayout {
+    /// Longest contiguous draw whose individual tile windows can be bound for export.
+    /// A single tile always fits because its staging slot has already been bound.
+    fn prefix(sizes: &[[u32; 2]], limits: &wgpu::Limits) -> Self {
+        let mut layout = Self::default();
+        for &[corners, vertices] in sizes {
+            let fits = |first, count, stride| {
+                let window = StorageWindow::new(
+                    first,
+                    count,
+                    stride,
+                    limits.min_storage_buffer_offset_alignment,
+                );
+                window.size <= limits.max_storage_buffer_binding_size
+                    && first
+                        .checked_add(count)
+                        .is_some_and(|end| u64::from(end) * stride <= limits.max_buffer_size)
+            };
+            if !fits(layout.vertices, vertices, StdVertex::SIZE)
+                || !fits(layout.corners, corners, 4)
+            {
+                break;
+            }
+            layout.tiles += 1;
+            layout.vertices += vertices;
+            layout.corners += corners;
+        }
+        assert!(layout.tiles > 0, "an emitted tile must fit one draw");
+        layout
+    }
+}
+
+#[test]
+fn batches_split_at_buffer_and_typed_binding_limits_without_padding() {
+    let mut limits = wgpu::Limits {
+        min_storage_buffer_offset_alignment: 256,
+        max_storage_buffer_binding_size: 32 * StdVertex::SIZE,
+        max_buffer_size: 64 * StdVertex::SIZE,
+        ..Default::default()
     };
-    let packed = PackedSurface {
-        vertices: make(
-            "surface.batch.vertices",
-            vertices * stride,
-            wgpu::BufferUsages::VERTEX,
-        ),
-        indices: make(
-            "surface.batch.indices",
-            corners * 4,
-            wgpu::BufferUsages::INDEX,
-        ),
-        index_count: corners as u32,
-    };
-    for (slot, ((tile, _), range)) in batch.iter().zip(ranges).enumerate() {
-        let n = counts[slot * 2];
-        if n > 0 {
-            indexer.rebase_tile(device, encoder, &slots[slot].indices, range.vertex, n);
-            encoder.copy_buffer_to_buffer(
-                &slots[slot].indices,
-                0,
-                &packed.indices,
-                u64::from(range.index) * 4,
-                u64::from(n) * 4,
-            );
-            encoder.copy_buffer_to_buffer(
-                &slots[slot].vertices,
-                0,
-                &packed.vertices,
-                u64::from(range.vertex) * stride,
-                u64::from(range.vertices) * stride,
-            );
-        }
-        if n != 0 {
-            part.chunks[*tile].draw.geometry = TileGeometry::Batch(range);
-        }
-        part.chunks[*tile].draw.max_vertices = n;
-    }
-    part.batches.push(packed);
-    true
+    let sizes = [[0, 0], [3, 1], [6, 5], [33, 32], [33, 32]];
+    let first = BatchLayout::prefix(&sizes, &limits);
+    assert_eq!((first.tiles, first.vertices, first.corners), (3, 6, 9));
+    assert_eq!(BatchLayout::prefix(&sizes[first.tiles..], &limits).tiles, 2);
+    limits.max_buffer_size -= 1;
+    assert_eq!(BatchLayout::prefix(&sizes[first.tiles..], &limits).tiles, 1);
+    assert_eq!(BatchLayout::prefix(&[[0, 0]; 3], &limits).corners, 0);
 }

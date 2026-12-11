@@ -95,6 +95,11 @@ pub trait Representation: std::any::Any {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// Borrow the resident standard-vertex geometry in logical draw order.
+    fn mesh_parts(&self) -> mesh::MeshParts<'_> {
+        Box::new(std::iter::empty())
+    }
+
     // Scene sync and per-representation ownership.
     /// CPU-side rebuild + per-rep buffer prep. Most reps record a compute
     /// dispatch in [`Self::record_compute_build`] and do little here.

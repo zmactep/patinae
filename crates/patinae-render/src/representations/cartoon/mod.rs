@@ -60,7 +60,9 @@ use crate::representations::cartoon::tessellation::{
     from_resolved_settings, process_segment, segments_from_backbone_atoms, BackboneSegment,
     GeomSettings, PipelineOutput, PipelineSettings, RunDescriptor,
 };
-use crate::representations::mesh::StdVertex;
+use crate::representations::mesh::{
+    CornerOwners, IndexWindow, MeshDraw, MeshPart, MeshParts, MeshTopology, StdVertex,
+};
 use crate::representations::{BuildCtx, Representation};
 use patinae_mol::DirtyFlags;
 
@@ -343,44 +345,21 @@ impl CartoonRep {
         }
     }
 
-    pub(crate) fn artifact_triangles(
-        &self,
-    ) -> Option<crate::compute::triangle_expand::TriangleBuffers<'_>> {
-        use crate::compute::triangle_expand::{IndexWindow, TriangleBuffers};
+    fn mesh_part(&self) -> Option<MeshPart<'_>> {
         let r = self.resources.as_ref()?;
-        (self.vertex_count > 0).then(|| TriangleBuffers {
+        (self.vertex_count > 0).then(|| MeshPart {
+            topology: MeshTopology::Triangles,
             vertices: &r.vertex_buf,
-            indexing: r.indexed.then(|| IndexWindow {
-                buffer: &r.index_buf,
-                first_index: 0,
-                first_vertex: 0,
-                vertex_count: (r.vertex_buf.size() / StdVertex::SIZE) as u32,
-            }),
-            corners: self.vertex_count,
-        })
-    }
-
-    pub(crate) fn export_parts<'a>(
-        &'a self,
-        ctx: &'a crate::RenderContext,
-        compute: &'a crate::compute::triangle_expand::TriangleExpand,
-        max_corners: u32,
-    ) -> impl Iterator<Item = (wgpu::Buffer, u32)> + 'a {
-        let binding_capacity = cartoon_storage_buffer_limit(ctx.device.limits()) / StdVertex::SIZE;
-        let chunk = u64::from(max_corners).min(binding_capacity) as u32 / 3 * 3;
-        self.resources.iter().flat_map(move |r| {
-            let step = if r.indexed { chunk } else { self.vertex_count };
-            (0..self.vertex_count)
-                .step_by(step.max(1) as usize)
-                .map(move |first| {
-                    let count = step.min(self.vertex_count - first);
-                    let buffer = if r.indexed {
-                        compute.expand_range(ctx, &r.vertex_buf, &r.index_buf, first, count)
-                    } else {
-                        r.vertex_buf.clone()
-                    };
-                    (buffer, count)
-                })
+            draw: MeshDraw::Direct {
+                count: self.vertex_count,
+                indexing: r.indexed.then(|| IndexWindow {
+                    buffer: &r.index_buf,
+                    first_index: 0,
+                    first_vertex: 0,
+                    vertex_count: (r.vertex_buf.size() / StdVertex::SIZE) as u32,
+                    owners: CornerOwners::PerCorner,
+                }),
+            },
         })
     }
 }
@@ -787,6 +766,10 @@ struct PosFlagsRecord {
 const _: () = assert!(std::mem::size_of::<PosFlagsRecord>() == 16);
 
 impl Representation for CartoonRep {
+    fn mesh_parts(&self) -> MeshParts<'_> {
+        Box::new(self.mesh_part().into_iter())
+    }
+
     fn kind(&self) -> RepKind {
         self.mode.rep_kind()
     }

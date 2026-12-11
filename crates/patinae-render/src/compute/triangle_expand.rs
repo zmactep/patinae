@@ -1,6 +1,8 @@
 //! Expand indexed triangles for consumers of the flat StdVertex format.
 
+use crate::representations::mesh::{CornerOwners, IndexWindow, StdVertex};
 use crate::shader_source;
+use wgpu::util::DeviceExt;
 
 const WORKGROUP: u32 = 64;
 
@@ -10,56 +12,71 @@ pub(crate) struct TriangleExpand {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct ExpandParams {
-    pub first: u32,
-    pub vertex_base: u32,
-    pub face_owners: u32,
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ExpandParams {
+    first: u32,
+    vertex_base: u32,
+    face_owners: u32,
     padding: u32,
 }
 
-impl ExpandParams {
-    pub(crate) fn for_surface(first: u32, vertex_base: u32) -> Self {
+/// Start a typed storage binding on both a device boundary and a whole
+/// element. The shader subtracts the binding's element base from absolute IDs.
+#[derive(Clone, Copy)]
+pub(crate) struct StorageWindow {
+    base: u32,
+    offset: u64,
+    pub(crate) size: u64,
+}
+
+impl StorageWindow {
+    pub(crate) fn new(first: u32, count: u32, stride: u64, alignment: u32) -> Self {
+        // Device alignment is a power of two. Only the power-of-two part of
+        // the stride contributes to the common factor (8 for StdVertex).
+        let step = (alignment >> stride.trailing_zeros()).max(1);
+        let base = first / step * step;
         Self {
-            first,
-            vertex_base,
-            face_owners: 1,
-            padding: 0,
+            base,
+            offset: u64::from(base) * stride,
+            size: (u64::from(first - base) + u64::from(count)) * stride,
+        }
+    }
+
+    fn bind(self, buffer: &wgpu::Buffer) -> wgpu::BufferBinding<'_> {
+        wgpu::BufferBinding {
+            buffer,
+            offset: self.offset,
+            size: wgpu::BufferSize::new(self.size),
         }
     }
 }
 
 impl TriangleExpand {
-    /// Expands a triangle-list range for consumers of the flat geometry format.
-    pub(crate) fn expand_range(
+    /// Expand a whole-triangle subrange relative to this mesh part.
+    pub(crate) fn expand(
         &self,
         ctx: &crate::RenderContext,
         vertices: &wgpu::Buffer,
-        indices: &wgpu::Buffer,
+        window: IndexWindow<'_>,
         first: u32,
         count: u32,
     ) -> wgpu::Buffer {
-        self.expand_bound_range(
-            ctx,
-            vertices.as_entire_buffer_binding(),
-            indices.as_entire_buffer_binding(),
-            ExpandParams {
-                first,
-                ..Default::default()
-            },
-            count,
-        )
-    }
-
-    pub(crate) fn expand_bound_range(
-        &self,
-        ctx: &crate::RenderContext,
-        vertices: wgpu::BufferBinding<'_>,
-        indices: wgpu::BufferBinding<'_>,
-        parameters: ExpandParams,
-        count: u32,
-    ) -> wgpu::Buffer {
-        use wgpu::util::DeviceExt;
+        debug_assert!(first.is_multiple_of(3) && count.is_multiple_of(3) && count > 0);
+        let alignment = ctx.device.limits().min_storage_buffer_offset_alignment;
+        let vertex_range = StorageWindow::new(
+            window.first_vertex,
+            window.vertex_count,
+            StdVertex::SIZE,
+            alignment,
+        );
+        let first_index = window.first_index + first;
+        let index_range = StorageWindow::new(first_index, count, 4, alignment);
+        let parameters = ExpandParams {
+            first: first_index - index_range.base,
+            vertex_base: vertex_range.base,
+            face_owners: u32::from(matches!(window.owners, CornerOwners::Provoking)),
+            padding: 0,
+        };
         let device = &ctx.device;
         let pipeline = self.pipeline.get_or_init(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -79,7 +96,7 @@ impl TriangleExpand {
         });
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("patinae.triangle.export_corners"),
-            size: u64::from(count) * crate::representations::mesh::StdVertex::SIZE,
+            size: u64::from(count) * StdVertex::SIZE,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_SRC
@@ -92,8 +109,8 @@ impl TriangleExpand {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let buffers = [
-            vertices,
-            indices,
+            vertex_range.bind(vertices),
+            index_range.bind(window.buffer),
             output.as_entire_buffer_binding(),
             offset.as_entire_buffer_binding(),
         ];
@@ -118,52 +135,69 @@ impl TriangleExpand {
     }
 }
 
-/// A draw's vertex data and its optional window of absolute corner indices.
-#[derive(Clone, Copy)]
-pub(crate) struct TriangleBuffers<'a> {
-    pub vertices: &'a wgpu::Buffer,
-    pub indexing: Option<IndexWindow<'a>>,
-    pub corners: u32,
+#[test]
+fn typed_storage_windows_cover_the_prefix_and_end_at_the_last_element() {
+    for alignment in [1, 4, 16, 32, 256] {
+        for stride in [4, StdVertex::SIZE] {
+            for first in [0, 1, 13, 31, 32, 33, 63, 64, 65, u32::MAX - 3] {
+                let w = StorageWindow::new(first, 3, stride, alignment);
+                assert!(w.offset.is_multiple_of(u64::from(alignment)));
+                assert_eq!(w.offset, u64::from(w.base) * stride);
+                assert!(w.base <= first);
+                assert_eq!(w.offset + w.size, u64::from(first + 3) * stride);
+                assert!(!(w.offset + stride..=u64::from(first) * stride)
+                    .step_by(stride as usize)
+                    .any(|byte| byte.is_multiple_of(u64::from(alignment))));
+            }
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct IndexWindow<'a> {
-    pub buffer: &'a wgpu::Buffer,
-    pub first_index: u32,
-    pub first_vertex: u32,
-    pub vertex_count: u32,
-}
-
-impl<'a> TriangleBuffers<'a> {
-    pub fn surface_corners(
-        self,
-        ctx: &crate::RenderContext,
-        expand: &TriangleExpand,
-    ) -> std::borrow::Cow<'a, wgpu::Buffer> {
-        let Some(range) = self.indexing else {
-            return std::borrow::Cow::Borrowed(self.vertices);
+#[test]
+#[ignore = "requires a GPU; checks typed prefixes and triangle ownership"]
+fn gpu_expand_unaligned_subrange_preserves_corner_bits() {
+    use crate::compute::{read_words, readback_buffer};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let ctx =
+        crate::RenderContext::new(device.into(), queue.into(), wgpu::TextureFormat::Rgba8Unorm);
+    let upload = |words: &[u32]| {
+        ctx.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(words),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+    };
+    let raw: Vec<[u32; 6]> = (0..38)
+        .map(|i| [1, 2, i, 4 + i, 100 + i, 200 + i])
+        .collect();
+    let vertices = upload(bytemuck::cast_slice(&raw));
+    let mut indices = vec![0; 69];
+    indices.extend([37, 35, 36]);
+    let buffer = upload(&indices);
+    let expand = TriangleExpand::default();
+    for owners in [CornerOwners::PerCorner, CornerOwners::Provoking] {
+        let window = IndexWindow {
+            buffer: &buffer,
+            first_index: 66,
+            first_vertex: 35,
+            vertex_count: 3,
+            owners,
         };
-        let stride = crate::representations::mesh::StdVertex::SIZE;
-        let byte_index = u64::from(range.first_index) * 4;
-        let alignment = u64::from(ctx.device.limits().min_storage_buffer_offset_alignment);
-        let offset = byte_index / alignment * alignment;
-        let prefix = (byte_index - offset) / 4;
-        let vertices = wgpu::BufferBinding {
-            buffer: self.vertices,
-            offset: u64::from(range.first_vertex) * stride,
-            size: wgpu::BufferSize::new(u64::from(range.vertex_count) * stride),
-        };
-        let indices = wgpu::BufferBinding {
-            buffer: range.buffer,
-            offset,
-            size: wgpu::BufferSize::new((prefix + u64::from(self.corners)) * 4),
-        };
-        std::borrow::Cow::Owned(expand.expand_bound_range(
-            ctx,
-            vertices,
-            indices,
-            ExpandParams::for_surface(prefix as u32, range.first_vertex),
-            self.corners,
-        ))
+        let result = expand.expand(&ctx, &vertices, window, 3, 3);
+        let staging = readback_buffer(&ctx.device, "unaligned corners", 18);
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, result.size());
+        ctx.queue.submit([encoder.finish()]);
+        let actual = read_words(&ctx.device, &staging).unwrap();
+        let mut expected = [raw[37], raw[35], raw[36]];
+        if matches!(owners, CornerOwners::Provoking) {
+            for corner in &mut expected[1..] {
+                corner[4..].copy_from_slice(&raw[37][4..]);
+            }
+        }
+        assert_eq!(actual.as_slice(), bytemuck::cast_slice::<_, u32>(&expected));
     }
 }

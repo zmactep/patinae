@@ -19,12 +19,10 @@ use crate::render_artifacts::{
     RenderArtifactRep, RenderArtifactSnapshot, RENDER_ARTIFACT_LAYOUT_VERSION,
 };
 use crate::render_input::{ColorLutEntry, RenderInput};
-use crate::representations::cartoon::CartoonRep;
 use crate::representations::line::LineRep;
-use crate::representations::mesh::StdVertex;
+use crate::representations::mesh::{MeshDraw, MeshPart, MeshTopology, StdVertex};
 use crate::representations::sphere::{SphereInstance, SphereRep};
 use crate::representations::stick::{StickInstance, StickRep};
-use crate::representations::surface::SurfaceRep;
 use crate::scene_store::{AtomGpu, BondGpu, ObjectEntry};
 
 impl RenderState {
@@ -57,159 +55,64 @@ impl RenderState {
         self.prepare_visible_geometry(&mut encoder, frame);
         self.ctx.queue.submit([encoder.finish()]);
 
-        let mut buffers = Vec::new();
-        let mut reps = Vec::new();
-        let mut mesh_buffers = HashMap::new();
+        let mut sink = ArtifactSink::default();
         let object_metadata = object_metadata(input, self);
         let (scene_bounds_min, scene_bounds_max) = scene_bounds_min_max(self);
-        push_scene_store_buffers(self, &mut buffers);
+        push_scene_store_buffers(self, &mut sink.buffers);
 
         for &(object_id, rep_kind) in &self.scene.draw_order {
             let Some(entry) = self.scene.reps.get(&(object_id, rep_kind)) else {
                 continue;
             };
+            let metadata = object_metadata.get(&object_id).copied().unwrap_or_default();
             match rep_kind {
                 RepKind::Sphere => {
                     let Some(rep) = entry.rep.as_any().downcast_ref::<SphereRep>() else {
                         continue;
                     };
-                    push_instance_rep(
-                        InstanceArtifactSource {
-                            object_id,
-                            rep_kind,
-                            topology: RenderArtifactPrimitiveTopology::SphereInstances,
-                            geometry_role: RenderArtifactBufferRole::SphereInstances,
-                            stride: SphereInstance::SIZE,
-                            exported: rep.export_instances(),
-                            metadata: object_metadata.get(&object_id).copied().unwrap_or_default(),
-                        },
-                        InstanceArtifactSink {
-                            buffers: &mut buffers,
-                            reps: &mut reps,
-                        },
-                    );
+                    sink.push_instance(InstanceArtifactSource {
+                        object_id,
+                        rep_kind,
+                        topology: RenderArtifactPrimitiveTopology::SphereInstances,
+                        geometry_role: RenderArtifactBufferRole::SphereInstances,
+                        stride: SphereInstance::SIZE,
+                        exported: rep.export_instances(),
+                        metadata,
+                    });
                 }
                 RepKind::Stick => {
                     let Some(rep) = entry.rep.as_any().downcast_ref::<StickRep>() else {
                         continue;
                     };
-                    push_instance_rep(
-                        InstanceArtifactSource {
-                            object_id,
-                            rep_kind,
-                            topology: RenderArtifactPrimitiveTopology::CylinderInstances,
-                            geometry_role: RenderArtifactBufferRole::StickInstances,
-                            stride: StickInstance::SIZE,
-                            exported: rep.export_instances(),
-                            metadata: object_metadata.get(&object_id).copied().unwrap_or_default(),
-                        },
-                        InstanceArtifactSink {
-                            buffers: &mut buffers,
-                            reps: &mut reps,
-                        },
-                    );
+                    sink.push_instance(InstanceArtifactSource {
+                        object_id,
+                        rep_kind,
+                        topology: RenderArtifactPrimitiveTopology::CylinderInstances,
+                        geometry_role: RenderArtifactBufferRole::StickInstances,
+                        stride: StickInstance::SIZE,
+                        exported: rep.export_instances(),
+                        metadata,
+                    });
                 }
                 RepKind::Line => {
                     let Some(rep) = entry.rep.as_any().downcast_ref::<LineRep>() else {
                         continue;
                     };
-                    push_instance_rep(
-                        InstanceArtifactSource {
-                            object_id,
-                            rep_kind,
-                            topology: RenderArtifactPrimitiveTopology::LineInstances,
-                            geometry_role: RenderArtifactBufferRole::LineInstances,
-                            stride: crate::representations::line::LineInstance::SIZE,
-                            exported: rep.export_instances(),
-                            metadata: object_metadata.get(&object_id).copied().unwrap_or_default(),
-                        },
-                        InstanceArtifactSink {
-                            buffers: &mut buffers,
-                            reps: &mut reps,
-                        },
-                    );
+                    sink.push_instance(InstanceArtifactSource {
+                        object_id,
+                        rep_kind,
+                        topology: RenderArtifactPrimitiveTopology::LineInstances,
+                        geometry_role: RenderArtifactBufferRole::LineInstances,
+                        stride: crate::representations::line::LineInstance::SIZE,
+                        exported: rep.export_instances(),
+                        metadata,
+                    });
                 }
-                RepKind::Cartoon | RepKind::Ribbon | RepKind::Surface | RepKind::Mesh => {
-                    let metadata = object_metadata.get(&object_id).copied().unwrap_or_default();
-                    let mut push =
-                        |mesh: crate::compute::triangle_expand::TriangleBuffers<'a>,
-                         indirect: Option<&'a wgpu::Buffer>| {
-                            let mut intern = |buffer, role, stride| {
-                                // Each tile borrows the same buffer field of its resident batch.
-                                let key = std::ptr::from_ref(buffer);
-                                *mesh_buffers.entry(key).or_insert_with(|| {
-                                    push_buffer(
-                                        &mut buffers,
-                                        role,
-                                        buffer,
-                                        stride,
-                                        buffer.size() / stride,
-                                    )
-                                })
-                            };
-                            let geometry_buffer_index = intern(
-                                mesh.vertices,
-                                RenderArtifactBufferRole::StdVertices,
-                                StdVertex::SIZE,
-                            );
-                            let indexing =
-                                mesh.indexing.map(|range| crate::RenderArtifactIndexRange {
-                                    index_buffer_index: intern(
-                                        range.buffer,
-                                        RenderArtifactBufferRole::TriangleIndices,
-                                        4,
-                                    ),
-                                    first_index: range.first_index,
-                                    first_vertex: range.first_vertex,
-                                    vertex_count: range.vertex_count,
-                                });
-                            let indirect_buffer_index = indirect.map(|buffer| {
-                                push_buffer(
-                                    &mut buffers,
-                                    RenderArtifactBufferRole::IndirectDraw,
-                                    buffer,
-                                    16,
-                                    1,
-                                )
-                            });
-                            reps.push(RenderArtifactRep {
-                                object_id,
-                                rep_kind,
-                                topology: if rep_kind == RepKind::Mesh {
-                                    RenderArtifactPrimitiveTopology::LineList
-                                } else {
-                                    RenderArtifactPrimitiveTopology::TriangleList
-                                },
-                                geometry_buffer_index,
-                                indexing,
-                                count_buffer_index: None,
-                                indirect_buffer_index,
-                                element_count: if indirect_buffer_index.is_some() {
-                                    0
-                                } else {
-                                    u64::from(mesh.corners)
-                                },
-                                max_element_count: u64::from(mesh.corners),
-                                atom_offset: metadata.atom_offset,
-                                atom_count: metadata.atom_count,
-                                material_rgba: metadata.material_rgba,
-                                transparency: metadata.transparency_for(rep_kind),
-                            });
-                        };
-                    if let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() {
-                        for (mesh, indirect) in rep.geometry_parts() {
-                            push(mesh, mesh.indexing.is_none().then_some(indirect));
-                        }
-                    } else if let Some(mesh) = entry
-                        .rep
-                        .as_any()
-                        .downcast_ref::<CartoonRep>()
-                        .and_then(CartoonRep::artifact_triangles)
-                    {
-                        push(mesh, None);
+                _ => {
+                    for part in entry.rep.mesh_parts() {
+                        sink.push_mesh(object_id, rep_kind, metadata, part);
                     }
                 }
-                _ => {}
             }
         }
 
@@ -219,8 +122,8 @@ impl RenderState {
             scene_bounds_min,
             scene_bounds_max,
             cull_pass_initialized: self.scene.cull_pass_initialized,
-            buffers,
-            reps,
+            buffers: sink.buffers,
+            reps: sink.reps,
         })
     }
 }
@@ -411,58 +314,133 @@ struct InstanceArtifactSource<'a> {
     metadata: ArtifactObjectMetadata,
 }
 
-struct InstanceArtifactSink<'a, 'b> {
-    buffers: &'b mut Vec<RenderArtifactBufferRef<'a>>,
-    reps: &'b mut Vec<RenderArtifactRep>,
+#[derive(Default)]
+struct ArtifactSink<'a> {
+    buffers: Vec<RenderArtifactBufferRef<'a>>,
+    reps: Vec<RenderArtifactRep>,
+    mesh_buffers: HashMap<*const wgpu::Buffer, usize>,
 }
 
-fn push_instance_rep<'a>(source: InstanceArtifactSource<'a>, sink: InstanceArtifactSink<'a, '_>) {
-    let Some((geometry, count, indirect, capacity)) = source.exported else {
-        return;
-    };
-    // Instance representations keep renderer-native instance formats. Plugins
-    // that need triangles must either understand the instance role or reject
-    // the representation instead of assuming `StdVertex` packing.
-    let geometry_index = push_buffer(
-        sink.buffers,
-        source.geometry_role,
-        geometry,
-        source.stride,
-        u64::from(capacity),
-    );
-    let count_buffer_index = count.map(|buffer| {
+impl<'a> ArtifactSink<'a> {
+    fn intern(
+        &mut self,
+        buffer: &'a wgpu::Buffer,
+        role: RenderArtifactBufferRole,
+        stride: u64,
+    ) -> usize {
+        // Each tile borrows the same buffer field of its resident batch for the entire snapshot.
+        *self
+            .mesh_buffers
+            .entry(std::ptr::from_ref(buffer))
+            .or_insert_with(|| {
+                push_buffer(
+                    &mut self.buffers,
+                    role,
+                    buffer,
+                    stride,
+                    buffer.size() / stride,
+                )
+            })
+    }
+
+    fn indirect(&mut self, buffer: &'a wgpu::Buffer) -> usize {
         push_buffer(
-            sink.buffers,
-            RenderArtifactBufferRole::InstanceCount,
-            buffer,
-            4,
-            1,
-        )
-    });
-    let indirect_buffer_index = indirect.map(|buffer| {
-        push_buffer(
-            sink.buffers,
+            &mut self.buffers,
             RenderArtifactBufferRole::IndirectDraw,
             buffer,
             16,
             1,
         )
-    });
-    sink.reps.push(RenderArtifactRep {
-        object_id: source.object_id,
-        rep_kind: source.rep_kind,
-        topology: source.topology,
-        geometry_buffer_index: geometry_index,
-        indexing: None,
-        count_buffer_index,
-        indirect_buffer_index,
-        element_count: 0,
-        max_element_count: u64::from(capacity),
-        atom_offset: source.metadata.atom_offset,
-        atom_count: source.metadata.atom_count,
-        material_rgba: source.metadata.material_rgba,
-        transparency: source.metadata.transparency_for(source.rep_kind),
-    });
+    }
+
+    fn push_mesh(
+        &mut self,
+        object_id: u32,
+        rep_kind: RepKind,
+        metadata: ArtifactObjectMetadata,
+        part: MeshPart<'a>,
+    ) {
+        let geometry_buffer_index = self.intern(
+            part.vertices,
+            RenderArtifactBufferRole::StdVertices,
+            StdVertex::SIZE,
+        );
+        let (element_count, capacity, indexing, indirect_buffer_index) = match part.draw {
+            MeshDraw::Direct { count, indexing } => (count, count, indexing, None),
+            MeshDraw::Indirect { buffer, capacity } => {
+                (0, capacity, None, Some(self.indirect(buffer)))
+            }
+        };
+        let indexing = indexing.map(|range| crate::RenderArtifactIndexRange {
+            index_buffer_index: self.intern(
+                range.buffer,
+                RenderArtifactBufferRole::TriangleIndices,
+                4,
+            ),
+            first_index: range.first_index,
+            first_vertex: range.first_vertex,
+            vertex_count: range.vertex_count,
+        });
+        self.reps.push(RenderArtifactRep {
+            object_id,
+            rep_kind,
+            topology: match part.topology {
+                MeshTopology::Lines => RenderArtifactPrimitiveTopology::LineList,
+                MeshTopology::Triangles => RenderArtifactPrimitiveTopology::TriangleList,
+            },
+            geometry_buffer_index,
+            indexing,
+            count_buffer_index: None,
+            indirect_buffer_index,
+            element_count: u64::from(element_count),
+            max_element_count: u64::from(capacity),
+            atom_offset: metadata.atom_offset,
+            atom_count: metadata.atom_count,
+            material_rgba: metadata.material_rgba,
+            transparency: metadata.transparency_for(rep_kind),
+        });
+    }
+
+    fn push_instance(&mut self, source: InstanceArtifactSource<'a>) {
+        let Some((geometry, count, indirect, capacity)) = source.exported else {
+            return;
+        };
+        // Instance representations keep renderer-native instance formats. Plugins
+        // that need triangles must either understand the instance role or reject
+        // the representation instead of assuming `StdVertex` packing.
+        let geometry_index = push_buffer(
+            &mut self.buffers,
+            source.geometry_role,
+            geometry,
+            source.stride,
+            u64::from(capacity),
+        );
+        let count_buffer_index = count.map(|buffer| {
+            push_buffer(
+                &mut self.buffers,
+                RenderArtifactBufferRole::InstanceCount,
+                buffer,
+                4,
+                1,
+            )
+        });
+        let indirect_buffer_index = indirect.map(|buffer| self.indirect(buffer));
+        self.reps.push(RenderArtifactRep {
+            object_id: source.object_id,
+            rep_kind: source.rep_kind,
+            topology: source.topology,
+            geometry_buffer_index: geometry_index,
+            indexing: None,
+            count_buffer_index,
+            indirect_buffer_index,
+            element_count: 0,
+            max_element_count: u64::from(capacity),
+            atom_offset: source.metadata.atom_offset,
+            atom_count: source.metadata.atom_count,
+            material_rgba: source.metadata.material_rgba,
+            transparency: source.metadata.transparency_for(source.rep_kind),
+        });
+    }
 }
 
 fn push_optional_buffer<'a>(
@@ -610,6 +588,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
 #[ignore = "requires Metal and builds an exact multi-tile surface"]
 fn gpu_indexed_surface_snapshot_tracks_rebuilds_and_opacity() {
     use super::sync_flow::instance_test_object;
+    use crate::representations::surface::SurfaceRep;
     use crate::{FrameUniforms, RenderConfig, RenderMemoryPolicy};
     use lin_alg::f32::Vec3;
     use patinae_mol::{Atom, Element, MoleculeBuilder, RepMask};
@@ -671,7 +650,12 @@ fn gpu_indexed_surface_snapshot_tracks_rebuilds_and_opacity() {
         let indices: Vec<_> = snapshot
             .reps
             .iter()
-            .filter_map(|r| r.indexing)
+            .filter_map(|rep| {
+                let range = rep.indexing?;
+                assert_eq!(rep.element_count, rep.max_element_count);
+                assert!(rep.indirect_buffer_index.is_none() && rep.count_buffer_index.is_none());
+                Some(range)
+            })
             .map(|range| {
                 assert!(range.vertex_count > 0);
                 let b = &snapshot.buffers[range.index_buffer_index];
