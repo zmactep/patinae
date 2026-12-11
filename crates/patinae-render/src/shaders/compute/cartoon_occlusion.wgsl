@@ -59,6 +59,14 @@ struct DrawIndirectArgs {
 // (total_vertices, chunk_verts, num_clusters, 0)
 @group(0) @binding(3) var<uniform> aabb_meta: vec4<u32>;
 
+@group(0) @binding(4) var<storage, read> aabb_indices: array<u32>;
+
+fn cluster_vertex(corner: u32) -> StdVertex {
+    var vertex = corner;
+    if aabb_meta.w != 0u { vertex = aabb_indices[corner]; }
+    return aabb_verts[vertex];
+}
+
 @compute @workgroup_size(64)
 fn build_cluster_aabbs(
     @builtin(workgroup_id) wgid: vec3<u32>,
@@ -76,11 +84,11 @@ fn build_cluster_aabbs(
         return;
     }
 
-    let v0 = aabb_verts[start_v];
+    let v0 = cluster_vertex(start_v);
     var bmin = vec3<f32>(v0.px, v0.py, v0.pz);
     var bmax = bmin;
     for (var vi = start_v + 1u; vi < end_v; vi = vi + 1u) {
-        let v = aabb_verts[vi];
+        let v = cluster_vertex(vi);
         let p = vec3<f32>(v.px, v.py, v.pz);
         bmin = min(bmin, p);
         bmax = max(bmax, p);

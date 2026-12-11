@@ -2412,7 +2412,7 @@ impl<'a> HostCommandRuntimeState<'a> {
                 .iter()
                 .map(|buffer| HostRenderArtifactBuffer {
                     role: map_render_artifact_buffer_role(buffer.role),
-                    buffer: buffer.buffer.clone(),
+                    buffer: buffer.buffer.as_ref().clone(),
                     size: buffer.size,
                     stride: buffer.stride,
                     element_count: buffer.element_count,

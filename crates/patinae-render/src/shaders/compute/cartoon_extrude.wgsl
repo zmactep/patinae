@@ -1,7 +1,7 @@
 // Run-aware cartoon extrusion.
 //
 // Run-based dispatch — each thread looks up its `RunDescriptor` via a
-// binary-search-like lookup on the `vertex_offset` table, then branches
+// binary search on the `vertex_offset` table, then branches
 // on `car_type` to apply per-CartoonType emission rules:
 //
 //   - Loop/Oval (`extrude_tube`): perimeter-quad strip + triangle-fan
@@ -35,10 +35,10 @@ const TWO_SIDED_FLAG: u32 = 1u << 0u;
 
 struct ExtrudeParams {
     n_runs: u32,
-    n_samples: u32,
-    n_atoms: u32,
+    corner_count: u32,
+    compact_backbone_count: u32,
     // Tube profile segment count. MUST equal the `geom.quality` used by
-    // `compute_run_vertex_layout` on the CPU side; otherwise the
+    // `PipelineOutput::append_run` on the CPU side; otherwise the
     // `local_vidx → (pair, k)` decode below drifts vs. the vertex-slot
     // allocation and the tube develops gaps.
     quality: u32,
@@ -51,14 +51,14 @@ struct ExtrudeParams {
     // Exact GPU-authored prefix. The same buffer may have CPU-authored
     // nucleotide vertices immediately after this range.
     backbone_vertex_count: u32,
-    _pad1: u32,
+    indexed: u32,
 };
 
 struct ExtrudePoint {
     position: vec3<f32>,
     atom_idx: u32,
     orientation: vec3<f32>,
-    _pad: u32,
+    tube_ring: u32,
 };
 
 struct RunDescriptor {
@@ -69,7 +69,7 @@ struct RunDescriptor {
     vertex_count: u32,
     body_end: u32,          // body sample count (within run); 0 if no arrow
     flags: u32,
-    _pad: u32,
+    compact_offset: u32,
 };
 
 // {{INCLUDE_STD_VERTEX}}
@@ -78,6 +78,8 @@ struct RunDescriptor {
 @group(0) @binding(1) var<storage, read> extrude_points: array<ExtrudePoint>;
 @group(0) @binding(2) var<storage, read> runs: array<RunDescriptor>;
 @group(0) @binding(3) var<storage, read_write> vertices: array<StdVertex>;
+
+@group(0) @binding(4) var<storage, read_write> indices: array<u32>;
 
 fn make_vertex(p: vec3<f32>, n: vec3<f32>, group_id: u32, flags: u32) -> StdVertex {
     var v: StdVertex;
@@ -464,38 +466,104 @@ fn emit_sheet_cap_vertex(
 }
 
 // ============================================================================
-// Main dispatcher: linear scan over runs[] to find which run owns this vertex.
-// For typical structures n_runs is < 100, so linear is fine.
-// ============================================================================
+// A compact vertex has one designated emitting corner. All corners write indices.
+// The flat entry uses exactly the same position, normal, and ownership formulas.
+struct Corner {
+    vertex: u32,
+    emit: bool,
+};
 
-fn find_run_for_vertex(vidx: u32) -> i32 {
-    for (var r = 0u; r < params.n_runs; r = r + 1u) {
-        let run = runs[r];
-        if (vidx >= run.vertex_offset && vidx < run.vertex_offset + run.vertex_count) {
-            return i32(r);
-        }
+fn tube_corner(run: RunDescriptor, corner: u32) -> Corner {
+    let q = params.quality;
+    let pairs = run.sample_end - run.sample_start;
+    let body = pairs * q * 6u;
+    if corner < body {
+        let pair = corner / (6u * q);
+        let sample = run.sample_start + pair;
+        let ring = extrude_points[sample].tube_ring;
+        let k = (corner / 6u) % q;
+        let v = corner % 6u;
+        let far = v == 1u || v == 2u || v == 4u;
+        let next_k = v == 2u || v == 4u || v == 5u;
+        let first = pair == 0u || ring != extrude_points[sample - 1u].tube_ring + 1u;
+        return Corner((ring + u32(far)) * q + (k + u32(next_k)) % q,
+                      v == 1u || (v == 0u && first));
     }
-    return -1;
+    let cap = (corner - body) / (3u * q);
+    let fan = (corner - body) % (3u * q);
+    let base = (extrude_points[run.sample_end].tube_ring + 1u) * q + cap * (q + 1u);
+    let v = fan % 3u;
+    if v == 0u { return Corner(base, fan == 0u); }
+    let next = v == select(1u, 2u, cap == 1u);
+    return Corner(base + 1u + (fan / 3u + u32(next)) % q, !next);
+}
+
+fn sheet_corner(run: RunDescriptor, corner: u32) -> Corner {
+    let pairs = run.sample_end - run.sample_start;
+    let arrow = run.car_type == SS_ARROW;
+    // The head has its own frame and width at the shared body/head sample.
+    let split = arrow && run.body_end > 0u && run.body_end < pairs;
+    let v = corner % 6u;
+    let first_quad_use = v != 3u && v != 4u;
+    if corner >= pairs * 24u {
+        let quad = (corner - pairs * 24u) / 6u;
+        let cap_slots = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
+        return Corner((pairs + 1u + u32(split)) * 8u + quad * 4u + cap_slots[v], first_quad_use);
+    }
+    let pair = corner / 24u;
+    let face = (corner % 24u) / 6u;
+    // Two vertices per face on each cross section. Each face has its own normal.
+    let slots = array<u32, 18>(0u,1u,3u,0u,3u,2u,
+                               0u,2u,3u,0u,3u,1u,
+                               2u,0u,1u,2u,1u,3u);
+    let slot = slots[(max(face, 1u) - 1u) * 6u + v];
+    let section = pair + u32(split && pair >= run.body_end) + slot / 2u;
+    let first = pair == 0u || (split && pair == run.body_end);
+    return Corner(section * 8u + face * 2u + slot % 2u,
+                  first_quad_use && (first || slot >= 2u));
+}
+
+fn find_run_for_vertex(corner: u32) -> u32 {
+    var lo = 0u;
+    var hi = params.n_runs;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u;
+        let run = runs[mid];
+        if corner >= run.vertex_offset + run.vertex_count { lo = mid + 1u; }
+        else { hi = mid; }
+    }
+    return lo;
 }
 
 @compute @workgroup_size(64)
-fn cs_main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    // 2D dispatch handles backbone_vertex_count > 65535*64.
-    let out_idx = gid.x + gid.y * nwg.x * 64u;
-    if (out_idx >= params.backbone_vertex_count) {
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>,
+           @builtin(num_workgroups) nwg: vec3<u32>) {
+    let corner = gid.x + gid.y * nwg.x * 64u;
+    if corner >= params.corner_count { return; }
+    if corner >= params.backbone_vertex_count {
+        if params.indexed != 0u {
+            indices[corner] = params.compact_backbone_count + (corner - params.backbone_vertex_count);
+        }
         return;
     }
-    let r = find_run_for_vertex(out_idx);
-    if (r < 0) {
-        // Beyond emitted runs — emit a degenerate vertex.
-        vertices[out_idx] = make_degen();
+    let r = find_run_for_vertex(corner);
+    if r >= params.n_runs {
+        // Valid runs cover the entire backbone. A flat sentinel dispatch can
+        // have no runs; its corners are degenerate and there is no index stream.
+        if params.indexed == 0u { vertices[corner] = make_degen(); }
         return;
     }
-    let run = runs[u32(r)];
-    let local_vidx = out_idx - run.vertex_offset;
+    let run = runs[r];
+    let local_vidx = corner - run.vertex_offset;
+    var out_idx = corner;
+    if params.indexed != 0u {
+        var mapped: Corner;
+        if run.car_type <= SS_OVAL { mapped = tube_corner(run, local_vidx); }
+        else { mapped = sheet_corner(run, local_vidx); }
+        out_idx = run.compact_offset + mapped.vertex;
+        indices[corner] = out_idx;
+        if !mapped.emit { return; }
+    }
 
     switch run.car_type {
         case 0u: { emit_tube_vertex(run, local_vidx, false, out_idx); } // Loop
@@ -546,8 +614,7 @@ fn cs_main(
             }
         }
         default: {
-            // Unknown CartoonType — fall back to tube emission.
-            emit_tube_vertex(run, local_vidx, true, out_idx);
+            vertices[out_idx] = make_degen();
         }
     }
 }

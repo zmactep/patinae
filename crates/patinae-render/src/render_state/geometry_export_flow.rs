@@ -108,22 +108,17 @@ impl RenderState {
                         let Some(rep) = entry.rep.as_any().downcast_ref::<CartoonRep>() else {
                             continue;
                         };
-                        let Some((buffer, vertex_count)) = rep.export_vertices() else {
-                            continue;
-                        };
-                        let vertices = read_buffer_prefix::<StdVertex>(
-                            &self.ctx.device,
-                            &self.ctx.queue,
-                            buffer,
-                            vertex_count as usize,
-                            "patinae.export.cartoon_vertices",
-                        )?;
-                        append_mesh_vertices(
+                        let mut vertices = Vec::new();
+                        self.visit_cartoon_vertices(rep, &mut |chunk| {
+                            vertices.extend(chunk.into_iter().map(|v| {
+                                displayed_mesh_vertex(v, rep_kind, object_input, input.settings)
+                            }));
+                            Ok(())
+                        })?;
+                        append_displayed_mesh(
                             &mut geometry.objects[target_idx],
                             rep_kind,
                             vertices,
-                            object_input,
-                            input.settings,
                         );
                     }
                     RepKind::Surface | RepKind::Mesh => {
@@ -155,12 +150,21 @@ impl RenderState {
                                     input.settings,
                                 );
                             } else {
-                                append_mesh_vertices(
+                                let vertices = vertices
+                                    .into_iter()
+                                    .map(|v| {
+                                        displayed_mesh_vertex(
+                                            v,
+                                            rep_kind,
+                                            object_input,
+                                            input.settings,
+                                        )
+                                    })
+                                    .collect();
+                                append_displayed_mesh(
                                     &mut geometry.objects[target_idx],
                                     rep_kind,
                                     vertices,
-                                    object_input,
-                                    input.settings,
                                 );
                             }
                         }
@@ -174,6 +178,29 @@ impl RenderState {
             .objects
             .retain(|object| !object.primitives.is_empty());
         Ok(geometry)
+    }
+
+    fn visit_cartoon_vertices(
+        &self,
+        rep: &CartoonRep,
+        visitor: &mut dyn FnMut(Vec<StdVertex>) -> Result<(), GeometryExportError>,
+    ) -> Result<(), GeometryExportError> {
+        for (buffer, count) in rep.export_parts(
+            &self.ctx,
+            &self.geometry.cartoon_compute,
+            TRACE_MESH_READBACK_VERTICES as u32,
+        ) {
+            for_each_buffer_range(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &buffer,
+                count as usize,
+                TRACE_MESH_READBACK_VERTICES,
+                "patinae.export.cartoon_vertices",
+                visitor,
+            )?;
+        }
+        Ok(())
     }
 
     /// Visit compact trace geometry for the currently displayed scene.
@@ -251,26 +278,17 @@ impl RenderState {
                         let Some(rep) = entry.rep.as_any().downcast_ref::<CartoonRep>() else {
                             continue;
                         };
-                        let Some((buffer, vertex_count)) = rep.export_vertices() else {
-                            continue;
-                        };
-                        for_each_buffer_range::<StdVertex>(
-                            &self.ctx.device,
-                            &self.ctx.queue,
-                            buffer,
-                            vertex_count as usize,
-                            TRACE_MESH_READBACK_VERTICES,
-                            "patinae.trace.cartoon_vertices",
-                            &mut |vertices| {
-                                let chunk = trace_chunk_from_mesh_vertices(
+                        self.visit_cartoon_vertices(rep, &mut |vertices| {
+                            visit_trace_chunk(
+                                trace_chunk_from_mesh_vertices(
                                     rep_kind,
                                     vertices,
                                     object_input,
                                     input.settings,
-                                );
-                                visit_trace_chunk(chunk, visitor)
-                            },
-                        )?;
+                                ),
+                                visitor,
+                            )
+                        })?;
                     }
                     RepKind::Surface | RepKind::Mesh => {
                         let Some(rep) = entry.rep.as_any().downcast_ref::<SurfaceRep>() else {
@@ -385,33 +403,32 @@ fn append_map_lines(
     }
 }
 
-fn append_mesh_vertices(
-    object: &mut DisplayedObjectGeometry,
+fn displayed_mesh_vertex(
+    vertex: StdVertex,
     rep: RepKind,
-    vertices: Vec<StdVertex>,
     input: &ExportObjectInput<'_>,
     scene_settings: &patinae_settings::ResolvedSettings,
-) {
-    let exported: Vec<DisplayedMeshVertex> = vertices
-        .into_iter()
-        .map(|v| {
-            let owner_atom_id = v.group_id;
-            DisplayedMeshVertex {
-                position: transform_point(&input.transform, v.position),
-                normal: transform_dir(&input.transform, oct_decode(v.normal_oct)),
-                owner_atom_id,
-                material: material_for_atom(input, scene_settings, rep, owner_atom_id),
-                flags: v.flags,
-            }
-        })
-        .collect();
-    if exported.is_empty() {
-        return;
+) -> DisplayedMeshVertex {
+    DisplayedMeshVertex {
+        position: transform_point(&input.transform, vertex.position),
+        normal: transform_dir(&input.transform, oct_decode(vertex.normal_oct)),
+        owner_atom_id: vertex.group_id,
+        material: material_for_atom(input, scene_settings, rep, vertex.group_id),
+        flags: vertex.flags,
     }
-    object.primitives.push(DisplayedPrimitive::Mesh {
-        rep,
-        mesh: DisplayedMesh { vertices: exported },
-    });
+}
+
+fn append_displayed_mesh(
+    object: &mut DisplayedObjectGeometry,
+    rep: RepKind,
+    vertices: Vec<DisplayedMeshVertex>,
+) {
+    if !vertices.is_empty() {
+        object.primitives.push(DisplayedPrimitive::Mesh {
+            rep,
+            mesh: DisplayedMesh { vertices },
+        });
+    }
 }
 
 fn append_mesh_lines(

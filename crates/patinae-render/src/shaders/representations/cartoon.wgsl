@@ -62,11 +62,13 @@ fn cartoon_visible(atom: AtomGpu) -> bool {
 
 // {{INCLUDE_STD_VERTEX}}
 
-// Group 3 bindings 1..3 are statically referenced only by `vs_pull_reverse`,
+// Group 3 bindings 1..4 are statically referenced only by `vs_pull_reverse`,
 // so the stock `vs_main` / `fs_opaque` pipelines keep the single-binding layout.
 @group(3) @binding(1) var<storage, read> pull_verts: array<StdVertex>;
 @group(3) @binding(2) var<storage, read> pull_clusters: array<u32>;
 @group(3) @binding(3) var<uniform> pull_meta: vec4<u32>;
+
+@group(3) @binding(4) var<storage, read> pull_indices: array<u32>;
 
 fn cartoon_vs_out(position: vec3<f32>, normal_oct: u32, group_id: u32, flags: u32) -> VsOut {
     var out: VsOut;
@@ -121,7 +123,9 @@ fn vs_pull_reverse(
         out.world_pos = vec3<f32>(0.0, 0.0, 0.0);
         return out;
     }
-    let v = pull_verts[vid];
+    var vertex = vid;
+    if pull_meta.w != 0u { vertex = pull_indices[vid]; }
+    let v = pull_verts[vertex];
     return cartoon_vs_out(vec3<f32>(v.px, v.py, v.pz), v.normal_oct, v.group_id, v.flags);
 }
 

@@ -132,11 +132,13 @@ impl CartoonOcclusionPass {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         device: &wgpu::Device,
-        vertices: &wgpu::Buffer,
+        geometry: (&wgpu::Buffer, Option<&wgpu::Buffer>),
         vertex_count: u32,
         params: &wgpu::Buffer,
         clusters: &mut Option<CartoonClusters>,
     ) -> bool {
+        let (vertices, indices) = geometry;
+        let indexed = u32::from(indices.is_some());
         let pipelines = &self.compute;
         let Some(pyramid) = self.pyramid.as_ref() else {
             return false;
@@ -219,7 +221,7 @@ impl CartoonOcclusionPass {
         let aabb_meta_buf = create_meta_buf(
             device,
             "patinae.cartoon.occlusion.aabb_meta",
-            [vertex_count, CARTOON_CLUSTER_VERTS, num_clusters, 0],
+            [vertex_count, CARTOON_CLUSTER_VERTS, num_clusters, indexed],
         );
         let cull_meta_buf = create_meta_buf(
             device,
@@ -239,14 +241,19 @@ impl CartoonOcclusionPass {
         let pull_meta_buf = create_meta_buf(
             device,
             "patinae.cartoon.occlusion.pull_meta",
-            [vertex_count, CARTOON_CLUSTER_VERTS, 0, 0],
+            [vertex_count, CARTOON_CLUSTER_VERTS, 0, indexed],
         );
 
         let aabb_bg = buffer_bind_group(
             device,
             "patinae.cartoon.occlusion.aabb_bg",
             &pipelines.build_aabbs.get_bind_group_layout(0),
-            &[(1, vertices), (2, &boxes_buf), (3, &aabb_meta_buf)],
+            &[
+                (1, vertices),
+                (2, &boxes_buf),
+                (3, &aabb_meta_buf),
+                (4, indices.unwrap_or(vertices)),
+            ],
         );
         let classify_bg = create_classify_bind_group(
             device,
@@ -288,6 +295,7 @@ impl CartoonOcclusionPass {
                 (1, vertices),
                 (2, &visible_clusters_buf),
                 (3, &pull_meta_buf),
+                (4, indices.unwrap_or(vertices)),
             ],
         );
 
@@ -638,7 +646,7 @@ impl TestGeometry {
         pass.prepare_clusters(
             encoder,
             device,
-            &self.vertices,
+            (&self.vertices, None),
             self.count,
             &self.params,
             &mut self.clusters,

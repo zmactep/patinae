@@ -10,7 +10,7 @@
 //!   7. `cartoon_generate_sample` + `cartoon_generate_refine` per pair.
 //!   8. Boundary-pair-as-loop run classification.
 //!
-//! Output: `Vec<ExtrudePoint>` + `Vec<RunDescriptor>`. The GPU
+//! Output: `Vec<ExtrudePointGpu>` + `Vec<RunDescriptor>`. The GPU
 //! `cartoon_extrude.wgsl` kernel takes those and emits the final
 //! `StdVertex` triangle list in a single dispatch.
 
@@ -21,6 +21,7 @@ use patinae_settings::ResolvedSettings;
 
 use super::backbone::{flags as bb_flags, BackboneAtom};
 use super::utils::{is_helix, normalize_safe, smooth};
+use crate::compute::cartoon_extrude::ExtrudePointGpu;
 use crate::render_input::SceneLod;
 
 /// Per-residue guide point.
@@ -708,16 +709,15 @@ fn smooth_loop_run(
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
-pub struct ExtrudePoint {
-    pub position: Vec3,
-    pub orientation: Vec3,
-    pub atom_idx: u32,
+struct ExtrudePoint {
+    position: Vec3,
+    orientation: Vec3,
+    atom_idx: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cartoon_generate_sample(
     buffer: &mut Vec<ExtrudePoint>,
-    n_p: &mut usize,
     gp1: &GuidePoint,
     gp2: &GuidePoint,
     tv1: &Vec3,
@@ -726,8 +726,8 @@ fn cartoon_generate_sample(
     sampling: u32,
     power_a: f32,
     power_b: f32,
-    is_run_start: bool,
 ) {
+    let is_run_start = buffer.is_empty();
     let pos1 = gp1.position;
     let pos2 = gp2.position;
     let orient1 = gp1.orientation;
@@ -751,7 +751,6 @@ fn cartoon_generate_sample(
                 orientation: orient1, // first interpolated point inherits orient1
                 atom_idx: gp1.atom_idx,
             });
-            *n_p += 1;
         }
         let f0_raw = (b as f32 + 1.0) / sampling as f32;
         let f0 = smooth(f0_raw, power_a);
@@ -775,20 +774,18 @@ fn cartoon_generate_sample(
         if b == sampling - 1 {
             buffer.last_mut().unwrap().orientation = orient2;
         }
-        *n_p += 1;
     }
 }
 
 fn cartoon_generate_refine(
     buffer: &mut [ExtrudePoint],
-    n_p: usize,
     sampling: u32,
     refine_cycles: u32,
     orient_a: &Vec3,
     orient_b: &Vec3,
 ) {
     let sampling = sampling as usize;
-    if sampling <= 1 || refine_cycles == 0 || n_p < sampling {
+    if sampling <= 1 || refine_cycles == 0 || buffer.len() < sampling {
         return;
     }
     let t0 = orient_a.cross(*orient_b);
@@ -796,7 +793,7 @@ fn cartoon_generate_refine(
         return;
     }
     let t0 = t0 / t0.magnitude();
-    let start = n_p - sampling;
+    let start = buffer.len() - sampling;
     if start == 0 {
         return;
     }
@@ -822,11 +819,9 @@ fn cartoon_generate_refine(
 // Run classification (mirror generate_per_run_mesh:1227-1332)
 // ============================================================================
 
-/// One run of consecutive same-CartoonType pairs. The GPU compute kernel
-/// reads this descriptor, applies type-specific extrusion to the
-/// `[sample_start..sample_end]` slice of `ExtrudePoints`, and writes
-/// `vertex_count` vertices into the global vertex buffer at
-/// `vertex_offset`.
+/// GPU extrusion ranges for a run of consecutive pairs with the same shape.
+/// Samples include both endpoints. Triangle corners start at `vertex_offset`,
+/// and shared vertices start at `compact_offset` in indexed mode.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct RunDescriptor {
@@ -837,21 +832,19 @@ pub struct RunDescriptor {
     pub vertex_count: u32,
     pub body_end: u32, // for Arrow runs: last body sample index (within run); 0 if no arrow
     pub flags: u32,    // bit 0: has_arrow
-    pub _pad: u32,
+    pub compact_offset: u32,
 }
 
 pub const RUN_HAS_ARROW: u32 = 1 << 0;
 
-/// CPU-side output of the cartoon pipeline. Uploaded to GPU as two storage
-/// buffers (extrude_points + run_descriptors). The GPU
-/// `cartoon_extrude.wgsl` kernel reads both and produces the final
-/// vertex stream.
+/// Samples and run descriptors in GPU upload order.
+#[derive(Default)]
 pub struct PipelineOutput {
-    pub extrude_points: Vec<ExtrudePoint>,
+    pub extrude_points: Vec<ExtrudePointGpu>,
     pub runs: Vec<RunDescriptor>,
-    /// Total vertices emitted by all runs. Used by host to allocate the
-    /// vertex buffer + write `draw_indirect` args.
-    pub total_vertices: u32,
+    /// Triangle corner count, including oversized meshes rejected before GPU upload.
+    pub total_vertices: u64,
+    pub compact_vertex_count: u32,
 }
 
 /// Sample one backbone segment and classify its samples into per-CartoonType runs.
@@ -892,9 +885,7 @@ pub fn process_segment(
     // Walk pairs, classify by `cartoon_type_for`, flush runs.
     let gps = &segment.guide_points;
     let mut buffer: Vec<ExtrudePoint> = Vec::new();
-    let mut n_p: usize = 0;
     let mut cur_car: Option<CartoonType> = None;
-    let mut run_buffer_start: usize = 0;
 
     let sampling = pipeline.sampling;
     let power_a = pipeline.power_a;
@@ -914,26 +905,16 @@ pub fn process_segment(
             cartoon_type_for(gps[a].ss_type, geom)
         };
 
-        let type_changed = cur_car.is_some_and(|c| c != pair_car);
-        if type_changed && n_p > 0 {
-            // Flush this run as a RunDescriptor.
-            flush_run(
-                &buffer[run_buffer_start..n_p],
-                run_buffer_start,
-                cur_car.unwrap(),
-                geom,
-                output,
-            );
-            run_buffer_start = n_p;
+        if let Some(previous) = cur_car.filter(|&c| c != pair_car) {
+            output.append_run(&buffer, previous, geom);
+            buffer.clear();
         }
         cur_car = Some(pair_car);
 
         if a < n - 1 {
             let dev = pipeline.throw_factor * dl[a];
-            let is_run_start = n_p == run_buffer_start;
             cartoon_generate_sample(
                 &mut buffer,
-                &mut n_p,
                 &gps[a],
                 &gps[a + 1],
                 &tv[a],
@@ -942,7 +923,6 @@ pub fn process_segment(
                 sampling,
                 power_a,
                 power_b,
-                is_run_start,
             );
             // Refine — only for same-type pairs (boundary pairs collapse to Loop).
             let car_a = cartoon_type_for(gps[a].ss_type, geom);
@@ -950,7 +930,6 @@ pub fn process_segment(
             if pipeline.refine > 0 && car_a == car_b {
                 cartoon_generate_refine(
                     &mut buffer,
-                    n_p,
                     sampling,
                     pipeline.refine,
                     &gps[a].orientation,
@@ -962,110 +941,114 @@ pub fn process_segment(
     }
 
     // Final run.
-    if n_p > 0 {
-        if let Some(car) = cur_car {
-            flush_run(
-                &buffer[run_buffer_start..n_p],
-                run_buffer_start,
-                car,
-                geom,
-                output,
-            );
-        }
+    if let Some(car) = cur_car {
+        output.append_run(&buffer, car, geom);
     }
-
-    output.extrude_points.extend_from_slice(&buffer);
 }
 
-/// Convert a flushed run buffer to a `RunDescriptor`, computing vertex
-/// count from CartoonType. `run_buffer_start` is the run's offset within
-/// the current segment's buffer; combined with the global pool's current
-/// length it gives the global `sample_start` index.
-fn flush_run(
-    run_samples: &[ExtrudePoint],
-    run_buffer_start: usize,
-    car_type: CartoonType,
-    geom: &GeomSettings,
-    output: &mut PipelineOutput,
-) {
-    let len = run_samples.len();
-    if len < 2 {
-        return;
-    }
-    let sample_count = len as u32;
-    let sample_start = output.extrude_points.len() as u32 + run_buffer_start as u32;
-    // The GPU emits vertices from run descriptors; CPU-side counts reserve
-    // exactly enough output space for each cartoon segment.
-    let (vertex_count, body_end_in_run, flags) = compute_run_vertex_layout(car_type, len, geom);
+impl PipelineOutput {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn merge(partials: Vec<Self>) -> Self {
+        let total_points = partials
+            .iter()
+            .map(|part| part.extrude_points.len())
+            .sum::<usize>();
+        let total_runs = partials.iter().map(|part| part.runs.len()).sum::<usize>();
+        let mut output = Self {
+            extrude_points: Vec::with_capacity(total_points),
+            runs: Vec::with_capacity(total_runs),
+            ..Self::default()
+        };
 
-    let descriptor = RunDescriptor {
-        car_type: car_type as u32,
-        sample_start,
-        sample_end: sample_start + sample_count - 1,
-        vertex_offset: output.total_vertices,
-        vertex_count,
-        body_end: body_end_in_run,
-        flags,
-        _pad: 0,
-    };
-    output.runs.push(descriptor);
-    output.total_vertices += vertex_count;
-}
+        for mut part in partials {
+            let sample_offset = output.extrude_points.len() as u32;
+            let vertex_offset = output.total_vertices;
+            output.total_vertices += part.total_vertices;
+            if output.total_vertices > u64::from(u32::MAX) {
+                break;
+            }
+            let compact_offset = output.compact_vertex_count;
+            output.compact_vertex_count += part.compact_vertex_count;
+            for run in &mut part.runs {
+                run.sample_start += sample_offset;
+                run.sample_end += sample_offset;
+                run.vertex_offset += vertex_offset as u32;
+                run.compact_offset += compact_offset;
+            }
+            output.runs.extend(part.runs);
+            output.extrude_points.extend(part.extrude_points);
+        }
 
-/// Compute vertex count and arrow split for a run. Vertex counts are tight
-/// so the GPU emits exactly `vertex_count` triangles per run.
-fn compute_run_vertex_layout(
-    car_type: CartoonType,
-    sample_count: usize,
-    geom: &GeomSettings,
-) -> (u32, u32, u32) {
-    let n = sample_count;
-    if n < 2 {
-        return (0, 0, 0);
+        output
     }
-    let n_minus_1 = n - 1; // pair count
-    match car_type {
-        CartoonType::Loop | CartoonType::Oval => {
-            let q = geom.quality as usize;
-            // Tube: per-pair perimeter quad strip = q quads × 6 verts/quad.
-            // Plus 2 caps (start + end) = 2 × q × 3 verts (triangle fan from center).
-            let body = n_minus_1 * q * 6;
-            let caps = 2 * q * 3;
-            (body as u32 + caps as u32, 0, 0)
+
+    /// Append a completed run with its triangle corners, compact vertices, and sample range.
+    fn append_run(&mut self, samples: &[ExtrudePoint], shape: CartoonType, geom: &GeomSettings) {
+        if samples.len() < 2 {
+            return;
         }
-        CartoonType::Rect => {
-            // Sheet body uses four fixed face strips per pair
-            // (top/bottom/left/right, each one quad). Add terminal caps.
-            let body = n_minus_1 * 4 * 6;
-            let caps = 2 * 6;
-            (body as u32 + caps as u32, 0, 0)
+        let start = self.extrude_points.len();
+        self.extrude_points
+            .extend(samples.iter().map(|p| ExtrudePointGpu {
+                position: [p.position.x, p.position.y, p.position.z],
+                atom_idx: p.atom_idx,
+                orientation: [p.orientation.x, p.orientation.y, p.orientation.z],
+                tube_ring: 0,
+            }));
+        let points = &mut self.extrude_points[start..];
+        let sample_count = points.len() as u64;
+        let pairs = sample_count - 1;
+        let mut body_end = 0;
+        let mut flags = 0;
+        let (corners, compact) = match shape {
+            CartoonType::Loop | CartoonType::Oval => {
+                let quality = u64::from(geom.quality);
+                // An interior ring has two owners when consecutive pairs change atom.
+                let mut ring = 0u64;
+                for i in 1..points.len() {
+                    ring += 1;
+                    if i < points.len() - 1 && points[i - 1].atom_idx != points[i].atom_idx {
+                        ring += 1;
+                    }
+                    points[i].tube_ring = ring as u32;
+                }
+                (
+                    sample_count * quality * 6,
+                    (ring + 1) * quality + 2 * (quality + 1),
+                )
+            }
+            CartoonType::Rect | CartoonType::NucleicRect | CartoonType::Arrow => {
+                let (cap_quads, sections) = if shape == CartoonType::Arrow {
+                    let head = (u64::from(geom.arrow_residues) * 8)
+                        .min(sample_count / 2)
+                        .max(2);
+                    body_end = (sample_count - head) as u32;
+                    flags = RUN_HAS_ARROW;
+                    // The head has its own section at the join and two shoulder quads.
+                    (3, sample_count + u64::from(body_end > 0))
+                } else {
+                    (2, sample_count)
+                };
+                (pairs * 24 + cap_quads * 6, sections * 8 + cap_quads * 4)
+            }
+        };
+
+        let corner_offset = self.total_vertices;
+        self.total_vertices += corners;
+        if self.total_vertices > u64::from(u32::MAX) {
+            return;
         }
-        CartoonType::Arrow => {
-            // Sheet body up to body_end, then arrow head, back cap, and
-            // shoulder caps. Estimate arrow length from residue count and
-            // default sampling density.
-            let arrow_len = (geom.arrow_residues as usize) * 8; // sampling+1=8 default
-            let arrow_len = arrow_len.min(n / 2);
-            let arrow_len = arrow_len.max(2); // at least 2
-            let body_pairs = n - 1 - arrow_len + 1; // pairs in body region
-            let arrow_pairs = arrow_len - 1; // arrow segments
-            let body_verts = body_pairs * 4 * 6;
-            let arrow_verts = arrow_pairs * 4 * 6;
-            let n_cap = 6; // back cap (quad)
-            let shoulders = 2 * 6; // 2 shoulder quads
-            let body_end_in_run = (body_pairs) as u32; // sample idx where arrow starts
-            (
-                (body_verts + arrow_verts + n_cap + shoulders) as u32,
-                body_end_in_run,
-                RUN_HAS_ARROW,
-            )
-        }
-        CartoonType::NucleicRect => {
-            // Same as Rect (no arrow).
-            let body = n_minus_1 * 4 * 6;
-            let caps = 2 * 6;
-            (body as u32 + caps as u32, 0, 0)
-        }
+        self.runs.push(RunDescriptor {
+            car_type: shape as u32,
+            sample_start: start as u32,
+            sample_end: (start + samples.len() - 1) as u32,
+            vertex_offset: corner_offset as u32,
+            vertex_count: corners as u32,
+            body_end,
+            flags,
+            compact_offset: self.compact_vertex_count,
+        });
+        self.compact_vertex_count += compact as u32;
     }
 }
 
@@ -1274,5 +1257,141 @@ mod tests {
         for (gp, expected) in guide_points.iter().zip(before) {
             assert_vec3_close(gp.position, expected);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU; compares exported indexed vertices with flat extrusion"]
+fn gpu_indexed_cartoon_preserves_every_corner() {
+    use crate::compute::cartoon_extrude::{CartoonExtrudeCompute, ExtrudeParams};
+    use crate::compute::{read_words, readback_buffer};
+    use crate::representations::mesh::StdVertex;
+    use wgpu::util::DeviceExt;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let ctx =
+        crate::RenderContext::new(device.into(), queue.into(), wgpu::TextureFormat::Rgba8Unorm);
+    let compute = CartoonExtrudeCompute::new(&ctx.device);
+    let geom = GeomSettings {
+        quality: 7,
+        ..Default::default()
+    };
+    let mut output = PipelineOutput::default();
+    for (shape, len) in [
+        (CartoonType::Loop, 11),
+        (CartoonType::Oval, 8),
+        (CartoonType::Rect, 6),
+        (CartoonType::Arrow, 13),
+        (CartoonType::Arrow, 2),
+        (CartoonType::NucleicRect, 5),
+    ] {
+        let samples: Vec<_> = (0..len)
+            .map(|i| {
+                let x = i as f32 * 0.6;
+                ExtrudePoint {
+                    position: Vec3::new(x, x.sin(), x.cos()),
+                    orientation: Vec3::new(0.1, 0.6, 0.8),
+                    atom_idx: i / 2,
+                }
+            })
+            .collect();
+        output.append_run(&samples, shape, &geom);
+    }
+    let compact = output.compact_vertex_count;
+    let backbone = u32::try_from(output.total_vertices).unwrap();
+    let total = backbone + 3;
+    let upload = |usage, contents: &[u8]| {
+        ctx.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage,
+            })
+    };
+    let points = upload(
+        wgpu::BufferUsages::STORAGE,
+        bytemuck::cast_slice(&output.extrude_points),
+    );
+    let runs = upload(
+        wgpu::BufferUsages::STORAGE,
+        bytemuck::cast_slice(&output.runs),
+    );
+    let extrude = |indexed: bool| {
+        let params = ExtrudeParams {
+            n_runs: output.runs.len() as u32,
+            corner_count: total,
+            compact_backbone_count: compact,
+            quality: geom.quality,
+            helix_width: geom.helix_width,
+            helix_height: geom.helix_height,
+            sheet_width: geom.sheet_width,
+            sheet_height: geom.sheet_height,
+            loop_radius: geom.loop_radius,
+            arrow_tip_scale: geom.arrow_tip_scale,
+            backbone_vertex_count: backbone,
+            indexed: u32::from(indexed),
+        };
+        let uniform = upload(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&params));
+        let stored = if indexed { compact } else { backbone };
+        let vertices = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stored + 3) * StdVertex::SIZE,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tail: Vec<u32> = (1..=18).collect();
+        ctx.queue.write_buffer(
+            &vertices,
+            u64::from(stored) * StdVertex::SIZE,
+            bytemuck::cast_slice(&tail),
+        );
+        let indices = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(total) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bg =
+            compute.make_bind_group(&ctx.device, &uniform, &points, &runs, &vertices, &indices);
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        compute.dispatch(&mut encoder, &bg, total);
+        ctx.queue.submit([encoder.finish()]);
+        let staging = readback_buffer(&ctx.device, "cartoon corner comparison", total as usize * 6);
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        if indexed {
+            // Cross run and CPU-suffix boundaries in the range export.
+            for first in (0..total).step_by(93) {
+                let count = (total - first).min(93);
+                let part = compute.expand_range(&ctx, &vertices, &indices, first, count);
+                encoder.copy_buffer_to_buffer(
+                    &part,
+                    0,
+                    &staging,
+                    u64::from(first) * StdVertex::SIZE,
+                    part.size(),
+                );
+            }
+        } else {
+            encoder.copy_buffer_to_buffer(&vertices, 0, &staging, 0, vertices.size());
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let words = read_words(&ctx.device, &staging).unwrap();
+        assert_eq!(&words[backbone as usize * 6..], &tail);
+        words
+    };
+    let flat = extrude(false);
+    let indexed = extrude(true);
+    for (corner, (a, b)) in flat
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .zip(indexed.as_chunks::<6>().0.iter())
+        .enumerate()
+    {
+        assert_eq!(a, b, "triangle corner {corner}");
     }
 }

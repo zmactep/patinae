@@ -117,9 +117,10 @@ impl OccludedCartoonPipeline {
 ///
 /// Keeps all resources within the four standard bind groups:
 /// - binding 0: `CartoonParams` uniform
-/// - binding 1: flat `StdVertex` storage buffer
+/// - binding 1: `StdVertex` storage buffer
 /// - binding 2: compacted visible cluster IDs (`array<u32>`)
-/// - binding 3: pull metadata uniform `vec4<u32>(total_vertices, chunk_verts, 0, 0)`
+/// - binding 3: pull metadata uniform `vec4<u32>(corner_count, chunk_verts, 0, indexed)`
+/// - binding 4: triangle indices for compact geometry
 fn create_occluded_pull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("patinae.cartoon.occluded_pull_layout"),
@@ -161,6 +162,16 @@ fn create_occluded_pull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: NonZeroU64::new(16),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
                 count: None,
             },

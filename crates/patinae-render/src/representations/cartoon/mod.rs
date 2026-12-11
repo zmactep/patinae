@@ -13,7 +13,7 @@
 //!      `RunDescriptor.car_type`, emits per-CartoonType geometry into the
 //!      vertex-buffer prefix. For cartoons, the CPU appends connected
 //!      nucleotide rung + plate geometry to the same buffer.
-//!   5. Host issues one `draw_indirect` across the combined vertex range.
+//!   5. Host draws the combined triangle list using the generated indices.
 //!
 //! Backbone vertex emission is on GPU. Orient + sample interpolation and the
 //! small fixed-size nucleotide accents run on CPU because both are
@@ -58,7 +58,7 @@ use crate::representations::cartoon::nucleic::{
 };
 use crate::representations::cartoon::tessellation::{
     from_resolved_settings, process_segment, segments_from_backbone_atoms, BackboneSegment,
-    ExtrudePoint, GeomSettings, PipelineOutput, PipelineSettings, RunDescriptor,
+    GeomSettings, PipelineOutput, PipelineSettings, RunDescriptor,
 };
 use crate::representations::mesh::StdVertex;
 use crate::representations::{BuildCtx, Representation};
@@ -88,7 +88,7 @@ fn oversized_cartoon_storage_buffer(
 struct CartoonEstimateBufferBytes {
     extrude_points: u64,
     runs: u64,
-    vertices: u64,
+    largest_geometry_buffer: u64,
     capacity: u64,
 }
 
@@ -97,21 +97,47 @@ struct CartoonVertexLayout {
     backbone_vertex_count: u32,
     total_vertex_count: u32,
     nucleic_byte_offset: u64,
-    total_vertex_bytes: u64,
 }
 
 fn cartoon_vertex_layout(
-    backbone_vertex_count: u32,
+    backbone_vertex_count: u64,
     nucleic_vertex_count: usize,
 ) -> Option<CartoonVertexLayout> {
+    let backbone_vertex_count = u32::try_from(backbone_vertex_count).ok()?;
     let nucleic_vertex_count = u32::try_from(nucleic_vertex_count).ok()?;
     let total_vertex_count = backbone_vertex_count.checked_add(nucleic_vertex_count)?;
     Some(CartoonVertexLayout {
         backbone_vertex_count,
         total_vertex_count,
         nucleic_byte_offset: u64::from(backbone_vertex_count) * StdVertex::SIZE,
-        total_vertex_bytes: u64::from(total_vertex_count) * StdVertex::SIZE,
     })
+}
+
+struct CartoonGeometryBytes {
+    vertex_bytes: u64,
+    index_bytes: u64,
+    indexed: bool,
+}
+
+// The flat path binds one unused index word to the common extrusion pipeline.
+
+fn cartoon_geometry_bytes(corners: u64, compact: u64) -> CartoonGeometryBytes {
+    let vertices = compact.saturating_mul(StdVertex::SIZE);
+    let indices = corners.saturating_mul(4);
+    let flat = corners.saturating_mul(StdVertex::SIZE);
+    if vertices.saturating_add(indices) <= flat {
+        CartoonGeometryBytes {
+            vertex_bytes: vertices,
+            index_bytes: indices,
+            indexed: true,
+        }
+    } else {
+        CartoonGeometryBytes {
+            vertex_bytes: flat,
+            index_bytes: 4,
+            indexed: false,
+        }
+    }
 }
 
 fn cartoon_estimate_buffer_bytes(
@@ -124,31 +150,44 @@ fn cartoon_estimate_buffer_bytes(
         return CartoonEstimateBufferBytes {
             extrude_points: 0,
             runs: 0,
-            vertices: 0,
+            largest_geometry_buffer: 0,
             capacity: CartoonParams::SIZE,
         };
     }
 
-    let sample_count = (backbone_len as u64).saturating_mul(u64::from(sampling_rate.max(1)));
+    // Before tessellation each backbone interval can start its own run. Bound
+    // both cross sections at an atom boundary, the caps, and an arrow shoulder.
+    let intervals = (backbone_len - 1) as u64;
+    let sampling = u64::from(sampling_rate.max(1));
+    let samples = intervals.saturating_mul(sampling + 1);
     let quality = u64::from(quality_factor.max(4));
-    let backbone_vertex_count = sample_count.saturating_mul(quality).saturating_mul(6);
-    let nucleic_vertex_count =
-        (nucleic_residue_count as u64).saturating_mul(MAX_VERTICES_PER_NUCLEOTIDE);
-    let vertex_count = backbone_vertex_count.saturating_add(nucleic_vertex_count);
-    let extrude_points = sample_count.saturating_mul(ExtrudePointGpu::SIZE);
-    let runs = sample_count.saturating_mul(std::mem::size_of::<RunDescriptor>() as u64);
-    let vertices = vertex_count.saturating_mul(StdVertex::SIZE);
+    let tube_vertices = (sampling + 4).saturating_mul(quality).saturating_add(2);
+    let sheet_vertices = (sampling + 2) * 8 + 12;
+    let tail = (nucleic_residue_count as u64).saturating_mul(MAX_VERTICES_PER_NUCLEOTIDE);
+    let compact = intervals
+        .saturating_mul(tube_vertices.max(sheet_vertices))
+        .saturating_add(tail);
+    let corners = samples.saturating_mul(quality * 6).saturating_add(tail);
+    let mesh = cartoon_geometry_bytes(corners, compact);
+    let geometry = mesh.vertex_bytes.saturating_add(mesh.index_bytes);
+    // A large CPU suffix can make the flat layout smaller. Capacity bounds
+    // either layout even when the per-interval estimate chooses differently.
+    let largest_geometry_buffer = if tail == 0 {
+        mesh.vertex_bytes.max(mesh.index_bytes)
+    } else {
+        geometry
+    };
+    let extrude_points = samples.saturating_mul(ExtrudePointGpu::SIZE);
+    let runs = intervals.saturating_mul(std::mem::size_of::<RunDescriptor>() as u64);
     let capacity = CartoonParams::SIZE
         .saturating_add(ExtrudeParams::SIZE)
         .saturating_add(extrude_points)
         .saturating_add(runs)
-        .saturating_add(vertices.max(24))
-        .saturating_add(16);
-
+        .saturating_add(geometry);
     CartoonEstimateBufferBytes {
         extrude_points,
         runs,
-        vertices,
+        largest_geometry_buffer,
         capacity,
     }
 }
@@ -163,8 +202,8 @@ struct CartoonResources {
     extrude_points_buf: wgpu::Buffer,
     runs_buf: wgpu::Buffer,
     vertex_buf: wgpu::Buffer,
-    indirect_buf: wgpu::Buffer,
-    extrude_bg: wgpu::BindGroup,
+    index_buf: wgpu::Buffer,
+    indexed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,7 +302,10 @@ impl CartoonRep {
             && pass.prepare_clusters(
                 encoder,
                 device,
-                &resources.vertex_buf,
+                (
+                    &resources.vertex_buf,
+                    resources.indexed.then_some(&resources.index_buf),
+                ),
                 self.vertex_count,
                 &self.render_params_buffer,
                 &mut resources.clusters,
@@ -289,9 +331,58 @@ impl CartoonRep {
             }));
     }
 
-    pub(crate) fn export_vertices(&self) -> Option<(&wgpu::Buffer, u32)> {
-        let resources = self.resources.as_ref()?;
-        (self.vertex_count > 0).then_some((&resources.vertex_buf, self.vertex_count))
+    fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(r) = &self.resources {
+            pass.set_vertex_buffer(0, r.vertex_buf.slice(..));
+            if r.indexed {
+                pass.set_index_buffer(r.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.vertex_count, 0, 0..1);
+            } else {
+                pass.draw(0..self.vertex_count, 0..1);
+            }
+        }
+    }
+
+    /// The artifact ABI exposes one storage binding for this triangle list.
+    pub(crate) fn export_artifact(
+        &self,
+        ctx: &crate::RenderContext,
+        compute: &crate::compute::cartoon_extrude::CartoonExtrudeCompute,
+    ) -> Result<Option<(wgpu::Buffer, u32)>, crate::BufferSizeError> {
+        let bytes = u64::from(self.vertex_count) * StdVertex::SIZE;
+        let limit = cartoon_storage_buffer_limit(ctx.device.limits());
+        if bytes > limit {
+            return Err(crate::BufferSizeError {
+                label: "cartoon triangle-list artifact",
+                required_bytes: Some(bytes),
+                limit_bytes: limit,
+            });
+        }
+        Ok(self.export_parts(ctx, compute, u32::MAX).next())
+    }
+
+    pub(crate) fn export_parts<'a>(
+        &'a self,
+        ctx: &'a crate::RenderContext,
+        compute: &'a crate::compute::cartoon_extrude::CartoonExtrudeCompute,
+        max_corners: u32,
+    ) -> impl Iterator<Item = (wgpu::Buffer, u32)> + 'a {
+        let binding_capacity = cartoon_storage_buffer_limit(ctx.device.limits()) / StdVertex::SIZE;
+        let chunk = u64::from(max_corners).min(binding_capacity) as u32 / 3 * 3;
+        self.resources.iter().flat_map(move |r| {
+            let step = if r.indexed { chunk } else { self.vertex_count };
+            (0..self.vertex_count)
+                .step_by(step.max(1) as usize)
+                .map(move |first| {
+                    let count = step.min(self.vertex_count - first);
+                    let buffer = if r.indexed {
+                        compute.expand_range(ctx, &r.vertex_buf, &r.index_buf, first, count)
+                    } else {
+                        r.vertex_buf.clone()
+                    };
+                    (buffer, count)
+                })
+        })
     }
 }
 
@@ -376,6 +467,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn assert_pipeline_outputs_match(left: &PipelineOutput, right: &PipelineOutput) {
         assert_eq!(left.total_vertices, right.total_vertices);
+        assert_eq!(left.compact_vertex_count, right.compact_vertex_count);
         assert_eq!(left.runs.len(), right.runs.len());
         assert_eq!(left.extrude_points.len(), right.extrude_points.len());
 
@@ -384,6 +476,7 @@ mod tests {
             assert_eq!(a.sample_start, b.sample_start);
             assert_eq!(a.sample_end, b.sample_end);
             assert_eq!(a.vertex_offset, b.vertex_offset);
+            assert_eq!(a.compact_offset, b.compact_offset);
             assert_eq!(a.vertex_count, b.vertex_count);
             assert_eq!(a.body_end, b.body_end);
             assert_eq!(a.flags, b.flags);
@@ -391,6 +484,7 @@ mod tests {
 
         for (a, b) in left.extrude_points.iter().zip(&right.extrude_points) {
             assert_eq!(a.atom_idx, b.atom_idx);
+            assert_eq!(a.tube_ring, b.tube_ring);
             assert_eq!(a.position, b.position);
             assert_eq!(a.orientation, b.orientation);
         }
@@ -534,7 +628,15 @@ mod tests {
         assert!(
             estimate.runs >= output.runs.len() as u64 * std::mem::size_of::<RunDescriptor>() as u64
         );
-        assert!(estimate.vertices >= output.total_vertices as u64 * StdVertex::SIZE);
+        let mesh = cartoon_geometry_bytes(
+            output.total_vertices,
+            u64::from(output.compact_vertex_count),
+        );
+        assert!(estimate.largest_geometry_buffer >= mesh.vertex_bytes.max(mesh.index_bytes));
+        assert!(
+            estimate.capacity
+                >= mesh.vertex_bytes + mesh.index_bytes + estimate.extrude_points + estimate.runs
+        );
     }
 
     #[test]
@@ -542,9 +644,9 @@ mod tests {
         let without_nucleotides = cartoon_estimate_buffer_bytes(100, 0, 7, 32);
         let with_nucleotides = cartoon_estimate_buffer_bytes(100, 3, 7, 32);
 
-        assert_eq!(
-            with_nucleotides.vertices - without_nucleotides.vertices,
-            3 * MAX_VERTICES_PER_NUCLEOTIDE * StdVertex::SIZE
+        assert!(
+            with_nucleotides.capacity - without_nucleotides.capacity
+                >= 3 * MAX_VERTICES_PER_NUCLEOTIDE * StdVertex::SIZE
         );
     }
 
@@ -559,10 +661,6 @@ mod tests {
             600 + MAX_VERTICES_PER_NUCLEOTIDE as u32
         );
         assert_eq!(layout.nucleic_byte_offset, 600 * StdVertex::SIZE);
-        assert_eq!(
-            layout.total_vertex_bytes,
-            u64::from(layout.total_vertex_count) * StdVertex::SIZE
-        );
     }
 }
 
@@ -621,20 +719,12 @@ fn should_parallelize_cartoon_prep(backbone_len: usize, segment_count: usize) ->
         || segment_count >= LARGE_CARTOON_SEGMENT_THRESHOLD
 }
 
-fn empty_pipeline_output() -> PipelineOutput {
-    PipelineOutput {
-        extrude_points: Vec::new(),
-        runs: Vec::new(),
-        total_vertices: 0,
-    }
-}
-
 fn process_cartoon_segments_serial(
     segments: Vec<BackboneSegment>,
     pipeline_settings: &PipelineSettings,
     geom_settings: &GeomSettings,
 ) -> PipelineOutput {
-    let mut output = empty_pipeline_output();
+    let mut output = PipelineOutput::default();
     for mut seg in segments {
         if seg.len() < 2 {
             continue;
@@ -653,7 +743,7 @@ fn process_cartoon_segments_parallel(
     let partials: Vec<_> = segments
         .into_par_iter()
         .map(|mut seg| {
-            let mut output = empty_pipeline_output();
+            let mut output = PipelineOutput::default();
             if seg.len() >= 2 {
                 process_segment(&mut seg, pipeline_settings, geom_settings, &mut output);
             }
@@ -661,7 +751,7 @@ fn process_cartoon_segments_parallel(
         })
         .collect();
 
-    merge_pipeline_outputs(partials)
+    PipelineOutput::merge(partials)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -687,52 +777,6 @@ fn process_cartoon_segments(
     geom_settings: &GeomSettings,
 ) -> PipelineOutput {
     process_cartoon_segments_serial(segments, pipeline_settings, geom_settings)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn merge_pipeline_outputs(partials: Vec<PipelineOutput>) -> PipelineOutput {
-    let total_points = partials
-        .iter()
-        .map(|part| part.extrude_points.len())
-        .sum::<usize>();
-    let total_runs = partials.iter().map(|part| part.runs.len()).sum::<usize>();
-    let mut output = PipelineOutput {
-        extrude_points: Vec::with_capacity(total_points),
-        runs: Vec::with_capacity(total_runs),
-        total_vertices: 0,
-    };
-
-    for mut part in partials {
-        let sample_offset = output.extrude_points.len() as u32;
-        let vertex_offset = output.total_vertices;
-        for run in &mut part.runs {
-            run.sample_start += sample_offset;
-            run.sample_end += sample_offset;
-            run.vertex_offset += vertex_offset;
-        }
-        output.total_vertices += part.total_vertices;
-        output.runs.extend(part.runs);
-        output.extrude_points.extend(part.extrude_points);
-    }
-
-    output
-}
-
-fn make_indirect_buf(device: &wgpu::Device, vertex_count: u32) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("patinae.cartoon.indirect"),
-        contents: bytemuck::cast_slice(&[vertex_count, 1u32, 0u32, 0u32]),
-        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-    })
-}
-
-fn extrude_point_to_gpu(p: &ExtrudePoint) -> ExtrudePointGpu {
-    ExtrudePointGpu {
-        position: [p.position.x, p.position.y, p.position.z],
-        atom_idx: p.atom_idx,
-        orientation: [p.orientation.x, p.orientation.y, p.orientation.z],
-        _pad: 0,
-    }
 }
 
 #[repr(C)]
@@ -882,18 +926,28 @@ impl Representation for CartoonRep {
         };
         let backbone_vertex_count = vertex_layout.backbone_vertex_count;
         let total_vertices = vertex_layout.total_vertex_count;
-        let vertex_bytes = vertex_layout.total_vertex_bytes;
 
-        // ────── Host upload: convert to GPU types + upload ──────
-        let extrude_points_gpu: Vec<ExtrudePointGpu> = output
-            .extrude_points
-            .iter()
-            .map(extrude_point_to_gpu)
-            .collect();
+        let compact = output.compact_vertex_count;
+        let compact_layout = cartoon_vertex_layout(u64::from(compact), nucleic_vertices.len())
+            .expect("compact vertices are a subset of triangle corners");
+        let CartoonGeometryBytes {
+            vertex_bytes,
+            index_bytes,
+            indexed,
+        } = cartoon_geometry_bytes(
+            u64::from(total_vertices),
+            u64::from(compact_layout.total_vertex_count),
+        );
+
+        let storage_layout = if indexed {
+            compact_layout
+        } else {
+            vertex_layout
+        };
         let extrude_params = ExtrudeParams {
             n_runs: output.runs.len() as u32,
-            n_samples: extrude_points_gpu.len() as u32,
-            n_atoms,
+            corner_count: total_vertices,
+            compact_backbone_count: compact,
             quality: geom_settings.quality,
             // Cross-section dimensions used to live in `cartoon_extrude.wgsl`
             // as `const` literals. They now travel through this uniform so
@@ -908,15 +962,16 @@ impl Representation for CartoonRep {
             loop_radius: geom_settings.loop_radius,
             arrow_tip_scale: geom_settings.arrow_tip_scale,
             backbone_vertex_count,
-            _pad1: 0,
+            indexed: u32::from(indexed),
         };
-        let extrude_points_bytes = (extrude_points_gpu.len() as u64) * ExtrudePointGpu::SIZE;
+        let extrude_points_bytes = (output.extrude_points.len() as u64) * ExtrudePointGpu::SIZE;
         let runs_bytes = (output.runs.len() as u64) * std::mem::size_of::<RunDescriptor>() as u64;
         let storage_buffer_limit = cartoon_storage_buffer_limit(device.limits());
         let storage_buffers = [
             ("extrude_points", extrude_points_bytes),
             ("runs", runs_bytes),
             ("vertices", vertex_bytes),
+            ("indices", index_bytes),
         ];
         // Requesting adapter-aware limits can make the per-device storage
         // binding cap lower than high-end GPUs. Drop this rep gracefully
@@ -944,16 +999,13 @@ impl Representation for CartoonRep {
                 r.params_buf.size() < ExtrudeParams::SIZE
                     || r.extrude_points_buf.size() < extrude_points_bytes
                     || r.runs_buf.size() < runs_bytes
+                    || r.indexed != indexed
+                    || r.index_buf.size() < index_bytes
                     || r.vertex_buf.size() < vertex_bytes
             }
         };
 
         if need_realloc {
-            // Fresh allocation. The compute bind group is rebuilt against
-            // the new buffers; lazily here using a placeholder (rebuilt
-            // again in `dispatch_compute_build` against the actual
-            // `CartoonExtrudeCompute` from `RenderState` to ensure the
-            // BGL matches).
             let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("patinae.cartoon.params"),
                 contents: bytemuck::bytes_of(&extrude_params),
@@ -961,7 +1013,7 @@ impl Representation for CartoonRep {
             });
             let extrude_points_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("patinae.cartoon.extrude_points"),
-                contents: bytemuck::cast_slice(&extrude_points_gpu),
+                contents: bytemuck::cast_slice(&output.extrude_points),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             });
             let runs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -978,9 +1030,12 @@ impl Representation for CartoonRep {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let indirect_buf = make_indirect_buf(device, total_vertices);
-            // Bind group will be (re)built in `dispatch_compute_build`
-            // against the shared compute pipeline.
+            let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("patinae.cartoon.indices"),
+                size: index_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX,
+                mapped_at_creation: false,
+            });
             self.resources = Some(CartoonResources {
                 clusters: None,
                 backbone_vertex_count,
@@ -988,16 +1043,8 @@ impl Representation for CartoonRep {
                 extrude_points_buf,
                 runs_buf,
                 vertex_buf,
-                indirect_buf,
-                // Placeholder — replaced on first dispatch.
-                extrude_bg: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("patinae.cartoon.placeholder_bg"),
-                    layout: &device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("patinae.cartoon.placeholder_bgl"),
-                        entries: &[],
-                    }),
-                    entries: &[],
-                }),
+                index_buf,
+                indexed,
             });
         } else {
             let r = self.resources.as_mut().unwrap();
@@ -1005,14 +1052,10 @@ impl Representation for CartoonRep {
             queue.write_buffer(
                 &r.extrude_points_buf,
                 0,
-                bytemuck::cast_slice(&extrude_points_gpu),
+                bytemuck::cast_slice(&output.extrude_points),
             );
             queue.write_buffer(&r.runs_buf, 0, bytemuck::cast_slice(&output.runs));
-            queue.write_buffer(
-                &r.indirect_buf,
-                0,
-                bytemuck::cast_slice(&[total_vertices, 1u32, 0u32, 0u32]),
-            );
+
             r.backbone_vertex_count = backbone_vertex_count;
             r.clusters = None;
         }
@@ -1024,7 +1067,7 @@ impl Representation for CartoonRep {
                 .expect("cartoon resources allocated");
             queue.write_buffer(
                 &r.vertex_buf,
-                vertex_layout.nucleic_byte_offset,
+                storage_layout.nucleic_byte_offset,
                 bytemuck::cast_slice(&nucleic_vertices),
             );
         }
@@ -1045,7 +1088,7 @@ impl Representation for CartoonRep {
             usage.add(buffer_usage(&resources.extrude_points_buf));
             usage.add(buffer_usage(&resources.runs_buf));
             usage.add(buffer_usage(&resources.vertex_buf));
-            usage.add(buffer_usage(&resources.indirect_buf));
+            usage.add(buffer_usage(&resources.index_buf));
         }
         if let Some(occ) = self.clusters() {
             usage.add(occ.memory_usage());
@@ -1054,32 +1097,14 @@ impl Representation for CartoonRep {
     }
 
     fn record_translucent<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let r = match self.resources.as_ref() {
-            Some(r) => r,
-            None => return,
-        };
-        if self.vertex_count == 0 {
-            return;
+        if let Some(bg) = &self.render_params_bind_group {
+            pass.set_bind_group(3, bg, &[]);
+            self.draw_geometry(pass);
         }
-        let bg = match self.render_params_bind_group.as_ref() {
-            Some(b) => b,
-            None => return,
-        };
-        pass.set_bind_group(3, bg, &[]);
-        pass.set_vertex_buffer(0, r.vertex_buf.slice(..));
-        pass.draw_indirect(&r.indirect_buf, 0);
     }
 
     fn record_picking<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let r = match self.resources.as_ref() {
-            Some(r) => r,
-            None => return,
-        };
-        if self.vertex_count == 0 {
-            return;
-        }
-        pass.set_vertex_buffer(0, r.vertex_buf.slice(..));
-        pass.draw_indirect(&r.indirect_buf, 0);
+        self.draw_geometry(pass);
     }
 
     /// Record the cartoon extrude compute dispatch into the shared
@@ -1103,18 +1128,15 @@ impl Representation for CartoonRep {
             return false;
         }
         let compute_pipeline = &ctx.pipelines.cartoon_compute;
-        // Rebuild the compute bind group against the shared pipeline's
-        // BGL. We do it on every dispatch since `build()` may have
-        // reallocated the vertex/extrude/runs buffers and the previous
-        // bind group references stale buffers — cheap (4 entries).
-        r.extrude_bg = compute_pipeline.make_bind_group(
+        let extrude_bg = compute_pipeline.make_bind_group(
             ctx.device,
             &r.params_buf,
             &r.extrude_points_buf,
             &r.runs_buf,
             &r.vertex_buf,
+            &r.index_buf,
         );
-        compute_pipeline.dispatch(ctx.encoder, &r.extrude_bg, r.backbone_vertex_count);
+        compute_pipeline.dispatch(ctx.encoder, &extrude_bg, self.vertex_count);
         self.needs_dispatch = false;
         true
     }
@@ -1180,7 +1202,7 @@ fn cartoon_estimate(
         required_bytes: buffers
             .extrude_points
             .max(buffers.runs)
-            .max(buffers.vertices),
+            .max(buffers.largest_geometry_buffer),
         scratch_bytes: 0,
         capacity_bytes: buffers.capacity,
         quality: RepQualityLevel::Full,

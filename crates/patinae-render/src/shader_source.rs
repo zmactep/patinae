@@ -58,6 +58,7 @@ pub const SILHOUETTE_WGSL: &str = include_str!("shaders/postprocess/silhouette.w
 // Run-aware extrusion kernel. Reads `ExtrudePoint[]` + `RunDescriptor[]`
 // produced by `tessellation`, branches on `RunDescriptor.car_type`, emits
 // `StdVertex` triangles per the per-CartoonType emission rules.
+pub const CARTOON_EXPAND_WGSL: &str = include_str!("shaders/compute/cartoon_expand.wgsl");
 pub const CARTOON_EXTRUDE_WGSL: &str = include_str!("shaders/compute/cartoon_extrude.wgsl");
 
 pub const BUILD_SPHERE_WGSL: &str = include_str!("shaders/compute/build_sphere.wgsl");
@@ -275,6 +276,7 @@ mod tests {
             ("patinae.wboit_composite", WBOIT_COMPOSITE_WGSL),
             ("patinae.silhouette", SILHOUETTE_WGSL),
             ("patinae.cartoon_extrude", CARTOON_EXTRUDE_WGSL),
+            ("patinae.cartoon_expand", CARTOON_EXPAND_WGSL),
             ("patinae.build_sphere", BUILD_SPHERE_WGSL),
             ("patinae.build_stick", BUILD_STICK_WGSL),
             ("patinae.stick_lod_count", STICK_LOD_COUNT_WGSL),

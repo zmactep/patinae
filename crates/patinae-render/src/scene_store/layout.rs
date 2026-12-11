@@ -54,7 +54,8 @@ impl SceneStoreLayout {
                     },
                     storage_entry(STORAGE_BINDINGS[0]),
                     storage_entry(STORAGE_BINDINGS[1]),
-                    storage_entry(STORAGE_BINDINGS[2]),
+                    // Bond topology is consumed only by the stick and line compute passes.
+                    storage_compute_entry(STORAGE_BINDINGS[2]),
                     storage_entry(STORAGE_BINDINGS[3]),
                     storage_entry(STORAGE_BINDINGS[4]),
                     storage_entry(STORAGE_BINDINGS[5]),

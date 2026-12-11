@@ -1,13 +1,14 @@
 //! Renderer-owned GPU artifact descriptions.
 //!
-//! These types describe buffers that already exist inside `RenderState`.
+//! These types describe scene buffers and command-scoped geometry views.
 //! They intentionally do not contain ray-tracing concepts; plugin hosts can
-//! turn borrowed buffer refs into opaque ABI handles for any trusted GPU
+//! turn buffer references into opaque ABI handles for any trusted GPU
 //! plugin that wants to run compute work next to the renderer.
 //!
 //! A snapshot is a command-scoped view of renderer state after `RenderState`
 //! has synchronized its scene store and representation buffers. The snapshot
-//! borrows renderer buffers; callers must not retain it across mutable renderer
+//! borrows shared buffers and owns any triangle lists expanded for the command.
+//! Callers must not retain it across mutable renderer
 //! work, device recreation, or plugin command boundaries.
 //!
 //! # Layout Version
@@ -47,6 +48,8 @@
 //! `IndirectDraw` buffers store one WebGPU draw-indirect record of four `u32`
 //! lanes. `max_element_count` remains the allocation capacity for validation
 //! and bounds checks even when a GPU-side count source is authoritative.
+
+use std::borrow::Cow;
 
 use crate::picking::RepKind;
 
@@ -94,16 +97,16 @@ pub enum RenderArtifactPrimitiveTopology {
     LineList,
 }
 
-/// Borrowed renderer GPU buffer plus neutral layout metadata.
+/// Renderer GPU buffer plus neutral layout metadata.
 ///
 /// `stride` is the byte distance between logical elements for this role.
 /// `element_count` is the backing allocation count for role layouts that have
 /// fixed-size elements; draw-time counts may still come from a representation's
 /// count or indirect buffer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RenderArtifactBufferRef<'a> {
     pub role: RenderArtifactBufferRole,
-    pub buffer: &'a wgpu::Buffer,
+    pub buffer: Cow<'a, wgpu::Buffer>,
     pub size: u64,
     pub stride: u64,
     pub element_count: u64,
@@ -112,14 +115,14 @@ pub struct RenderArtifactBufferRef<'a> {
 impl<'a> RenderArtifactBufferRef<'a> {
     pub(crate) fn new(
         role: RenderArtifactBufferRole,
-        buffer: &'a wgpu::Buffer,
+        buffer: Cow<'a, wgpu::Buffer>,
         stride: u64,
         element_count: u64,
     ) -> Self {
         Self {
             role,
-            buffer,
             size: buffer.size(),
+            buffer,
             stride,
             element_count,
         }

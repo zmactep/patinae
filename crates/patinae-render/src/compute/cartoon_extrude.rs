@@ -7,14 +7,8 @@
 //!                                  vertex range, body_end, flags)`
 //!   - `ExtrudeParams`     uniform : counts + tube profile `quality`
 //!
-//! Output: the backbone prefix of a shared `StdVertex[]` storage+vertex
-//! buffer, exactly `backbone_vertex_count` entries, each one written by
-//! exactly one thread. CPU-authored nucleotide geometry may follow the prefix.
-//!
-//! Dispatch: 1D, `(backbone_vertex_count + 63) / 64` workgroups of 64 threads.
-//! Each thread looks up its run via a linear scan over `runs[]` (n_runs
-//! is < 100 typically) and emits the right vertex per the per-CartoonType
-//! emission rules.
+//! Each invocation writes one triangle corner index. The designated owner of each
+//! shared vertex also evaluates its extrusion. Flat geometry uses one vertex per corner.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -25,7 +19,7 @@ pub const WORKGROUP: u32 = 64;
 /// Mirrors `ExtrudeParams` in `cartoon_extrude.wgsl`. 48 B (three 16 B chunks).
 ///
 /// `quality` is the number of segments per tube profile (Loop / Oval). It
-/// MUST match `geom.quality` used by `compute_run_vertex_layout` on the
+/// MUST match `geom.quality` used by `PipelineOutput::append_run` on the
 /// CPU side — otherwise the per-vertex `local_vidx → (pair, k)` decode
 /// diverges from the slot allocation and the ribbon develops holes.
 ///
@@ -39,8 +33,8 @@ pub const WORKGROUP: u32 = 64;
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ExtrudeParams {
     pub n_runs: u32,
-    pub n_samples: u32,
-    pub n_atoms: u32,
+    pub corner_count: u32,
+    pub compact_backbone_count: u32,
     pub quality: u32,
     /// Helix oval **narrow** half-axis (along the normal).
     pub helix_width: f32,
@@ -59,9 +53,8 @@ pub struct ExtrudeParams {
     /// Exact writable backbone prefix length. The final rounded-up workgroup
     /// must not overwrite CPU-authored nucleotide vertices that follow it.
     pub backbone_vertex_count: u32,
-    /// Padding to keep `size_of::<ExtrudeParams>()` a multiple of 16 B
-    /// (WGSL uniform buffer requirement).
-    pub _pad1: u32,
+    /// Nonzero when triangle corners address a compact vertex buffer.
+    pub indexed: u32,
 }
 
 impl ExtrudeParams {
@@ -71,14 +64,14 @@ impl ExtrudeParams {
 const _: () = assert!(std::mem::size_of::<ExtrudeParams>() == 48);
 
 /// Mirrors `ExtrudePoint` in `cartoon_extrude.wgsl`. 32 B (vec3 +
-/// atom_idx, vec3 + pad).
+/// atom_idx, vec3 + tube_ring).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ExtrudePointGpu {
     pub position: [f32; 3],
     pub atom_idx: u32,
     pub orientation: [f32; 3],
-    pub _pad: u32,
+    pub tube_ring: u32,
 }
 
 impl ExtrudePointGpu {
@@ -88,6 +81,7 @@ impl ExtrudePointGpu {
 const _: () = assert!(std::mem::size_of::<ExtrudePointGpu>() == 32);
 
 pub struct CartoonExtrudeCompute {
+    expand: std::sync::OnceLock<wgpu::ComputePipeline>,
     pub pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -139,6 +133,17 @@ impl CartoonExtrudeCompute {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        // One u32 index per corner.
+                        min_binding_size: wgpu::BufferSize::new(4),
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -165,9 +170,72 @@ impl CartoonExtrudeCompute {
         });
 
         Self {
+            expand: Default::default(),
             pipeline,
             bind_group_layout,
         }
+    }
+
+    /// Expands a triangle-list range for consumers of the flat geometry format.
+    pub(crate) fn expand_range(
+        &self,
+        ctx: &crate::RenderContext,
+        vertices: &wgpu::Buffer,
+        indices: &wgpu::Buffer,
+        first: u32,
+        count: u32,
+    ) -> wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        let device = &ctx.device;
+        let pipeline = self.expand.get_or_init(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("patinae.cartoon.expand"),
+                source: wgpu::ShaderSource::Wgsl(
+                    shader_source::expand(shader_source::CARTOON_EXPAND_WGSL).into(),
+                ),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("patinae.cartoon.expand"),
+                layout: None,
+                module: &module,
+                entry_point: Some("expand"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("patinae.cartoon.export_corners"),
+            size: u64::from(count) * crate::representations::mesh::StdVertex::SIZE,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let offset = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("patinae.cartoon.export_offset"),
+            contents: bytemuck::bytes_of(&first),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let buffers = [vertices, indices, &output, &offset];
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patinae.cartoon.export"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: buffers[i].as_entire_binding(),
+            }),
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let (x, y) = super::split_1d_dispatch(count.div_ceil(WORKGROUP));
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        ctx.queue.submit([encoder.finish()]);
+        output
     }
 
     pub fn make_bind_group(
@@ -177,6 +245,7 @@ impl CartoonExtrudeCompute {
         extrude_points_buf: &wgpu::Buffer,
         runs_buf: &wgpu::Buffer,
         vertex_buf: &wgpu::Buffer,
+        index_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("patinae.cartoon_extrude.bg"),
@@ -198,6 +267,10 @@ impl CartoonExtrudeCompute {
                     binding: 3,
                     resource: vertex_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: index_buf.as_entire_binding(),
+                },
             ],
         })
     }
@@ -206,9 +279,9 @@ impl CartoonExtrudeCompute {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
-        backbone_vertex_count: u32,
+        corner_count: u32,
     ) {
-        let groups = backbone_vertex_count.div_ceil(WORKGROUP);
+        let groups = corner_count.div_ceil(WORKGROUP);
         let (wg_x, wg_y) = super::split_1d_dispatch(groups);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("patinae.cartoon_extrude.dispatch"),
@@ -237,6 +310,7 @@ mod tests {
         let prefix = WORKGROUP + 1;
         let params = ExtrudeParams {
             backbone_vertex_count: prefix,
+            corner_count: prefix,
             ..ExtrudeParams::zeroed()
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -257,7 +331,14 @@ mod tests {
             contents: &sentinel,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
-        let bind_group = pipeline.make_bind_group(&device, &uniform, &input, &input, &output);
+        let index = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bind_group =
+            pipeline.make_bind_group(&device, &uniform, &input, &input, &output, &index);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: sentinel.len() as u64,

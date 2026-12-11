@@ -1321,7 +1321,7 @@ use patinae_settings::{ResolvedSettings, Settings};
 use crate::capture::capture_rgba;
 
 #[cfg(test)]
-fn instance_test_molecule(rep: RepMask) -> ObjectMolecule {
+pub(super) fn instance_test_molecule(rep: RepMask) -> ObjectMolecule {
     let mut builder = MoleculeBuilder::new("copy-parity");
     for chain in ["A", "B"] {
         for residue in 0..4 {
@@ -1364,7 +1364,7 @@ fn instance_test_molecule(rep: RepMask) -> ObjectMolecule {
 }
 
 #[cfg(test)]
-fn instance_test_object<'a>(
+pub(super) fn instance_test_object<'a>(
     molecule: &'a ObjectMolecule,
     colors: &'a [[f32; 4]],
     rep: RepMask,
