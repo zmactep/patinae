@@ -1,0 +1,202 @@
+REMARK 900 1IGT chain F, fitted to E. Chain renamed to match source.
+HETATM    1  C1  NAG E   1       5.767 -20.195  -7.067  1.00138.48           C
+HETATM    2  C2  NAG E   1       6.084 -18.725  -7.433  1.00137.31           C
+HETATM    3  C3  NAG E   1       5.980 -18.515  -8.947  1.00133.46           C
+HETATM    4  C4  NAG E   1       6.890 -19.510  -9.666  1.00130.89           C
+HETATM    5  C5  NAG E   1       6.513 -20.940  -9.241  1.00129.20           C
+HETATM    6  C6  NAG E   1       7.431 -21.983  -9.846  1.00124.06           C
+HETATM    7  C7  NAG E   1       5.397 -17.369  -5.536  1.00138.38           C
+HETATM    8  C8  NAG E   1       4.359 -16.412  -4.961  1.00132.44           C
+HETATM    9  N2  NAG E   1       5.163 -17.811  -6.771  1.00140.41           N
+HETATM   10  O3  NAG E   1       6.352 -17.183  -9.278  1.00129.01           O
+HETATM   11  O4  NAG E   1       6.796 -19.354 -11.114  1.00133.90           O
+HETATM   12  O5  NAG E   1       6.620 -21.088  -7.804  1.00133.23           O
+HETATM   13  O6  NAG E   1       8.650 -22.045  -9.077  1.00123.35           O
+HETATM   14  O7  NAG E   1       6.376 -17.725  -4.871  1.00139.04           O
+HETATM   15  C1  NAG E   2       5.543 -19.139 -11.701  1.00134.11           C
+HETATM   16  C2  NAG E   2       5.274 -19.929 -12.997  1.00133.32           C
+HETATM   17  C3  NAG E   2       5.787 -19.182 -14.238  1.00129.80           C
+HETATM   18  C4  NAG E   2       5.286 -17.733 -14.248  1.00130.17           C
+HETATM   19  C5  NAG E   2       5.671 -17.016 -12.937  1.00132.52           C
+HETATM   20  C6  NAG E   2       5.084 -15.610 -12.872  1.00133.95           C
+HETATM   21  C7  NAG E   2       5.242 -22.277 -12.375  1.00135.18           C
+HETATM   22  C8  NAG E   2       5.963 -23.619 -12.405  1.00129.39           C
+HETATM   23  N2  NAG E   2       5.873 -21.254 -12.953  1.00136.23           N
+HETATM   24  O3  NAG E   2       5.340 -19.852 -15.411  1.00122.42           O
+HETATM   25  O4  NAG E   2       5.890 -17.018 -15.358  1.00131.53           O
+HETATM   26  O5  NAG E   2       5.185 -17.734 -11.759  1.00133.01           O
+HETATM   27  O6  NAG E   2       5.622 -14.866 -11.785  1.00136.03           O
+HETATM   28  O7  NAG E   2       4.153 -22.154 -11.807  1.00137.91           O
+HETATM   29  C1  BMA E   3       5.249 -16.980 -16.593  1.00133.81           C
+HETATM   30  C2  BMA E   3       5.661 -15.690 -17.320  1.00135.21           C
+HETATM   31  C3  BMA E   3       5.097 -15.671 -18.743  1.00134.66           C
+HETATM   32  C4  BMA E   3       5.512 -16.936 -19.466  1.00134.59           C
+HETATM   33  C5  BMA E   3       5.117 -18.179 -18.668  1.00137.69           C
+HETATM   34  C6  BMA E   3       5.674 -19.418 -19.340  1.00141.96           C
+HETATM   35  O2  BMA E   3       7.080 -15.604 -17.365  1.00133.43           O
+HETATM   36  O3  BMA E   3       5.617 -14.536 -19.470  1.00133.96           O
+HETATM   37  O4  BMA E   3       4.905 -16.967 -20.748  1.00132.69           O
+HETATM   38  O5  BMA E   3       5.686 -18.123 -17.343  1.00137.69           O
+HETATM   39  O6  BMA E   3       5.320 -20.609 -18.605  1.00147.77           O
+HETATM   40  C1  MAN E   4       6.054 -21.697 -19.093  1.00155.66           C
+HETATM   41  C2  MAN E   4       5.643 -23.002 -18.388  1.00160.11           C
+HETATM   42  C3  MAN E   4       6.222 -23.100 -16.966  1.00160.60           C
+HETATM   43  C4  MAN E   4       7.697 -22.703 -16.922  1.00160.72           C
+HETATM   44  C5  MAN E   4       7.882 -21.359 -17.612  1.00160.64           C
+HETATM   45  C6  MAN E   4       9.305 -20.850 -17.648  1.00162.71           C
+HETATM   46  O2  MAN E   4       6.062 -24.144 -19.180  1.00166.22           O
+HETATM   47  O3  MAN E   4       6.087 -24.430 -16.486  1.00159.04           O
+HETATM   48  O4  MAN E   4       8.123 -22.625 -15.569  1.00163.13           O
+HETATM   49  O5  MAN E   4       7.445 -21.472 -18.971  1.00157.58           O
+HETATM   50  O6  MAN E   4       9.419 -19.752 -18.544  1.00166.39           O
+HETATM   51  C1  NAG E   5       5.103 -24.693 -20.032  1.00170.09           C
+HETATM   52  C2  NAG E   5       5.741 -25.218 -21.308  1.00168.91           C
+HETATM   53  C3  NAG E   5       4.611 -25.655 -22.231  1.00168.40           C
+HETATM   54  C4  NAG E   5       3.775 -26.748 -21.541  1.00170.01           C
+HETATM   55  C5  NAG E   5       3.348 -26.323 -20.111  1.00173.13           C
+HETATM   56  C6  NAG E   5       2.796 -27.483 -19.287  1.00175.04           C
+HETATM   57  C7  NAG E   5       7.854 -24.125 -21.681  1.00162.97           C
+HETATM   58  C8  NAG E   5       8.620 -23.024 -22.396  1.00162.67           C
+HETATM   59  N2  NAG E   5       6.554 -24.202 -21.945  1.00165.89           N
+HETATM   60  O3  NAG E   5       5.160 -26.142 -23.447  1.00167.29           O
+HETATM   61  O4  NAG E   5       2.576 -27.021 -22.306  1.00167.71           O
+HETATM   62  O5  NAG E   5       4.460 -25.776 -19.357  1.00175.72           O
+HETATM   63  O6  NAG E   5       1.570 -27.965 -19.818  1.00174.56           O
+HETATM   64  O7  NAG E   5       8.422 -24.899 -20.911  1.00161.63           O
+HETATM   65  C1  GAL E   6       2.632 -27.248 -23.678  1.00162.05           C
+HETATM   66  C2  GAL E   6       3.221 -28.643 -23.966  1.00159.87           C
+HETATM   67  C3  GAL E   6       3.173 -28.961 -25.460  1.00161.19           C
+HETATM   68  C4  GAL E   6       1.818 -28.583 -26.060  1.00161.82           C
+HETATM   69  C5  GAL E   6       0.810 -28.240 -24.960  1.00161.13           C
+HETATM   70  C6  GAL E   6       0.450 -29.387 -24.010  1.00160.73           C
+HETATM   71  O2  GAL E   6       4.568 -28.708 -23.524  1.00155.85           O
+HETATM   72  O3  GAL E   6       3.418 -30.348 -25.662  1.00159.45           O
+HETATM   73  O4  GAL E   6       1.327 -29.659 -26.850  1.00163.27           O
+HETATM   74  O5  GAL E   6       1.282 -27.121 -24.171  1.00162.09           O
+HETATM   75  O6  GAL E   6       0.630 -29.025 -22.645  1.00158.81           O
+HETATM   76  C1  MAN E   7       4.677 -13.674 -20.049  1.00129.86           C
+HETATM   77  C2  MAN E   7       5.376 -12.788 -21.087  1.00128.25           C
+HETATM   78  C3  MAN E   7       6.395 -11.896 -20.396  1.00129.93           C
+HETATM   79  C4  MAN E   7       5.694 -11.081 -19.307  1.00131.92           C
+HETATM   80  C5  MAN E   7       4.949 -12.012 -18.338  1.00131.42           C
+HETATM   81  C6  MAN E   7       4.131 -11.267 -17.291  1.00129.95           C
+HETATM   82  O2  MAN E   7       4.406 -11.952 -21.751  1.00126.43           O
+HETATM   83  O3  MAN E   7       6.975 -11.017 -21.350  1.00131.23           O
+HETATM   84  O4  MAN E   7       6.656 -10.306 -18.604  1.00132.85           O
+HETATM   85  O5  MAN E   7       4.041 -12.863 -19.071  1.00129.86           O
+HETATM   86  O6  MAN E   7       3.638 -12.151 -16.288  1.00129.44           O
+HETATM   87  C1  NAG E   8       3.745 -12.497 -22.839  1.00131.61           C
+HETATM   88  C2  NAG E   8       2.439 -11.739 -23.072  1.00133.06           C
+HETATM   89  C3  NAG E   8       1.713 -12.354 -24.276  1.00133.96           C
+HETATM   90  C4  NAG E   8       2.643 -12.285 -25.494  1.00132.20           C
+HETATM   91  C5  NAG E   8       3.990 -12.956 -25.174  1.00132.66           C
+HETATM   92  C6  NAG E   8       5.010 -12.822 -26.288  1.00133.71           C
+HETATM   93  C7  NAG E   8       1.357 -12.850 -21.192  1.00126.28           C
+HETATM   94  C8  NAG E   8       0.491 -12.679 -19.955  1.00124.76           C
+HETATM   95  N2  NAG E   8       1.611 -11.734 -21.874  1.00129.21           N
+HETATM   96  O3  NAG E   8       0.512 -11.641 -24.546  1.00136.04           O
+HETATM   97  O4  NAG E   8       2.030 -12.929 -26.606  1.00127.37           O
+HETATM   98  O5  NAG E   8       4.587 -12.368 -23.991  1.00132.52           O
+HETATM   99  O6  NAG E   8       6.291 -13.261 -25.854  1.00136.38           O
+HETATM  100  O7  NAG E   8       1.757 -13.961 -21.541  1.00124.40           O
+CONECT    1    2   12
+CONECT    2    1    3    9
+CONECT    3    2    4   10
+CONECT    4    3    5   11
+CONECT    5    4    6   12
+CONECT    6    5   13
+CONECT    7    8    9   14
+CONECT    8    7
+CONECT    9    2    7
+CONECT   10    3
+CONECT   11    4   15
+CONECT   12    1    5
+CONECT   13    6
+CONECT   14    7
+CONECT   15   11   16   26
+CONECT   16   15   17   23
+CONECT   17   16   18   24
+CONECT   18   17   19   25
+CONECT   19   18   20   26
+CONECT   20   19   27
+CONECT   21   22   23   28
+CONECT   22   21
+CONECT   23   16   21
+CONECT   24   17
+CONECT   25   18   29
+CONECT   26   15   19
+CONECT   27   20
+CONECT   28   21
+CONECT   29   25   30   38
+CONECT   30   29   31   35
+CONECT   31   30   32   36
+CONECT   32   31   33   37
+CONECT   33   32   34   38
+CONECT   34   33   39
+CONECT   35   30
+CONECT   36   31   76
+CONECT   37   32
+CONECT   38   29   33
+CONECT   39   34   40
+CONECT   40   39   41   49
+CONECT   41   40   42   46
+CONECT   42   41   43   47
+CONECT   43   42   44   48
+CONECT   44   43   45   49
+CONECT   45   44   50
+CONECT   46   41   51
+CONECT   47   42
+CONECT   48   43
+CONECT   49   40   44
+CONECT   50   45
+CONECT   51   46   52   62
+CONECT   52   51   53   59
+CONECT   53   52   54   60
+CONECT   54   53   55   61
+CONECT   55   54   56   62
+CONECT   56   55   63
+CONECT   57   58   59   64
+CONECT   58   57
+CONECT   59   52   57
+CONECT   60   53
+CONECT   61   54   65
+CONECT   62   51   55
+CONECT   63   56
+CONECT   64   57
+CONECT   65   61   66   74
+CONECT   66   65   67   71
+CONECT   67   66   68   72
+CONECT   68   67   69   73
+CONECT   69   68   70   74
+CONECT   70   69   75
+CONECT   71   66
+CONECT   72   67
+CONECT   73   68
+CONECT   74   65   69
+CONECT   75   70
+CONECT   76   36   77   85
+CONECT   77   76   78   82
+CONECT   78   77   79   83
+CONECT   79   78   80   84
+CONECT   80   79   81   85
+CONECT   81   80   86
+CONECT   82   77   87
+CONECT   83   78
+CONECT   84   79
+CONECT   85   76   80
+CONECT   86   81
+CONECT   87   82   88   98
+CONECT   88   87   89   95
+CONECT   89   88   90   96
+CONECT   90   89   91   97
+CONECT   91   90   92   98
+CONECT   92   91   99
+CONECT   93   94   95  100
+CONECT   94   93
+CONECT   95   88   93
+CONECT   96   89
+CONECT   97   90
+CONECT   98   87   91
+CONECT   99   92
+CONECT  100   93
+END

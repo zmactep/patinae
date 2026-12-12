@@ -1,6 +1,6 @@
 {
   "name": "@patinae/viewer",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Embeddable WebGPU molecular visualization component powered by Patinae",
   "type": "module",
   "main": "dist/patinae-viewer.js",
@@ -17,24 +17,15 @@
     "pkg"
   ],
   "scripts": {
-    "wasm:build": "wasm-pack build --target web --out-dir pkg --no-opt -- --locked",
+    "wasm:build": "node build-wasm.mjs",
     "dev": "npm run wasm:build && vite",
     "build": "npm run wasm:build && vite build",
-    "build:ci": "wasm-pack build --dev --target web --out-dir pkg --no-opt -- --locked && vite build",
+    "build:ci": "npm run wasm:build -- --dev && vite build",
     "preview": "vite preview"
   },
   "devDependencies": {
     "typescript": "^5.4",
-    "vite": "^6.0",
-    "wasm-pack": "^0.15"
-  },
-  "overrides": {
-    "wasm-pack": {
-      "binary-install": {
-        "axios": "^1.15.0",
-        "tar": "^7.5.13"
-      }
-    }
+    "vite": "^6.0"
   },
   "keywords": [
     "patinae",
@@ -55,7 +46,6 @@
   },
   "allowScripts": {
     "esbuild@0.25.12": true,
-    "fsevents@2.3.3": true,
-    "wasm-pack@0.15.0": true
+    "fsevents@2.3.3": true
   }
 }

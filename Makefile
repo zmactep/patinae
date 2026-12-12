@@ -15,7 +15,7 @@
 
 APP_NAME       := Patinae
 BUNDLE_ID      := me.yakovlev.patinae
-VERSION        := 0.5.4
+VERSION        := 0.5.5
 BINARY_NAME    := patinae
 
 CARGO          ?= cargo
