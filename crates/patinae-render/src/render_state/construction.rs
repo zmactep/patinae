@@ -25,18 +25,18 @@ use crate::passes::shadow::DirectionalShadowPass;
 use crate::picking::pass::PickingPass;
 use crate::picking::readback::PickReadbacks;
 use crate::picking::{PickingMode, RenderConfig};
-use crate::pipelines::cartoon::{CartoonParamsLayout, CartoonPipeline};
-use crate::pipelines::depth_prepass::{DepthPrepassLayouts, DepthPrepassPipelines};
-use crate::pipelines::dot::{DotParamsLayout, DotPipeline};
-use crate::pipelines::ellipsoid::{EllipsoidParamsLayout, EllipsoidPipeline};
+use crate::pipelines::cartoon::CartoonParamsLayout;
+use crate::pipelines::dot::{self, DotParamsLayout};
+use crate::pipelines::ellipsoid::EllipsoidParamsLayout;
 use crate::pipelines::line::LinePipeline;
 use crate::pipelines::map::{MapParamsLayout, MapPipeline};
-use crate::pipelines::mesh::{MeshParamsLayout, MeshPipeline};
-use crate::pipelines::sphere::{SphereParamsLayout, SpherePipeline};
-use crate::pipelines::stick::{StickParamsLayout, StickPipeline};
+use crate::pipelines::mesh::MeshParamsLayout;
+use crate::pipelines::sphere::SphereParamsLayout;
+use crate::pipelines::stick::StickParamsLayout;
 use crate::pipelines::stroke::StrokePipeline;
-use crate::pipelines::surface::{SurfaceParamsLayout, SurfacePipeline};
+use crate::pipelines::surface::SurfaceParamsLayout;
 use crate::pipelines::wboit_composite::WboitComposite;
+use crate::pipelines::{DrawPipelines, TrianglePipelines};
 use crate::postprocess::marking::MarkingPass;
 use crate::postprocess::raster_aa::RasterAaPass;
 use crate::postprocess::ssao_compose::SsaoComposePass;
@@ -198,13 +198,13 @@ impl RenderState {
 
         report_stage("compute pipelines");
 
-        let sphere_pipeline = SpherePipeline::new(&ctx, &scene_layout, &sphere_params_layout);
+        let sphere_pipeline = DrawPipelines::sphere(&ctx, &scene_layout, &sphere_params_layout);
 
-        let stick_pipeline = StickPipeline::new(&ctx, &scene_layout, &stick_params_layout);
+        let stick_pipeline = DrawPipelines::stick(&ctx, &scene_layout, &stick_params_layout);
 
         let line_pipeline = LinePipeline::new(&ctx, &scene_layout);
 
-        let dot_pipeline = DotPipeline::new(&ctx, &scene_layout, &dot_params_layout);
+        let dot_pipeline = dot::overlay_pipeline(&ctx, &scene_layout, &dot_params_layout);
 
         let map_params_layout = MapParamsLayout::new(&ctx.device);
 
@@ -214,28 +214,16 @@ impl RenderState {
 
         let mesh_params_layout = MeshParamsLayout::new(&ctx.device);
 
-        let mesh_pipeline = MeshPipeline::new(&ctx, &scene_layout, &mesh_params_layout);
+        let mesh_pipeline = DrawPipelines::mesh(&ctx, &scene_layout, &mesh_params_layout);
 
         let ellipsoid_pipeline =
-            EllipsoidPipeline::new(&ctx, &scene_layout, &ellipsoid_params_layout);
+            DrawPipelines::ellipsoid(&ctx, &scene_layout, &ellipsoid_params_layout);
 
-        let cartoon_pipeline = CartoonPipeline::new(&ctx, &scene_layout, &cartoon_params_layout);
+        let cartoon_pipeline =
+            TrianglePipelines::cartoon(&ctx, &scene_layout, &cartoon_params_layout);
 
-        let surface_pipeline = SurfacePipeline::new(&ctx, &scene_layout, &surface_params_layout);
-
-        let depth_prepass = DepthPrepassPipelines::new(
-            &ctx,
-            &DepthPrepassLayouts {
-                scene: &scene_layout,
-                sphere: &sphere_params_layout,
-                stick: &stick_params_layout,
-                ellipsoid: &ellipsoid_params_layout,
-                cartoon: &cartoon_params_layout,
-                surface: &surface_params_layout,
-                mesh: &mesh_params_layout,
-                dot: &dot_params_layout,
-            },
-        );
+        let surface_pipeline =
+            TrianglePipelines::surface(&ctx, &scene_layout, &surface_params_layout);
 
         report_stage("render pipelines");
 
@@ -337,7 +325,6 @@ impl RenderState {
                 ellipsoid_pipeline,
                 cartoon_pipeline,
                 surface_pipeline,
-                depth_prepass,
                 cull_pipeline,
             },
 

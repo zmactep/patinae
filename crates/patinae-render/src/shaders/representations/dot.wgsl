@@ -6,7 +6,6 @@
 
 // {{INCLUDE_FRAME}}
 // {{INCLUDE_SCENE}}
-// {{INCLUDE_WBOIT}}
 
 struct DotAtomInstance {
     @location(0) center: vec3<f32>,
@@ -26,7 +25,6 @@ struct DotDrawParams {
 
 struct VsOut {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) view_z: f32,
     @location(1) @interpolate(flat) group: u32,
     @location(2) uv: vec2<f32>,
 };
@@ -54,23 +52,9 @@ fn vs_main(instance: DotAtomInstance, @builtin(vertex_index) vertex_index: u32) 
     let offset = corner * dot_params.radius_px * pixel_to_clip * clip.w;
     clip = vec4<f32>(clip.x + offset.x, clip.y + offset.y, clip.z, clip.w);
     out.clip_position = clip;
-    out.view_z = -view_pos.z;
     out.group = instance.group_id;
     out.uv = corner;
     return out;
-}
-
-@fragment
-fn fs_main(input: VsOut) -> TranslucentOut {
-    if dot(input.uv, input.uv) > 1.0 {
-        discard;
-    }
-    let global_id = obj.atom_offset + input.group;
-    if !scene_visible(global_id) {
-        discard;
-    }
-    let base = scene_dot_color(global_id);
-    return write_translucent(base.rgb, base.a, input.view_z, frame.clip.w);
 }
 
 @fragment
@@ -84,20 +68,4 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     }
     let base = scene_dot_color(global_id);
     return vec4<f32>(base.rgb, 1.0);
-}
-
-@fragment
-fn fs_depth(input: VsOut) {
-    if dot(input.uv, input.uv) > 1.0 {
-        discard;
-    }
-    let global_id = obj.atom_offset + input.group;
-    if !scene_visible(global_id) {
-        discard;
-    }
-    let base = scene_dot_color(global_id);
-    if base.a < 0.999 {
-        discard;
-    }
-    return;
 }

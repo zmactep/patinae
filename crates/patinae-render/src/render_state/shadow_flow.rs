@@ -4,7 +4,7 @@ use super::math::{
 use super::state::{RenderState, SceneBounds, ShadowPassMode};
 use crate::passes::atlas_ao::AtlasAoKey;
 use crate::passes::lighting::{LightingOcclusionUniforms, MAX_ATLAS_DIRECTIONS};
-use crate::representations::catalog;
+use crate::pipelines::DrawPass;
 #[cfg(feature = "stats")]
 use crate::stats::Pass as StatsPass;
 
@@ -98,7 +98,7 @@ impl RenderState {
         });
         pass.set_bind_group(0, &self.lighting.directional_shadow.frame_bind_group, &[]);
         pass.set_bind_group(1, &self.ctx.lighting.depth_pass_bind_group, &[]);
-        self.draw_shadow_geometry(&mut pass);
+        self.draw_geometry(&mut pass, DrawPass::Shadow, &self.scene.draw_order);
     }
 
     fn record_atlas_ao_shadow_pass(
@@ -201,7 +201,7 @@ impl RenderState {
                 continue;
             };
             pass.set_bind_group(0, frame_bg, &[]);
-            self.draw_shadow_geometry(&mut pass);
+            self.draw_geometry(&mut pass, DrawPass::Shadow, &self.scene.draw_order);
         }
     }
 
@@ -212,37 +212,6 @@ impl RenderState {
             };
             if entry.rep.casts_shadow() {
                 entry.rep.prepare_shadow_depth(encoder, &self.ctx.queue);
-            }
-        }
-    }
-
-    fn draw_shadow_geometry<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let mut current = None;
-        for key in &self.scene.draw_order {
-            let Some(entry) = self.scene.reps.get(key) else {
-                continue;
-            };
-            if !entry.rep.casts_shadow() {
-                continue;
-            }
-            let kind = entry.rep.kind();
-            let native_lines = catalog::uses_native_lines(entry.rep.as_ref());
-            if current != Some((kind, native_lines)) {
-                let Some(pipeline) = catalog::entry(kind)
-                    .and_then(|rep| rep.shadow_pipeline(&self.geometry, native_lines))
-                else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                current = Some((kind, native_lines));
-            }
-            let store = &self.scene.scene_store;
-            let Some(bg) = store.bind_group() else {
-                continue;
-            };
-            for &offset in store.draw_offsets(crate::picking::ObjectId(key.0)) {
-                pass.set_bind_group(2, bg, &[offset]);
-                entry.rep.record_shadow_depth(pass);
             }
         }
     }

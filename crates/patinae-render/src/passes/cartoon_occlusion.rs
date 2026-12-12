@@ -13,6 +13,7 @@ use crate::compute::split_1d_dispatch;
 use crate::context::RenderContext;
 use crate::memory::{buffer_usage, estimate_texture_bytes, GpuMemoryUsage};
 use crate::pipelines::cartoon::OccludedCartoonPipeline;
+use crate::pipelines::TrianglePipelines;
 #[cfg(test)]
 use crate::representations::mesh::StdVertex;
 use crate::scene_store::SceneStoreLayout;
@@ -89,10 +90,14 @@ pub(crate) struct CartoonOcclusionPass {
 }
 
 impl CartoonOcclusionPass {
-    pub(crate) fn new(ctx: &RenderContext, scene_layout: &SceneStoreLayout) -> Self {
+    pub(crate) fn new(
+        ctx: &RenderContext,
+        scene_layout: &SceneStoreLayout,
+        cartoon: &TrianglePipelines,
+    ) -> Self {
         Self {
             compute: CartoonOcclusionCompute::new(ctx),
-            draw: OccludedCartoonPipeline::new(ctx, scene_layout),
+            draw: OccludedCartoonPipeline::new(ctx, scene_layout, cartoon),
             pyramid: None,
         }
     }
@@ -882,8 +887,7 @@ fn cartoon_occlusion_far_plane_guard_matches_stock_less() {
     let (scene_layout, store, obj_offset) =
         build_test_scene_store(&ctx.device, &ctx.queue, &[[1.0, 0.0, 0.0, 1.0]]);
     let params_layout = crate::pipelines::cartoon::CartoonParamsLayout::new(&ctx.device);
-    let stock_pipe =
-        crate::pipelines::cartoon::CartoonPipeline::new(&ctx, &scene_layout, &params_layout);
+    let stock_pipe = TrianglePipelines::cartoon(&ctx, &scene_layout, &params_layout);
 
     // Full-screen triangle lying exactly on the far plane.
     let verts = [
@@ -899,14 +903,14 @@ fn cartoon_occlusion_far_plane_guard_matches_stock_less() {
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     {
         let mut pass = test_color_pass(&mut enc, &stock.color_view, &stock.depth, true);
-        pass.set_pipeline(&stock_pipe.pipeline_opaque);
+        pass.set_pipeline(&stock_pipe.filtered.opaque);
         pass.set_bind_group(0, &ctx.frame.bind_group, &[]);
         pass.set_bind_group(1, &ctx.lighting.bind_group, &[]);
         pass.set_bind_group(2, store.bind_group().expect("scene bg"), &[obj_offset]);
         rep.draw(&mut pass);
     }
 
-    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout);
+    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout, &stock_pipe);
     assert!(occ.prepare_depth(&ctx.device, &candidate.depth, width, height));
     assert!(rep.prepare(&occ, &mut enc, &ctx.device));
     // Force the single cluster visible via indirect args so the fragment
@@ -962,8 +966,7 @@ fn cartoon_occlusion_coplanar_z_tie_matches_stock_order() {
         ],
     );
     let params_layout = crate::pipelines::cartoon::CartoonParamsLayout::new(&ctx.device);
-    let stock_pipe =
-        crate::pipelines::cartoon::CartoonPipeline::new(&ctx, &scene_layout, &params_layout);
+    let stock_pipe = TrianglePipelines::cartoon(&ctx, &scene_layout, &params_layout);
 
     // 34 triangles = 102 vertices -> cluster 0 (full 32 tris) + cluster 1 (partial 2 tris).
     // Tri 0 (cluster 0, atom 0 = RED) covers the full screen at z = 0.5.
@@ -1016,7 +1019,7 @@ fn cartoon_occlusion_coplanar_z_tie_matches_stock_order() {
     // Reference: Cartoon (Less) -> Surface (Less).
     {
         let mut pass = test_color_pass(&mut enc, &stock.color_view, &stock.depth, true);
-        pass.set_pipeline(&stock_pipe.pipeline_opaque);
+        pass.set_pipeline(&stock_pipe.filtered.opaque);
         pass.set_bind_group(0, &ctx.frame.bind_group, &[]);
         pass.set_bind_group(1, &ctx.lighting.bind_group, &[]);
         pass.set_bind_group(2, store.bind_group().expect("scene bg"), &[obj_offset]);
@@ -1025,12 +1028,12 @@ fn cartoon_occlusion_coplanar_z_tie_matches_stock_order() {
     }
 
     // Candidate: Surface (Less) -> Hi-Z + Cull -> Cartoon reverse (LessEqual).
-    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout);
+    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout, &stock_pipe);
     assert!(occ.prepare_depth(&ctx.device, &candidate.depth, width, height));
     assert!(cartoon_rep.prepare(&occ, &mut enc, &ctx.device));
     {
         let mut pass = test_color_pass(&mut enc, &candidate.color_view, &candidate.depth, true);
-        pass.set_pipeline(&stock_pipe.pipeline_opaque);
+        pass.set_pipeline(&stock_pipe.filtered.opaque);
         pass.set_bind_group(0, &ctx.frame.bind_group, &[]);
         pass.set_bind_group(1, &ctx.lighting.bind_group, &[]);
         pass.set_bind_group(2, store.bind_group().expect("scene bg"), &[obj_offset]);
@@ -1112,7 +1115,8 @@ fn cartoon_occlusion_odd_viewport_near_plane_and_multi_camera_submit() {
     away_uniforms.view_proj = away_uniforms.view;
     cam_away.upload(&ctx.queue, &away_uniforms);
 
-    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout);
+    let stock_pipe = TrianglePipelines::cartoon(&ctx, &scene_layout, &params_layout);
+    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout, &stock_pipe);
     assert!(occ.prepare_depth(&ctx.device, &targets.depth, width, height));
 
     let mut enc = ctx.device.create_command_encoder(&Default::default());
@@ -1198,7 +1202,8 @@ fn cartoon_occlusion_lifecycle_and_cache_invalidation() {
     let depth1 = TestTargets::new(&ctx.device, 32, 32).depth;
     let depth2 = TestTargets::new(&ctx.device, 32, 32).depth;
 
-    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout);
+    let stock_pipe = TrianglePipelines::cartoon(&ctx, &scene_layout, &params_layout);
+    let mut occ = CartoonOcclusionPass::new(&ctx, &scene_layout, &stock_pipe);
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     assert!(!rep.prepare(&occ, &mut enc, &ctx.device));
     assert!(occ.prepare_depth(&ctx.device, &depth1, 32, 32));

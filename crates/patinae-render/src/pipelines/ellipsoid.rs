@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::{DrawPipelines, DrawShader};
 use crate::representations::ellipsoid::EllipsoidInstance;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::ELLIPSOID_WGSL;
@@ -65,18 +65,13 @@ impl EllipsoidParamsLayout {
     }
 }
 
-pub struct EllipsoidPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
-}
-
-impl EllipsoidPipeline {
-    pub fn new(
+impl DrawPipelines {
+    pub(crate) fn ellipsoid(
         ctx: &RenderContext,
         scene_layout: &SceneStoreLayout,
         ellipsoid_layout: &EllipsoidParamsLayout,
     ) -> Self {
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.ellipsoid",
             ELLIPSOID_WGSL,
@@ -89,9 +84,6 @@ impl EllipsoidPipeline {
             EllipsoidInstance::vertex_layout(),
             wgpu::PrimitiveTopology::TriangleList,
         );
-        Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
-        }
+        shader.pipelines(ctx)
     }
 }

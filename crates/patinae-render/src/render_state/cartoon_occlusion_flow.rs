@@ -48,6 +48,7 @@ impl RenderState {
                 _ => return 0,
             };
             if entry.draw_phase != DrawPhase::Opaque
+                || scene.scene_store.needs_raw_draw(ObjectId(id))
                 || !scene.scene_store.can_draw_unfiltered(ObjectId(id), mask)
             {
                 return 0;
@@ -87,10 +88,13 @@ impl RenderState {
             self.release_cartoon_occlusion_targets();
             return 0;
         }
-        let pass = self
-            .screen
-            .cartoon_occlusion
-            .get_or_insert_with(|| CartoonOcclusionPass::new(&self.ctx, &self.scene.scene_layout));
+        let pass = self.screen.cartoon_occlusion.get_or_insert_with(|| {
+            CartoonOcclusionPass::new(
+                &self.ctx,
+                &self.scene.scene_layout,
+                &self.geometry.cartoon_pipeline,
+            )
+        });
         let targets = &self.targets;
         if !pass.prepare_depth(
             &self.ctx.device,

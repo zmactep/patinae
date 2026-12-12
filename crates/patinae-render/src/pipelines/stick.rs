@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::{DrawPipelines, DrawShader};
 use crate::representations::stick::StickInstance;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::STICK_WGSL;
@@ -67,18 +67,13 @@ impl StickParamsLayout {
     }
 }
 
-pub struct StickPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
-}
-
-impl StickPipeline {
-    pub fn new(
+impl DrawPipelines {
+    pub(crate) fn stick(
         ctx: &RenderContext,
         scene_layout: &SceneStoreLayout,
         stick_layout: &StickParamsLayout,
     ) -> Self {
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.stick",
             STICK_WGSL,
@@ -91,10 +86,7 @@ impl StickPipeline {
             StickInstance::vertex_layout(),
             wgpu::PrimitiveTopology::TriangleList,
         );
-        Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
-        }
+        shader.pipelines(ctx)
     }
 }
 

@@ -7,9 +7,11 @@
 use patinae_mol::{DirtyFlags, RepMask};
 
 use crate::compute::cull::CullPipeline;
+use crate::context::RenderContext;
 use crate::memory::{RepBudgetRequest, RepMemoryEstimate, RepQualityLevel};
 use crate::picking::pass::{IdPassPurpose, PickingPass};
-use crate::picking::RepKind;
+use crate::picking::{ObjectId, RepKind};
+use crate::pipelines::DrawPass;
 use crate::render_input::RenderObjectInput;
 use crate::render_state::state::GeometryRuntime;
 use crate::representations::cartoon::CartoonRep;
@@ -20,6 +22,7 @@ use crate::representations::sphere::SphereRep;
 use crate::representations::stick::StickRep;
 use crate::representations::surface::SurfaceRep;
 use crate::representations::{DrawPhase, Representation};
+use crate::scene_store::SceneStore;
 
 pub(crate) fn uses_native_lines(rep: &dyn Representation) -> bool {
     rep.as_any()
@@ -68,23 +71,51 @@ impl RepCatalogEntry {
         dirty.intersects(self.budget_invalidating_dirty)
     }
 
-    pub(crate) fn color_pipeline<'a>(
+    pub(crate) fn draw_pipeline<'a>(
         &self,
+        ctx: &RenderContext,
         geometry: &'a GeometryRuntime,
-        phase: DrawPhase,
-        native_lines: bool,
+        store: &SceneStore,
+        object: ObjectId,
+        pass: DrawPass,
+        rep: &dyn Representation,
     ) -> Option<&'a wgpu::RenderPipeline> {
-        if native_lines {
-            return Some(match phase {
-                DrawPhase::Opaque => &geometry.line_pipeline.native.opaque,
-                DrawPhase::Wboit => &geometry.line_pipeline.native.translucent,
-                DrawPhase::FastOverlay => return None,
-            });
-        }
-        match phase {
-            DrawPhase::Opaque => self.opaque_pipeline(geometry),
-            DrawPhase::Wboit => self.wboit_pipeline(geometry),
-            DrawPhase::FastOverlay => self.fast_overlay_pipeline(geometry),
+        let standard = match self.kind {
+            RepKind::Sphere => &geometry.sphere_pipeline,
+            RepKind::Stick => &geometry.stick_pipeline,
+            RepKind::Line if uses_native_lines(rep) => &geometry.line_pipeline.native,
+            RepKind::Line => &geometry.line_pipeline.standard,
+            RepKind::Dot => {
+                return matches!(pass, DrawPass::Color(DrawPhase::FastOverlay))
+                    .then_some(&geometry.dot_pipeline);
+            }
+            RepKind::Mesh => &geometry.mesh_pipeline,
+            RepKind::Surface | RepKind::Cartoon | RepKind::Ribbon => {
+                let surface = self.kind == RepKind::Surface;
+                let triangles = if surface {
+                    &geometry.surface_pipeline
+                } else {
+                    &geometry.cartoon_pipeline
+                };
+                // Only surface also benefits from specializing the translucent pass.
+                match pass {
+                    DrawPass::Color(phase)
+                        if (surface || phase == DrawPhase::Opaque)
+                            && store.can_draw_unfiltered(object, self.mask) =>
+                    {
+                        return triangles.unfiltered(ctx, phase);
+                    }
+                    _ => &triangles.filtered,
+                }
+            }
+            RepKind::Ellipsoid => &geometry.ellipsoid_pipeline,
+            _ => return None,
+        };
+        match pass {
+            DrawPass::Color(DrawPhase::Opaque) => Some(&standard.opaque),
+            DrawPass::Color(DrawPhase::Wboit) => standard.translucent.as_ref(),
+            DrawPass::Color(DrawPhase::FastOverlay) => None,
+            DrawPass::Shadow => standard.shadow.as_ref(),
         }
     }
 
@@ -113,25 +144,6 @@ impl RepCatalogEntry {
         }
     }
 
-    pub(crate) fn shadow_pipeline<'a>(
-        &self,
-        geometry: &'a GeometryRuntime,
-        native_lines: bool,
-    ) -> Option<&'a wgpu::RenderPipeline> {
-        match self.kind {
-            RepKind::Sphere => Some(&geometry.depth_prepass.sphere),
-            RepKind::Stick => Some(&geometry.depth_prepass.stick),
-            RepKind::Line if native_lines => Some(&geometry.depth_prepass.line_native),
-            RepKind::Line => Some(&geometry.depth_prepass.line),
-            RepKind::Dot => Some(&geometry.depth_prepass.dot),
-            RepKind::Mesh => Some(&geometry.depth_prepass.mesh),
-            RepKind::Surface => Some(&geometry.depth_prepass.surface),
-            RepKind::Cartoon | RepKind::Ribbon => Some(&geometry.depth_prepass.cartoon),
-            RepKind::Ellipsoid => Some(&geometry.depth_prepass.ellipsoid),
-            _ => None,
-        }
-    }
-
     pub(crate) fn cull_pipeline<'a>(
         &self,
         cull: &'a CullPipeline,
@@ -154,50 +166,6 @@ impl RepCatalogEntry {
             RepKind::Dot => "patinae.cull.dot",
             RepKind::Ellipsoid => "patinae.cull.ellipsoid",
             _ => "patinae.cull.unknown",
-        }
-    }
-
-    fn opaque_pipeline<'a>(
-        &self,
-        geometry: &'a GeometryRuntime,
-    ) -> Option<&'a wgpu::RenderPipeline> {
-        match self.kind {
-            RepKind::Sphere => Some(&geometry.sphere_pipeline.pipeline_opaque),
-            RepKind::Stick => Some(&geometry.stick_pipeline.pipeline_opaque),
-            RepKind::Line => Some(&geometry.line_pipeline.pipeline_opaque),
-            RepKind::Dot => Some(&geometry.dot_pipeline.pipeline_opaque),
-            RepKind::Mesh => Some(&geometry.mesh_pipeline.pipeline_opaque),
-            RepKind::Surface => Some(&geometry.surface_pipeline.pipeline_opaque),
-            RepKind::Cartoon | RepKind::Ribbon => Some(&geometry.cartoon_pipeline.pipeline_opaque),
-            RepKind::Ellipsoid => Some(&geometry.ellipsoid_pipeline.pipeline_opaque),
-            _ => None,
-        }
-    }
-
-    fn wboit_pipeline<'a>(
-        &self,
-        geometry: &'a GeometryRuntime,
-    ) -> Option<&'a wgpu::RenderPipeline> {
-        match self.kind {
-            RepKind::Sphere => Some(&geometry.sphere_pipeline.pipeline),
-            RepKind::Stick => Some(&geometry.stick_pipeline.pipeline),
-            RepKind::Line => Some(&geometry.line_pipeline.pipeline),
-            RepKind::Dot => Some(&geometry.dot_pipeline.pipeline),
-            RepKind::Mesh => Some(&geometry.mesh_pipeline.pipeline),
-            RepKind::Surface => Some(&geometry.surface_pipeline.pipeline),
-            RepKind::Cartoon | RepKind::Ribbon => Some(&geometry.cartoon_pipeline.pipeline),
-            RepKind::Ellipsoid => Some(&geometry.ellipsoid_pipeline.pipeline),
-            _ => None,
-        }
-    }
-
-    fn fast_overlay_pipeline<'a>(
-        &self,
-        geometry: &'a GeometryRuntime,
-    ) -> Option<&'a wgpu::RenderPipeline> {
-        match self.kind {
-            RepKind::Dot => Some(&geometry.dot_pipeline.pipeline_fast_overlay),
-            _ => None,
         }
     }
 }

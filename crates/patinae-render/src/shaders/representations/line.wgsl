@@ -3,12 +3,10 @@
 
 // {{INCLUDE_FRAME}}
 // {{INCLUDE_SCENE}}
-// {{INCLUDE_WBOIT}}
 // {{INCLUDE_LINE_QUAD}}
 
 struct VsOut {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) view_z: f32,
     @location(1) @interpolate(flat) groups: vec2<u32>,
     @location(4) group_t: f32,
     @location(2) @interpolate(linear) local: vec2<f32>,
@@ -30,7 +28,6 @@ fn vs_main(
     );
 
     out.clip_position = quad.clip_position;
-    out.view_z = quad.view_z;
     out.groups = instance.groups;
     out.group_t = quad.group_t;
     out.local = quad.local;
@@ -39,19 +36,6 @@ fn vs_main(
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return out;
-}
-
-@fragment
-fn fs_main(input: VsOut) -> TranslucentOut {
-    if line_quad_outside(input.local, input.span) {
-        discard;
-    }
-    let global_id = obj.atom_offset + select(input.groups.x, input.groups.y, input.group_t > 0.5);
-    if !scene_visible(global_id) {
-        discard;
-    }
-    let base = scene_line_color(global_id);
-    return write_translucent(base.rgb, base.a, input.view_z, frame.clip.w);
 }
 
 @fragment

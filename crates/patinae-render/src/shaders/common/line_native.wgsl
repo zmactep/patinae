@@ -7,7 +7,6 @@ struct LineInstance {
 };
 struct NativeLineVertex {
     clip_position: vec4<f32>,
-    view_z: f32,
 };
 fn line_native_vertex(vid: u32, p0: vec3<f32>, p1: vec3<f32>) -> NativeLineVertex {
     var out: NativeLineVertex;
@@ -15,7 +14,6 @@ fn line_native_vertex(vid: u32, p0: vec3<f32>, p1: vec3<f32>) -> NativeLineVerte
     let world = select(select(p0, p1, vid == 3u), 0.5 * (p0 + p1), vid == 1u || vid == 2u);
     let view = (frame.view * vec4<f32>(scene_position(world), 1.0)).xyz;
     out.clip_position = frame.proj * vec4<f32>(view, 1.0);
-    out.view_z = -view.z;
     // Most lines need only the native vertex above. A view-space collinearity
     // test reserves projection/clipping work for the otherwise invisible
     // end-on case. Relative tolerance handles rotated perspective cameras.
@@ -54,7 +52,5 @@ fn line_native_vertex(vid: u32, p0: vec3<f32>, p1: vec3<f32>) -> NativeLineVerte
     let pixel = floor((endpoint.xy / endpoint.w + 1.0) * viewport * 0.5) + 0.5;
     let offset = vec2<f32>(select(-0.5, 0.5, (vid % 2u) == 1u), 0.0);
     out.clip_position = vec4<f32>(((pixel + offset) * 2.0 / viewport - 1.0) * endpoint.w, endpoint.z, endpoint.w);
-    let endpoint_view = frame.proj_inv * endpoint;
-    out.view_z = -endpoint_view.z / endpoint_view.w;
     return out;
 }

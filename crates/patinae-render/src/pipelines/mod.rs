@@ -16,7 +16,6 @@
 //! `translucent_color_targets()` for the WBOIT path.
 
 pub mod cartoon;
-pub mod depth_prepass;
 pub mod dot;
 pub mod ellipsoid;
 pub mod line;
@@ -30,222 +29,176 @@ pub mod wboit_composite;
 
 use crate::context::RenderContext;
 use crate::frame::{ACCUM_FORMAT, DEPTH_FORMAT, REVEAL_FORMAT};
+use crate::representations::DrawPhase;
 use crate::shader_source;
 
-/// Twin draw pipelines emitted by [`build_draw_pair`]. Every geometric
-/// representation owns one of these; opaque / translucent reps choose at
-/// draw time which to bind.
-pub(crate) struct DrawPipelinePair {
-    /// WBOIT pipeline — used when the rep contains any per-atom α < 1.
-    /// Writes (accum, reveal); depth is read-only against the prepass.
-    pub translucent: wgpu::RenderPipeline,
-    /// Opaque fast-path — single host-format target, writes depth.
-    /// Selected when every per-atom alpha is fully opaque.
-    pub opaque: wgpu::RenderPipeline,
-}
-
-/// Shared scaffolding for every per-rep draw pipeline. Emits one shader
-/// module, one [`wgpu::PipelineLayout`] (over the supplied BGLs), and a
-/// translucent / opaque pair that differ only in the four fields needed
-/// for the depth-writing opaque path: `depth_write_enabled`, `depth_compare`,
-/// `fragment.entry_point` (`fs_main` vs `fs_opaque`) and the colour
-/// targets.
-///
-/// `label_prefix` follows the existing `patinae.<rep>` convention; the
-/// downstream labels are `<prefix>.shader`, `<prefix>.pipeline_layout`,
-/// `<prefix>.pipeline`, `<prefix>.pipeline_opaque` — kept bit-identical
-/// to the pre-extraction call sites so wgpu state caches don't churn.
-pub(crate) fn build_draw_pair(
-    ctx: &RenderContext,
-    label_prefix: &str,
-    wgsl: &str,
-    bgls: &[&wgpu::BindGroupLayout],
-    vertex_layout: wgpu::VertexBufferLayout<'static>,
-    topology: wgpu::PrimitiveTopology,
-) -> DrawPipelinePair {
-    build_draw_pair_with_shader(ctx, label_prefix, wgsl, bgls, vertex_layout, topology).0
-}
-
+/// Reuse one shader module and layout for all passes over the same geometry.
 struct DrawShader {
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
+    vertex: wgpu::VertexBufferLayout<'static>,
+    topology: wgpu::PrimitiveTopology,
+    label: &'static str,
 }
 
-// A representation with additional opaque variants can reuse the compiled module and layout.
-fn build_draw_pair_with_shader(
-    ctx: &RenderContext,
-    label_prefix: &str,
-    wgsl: &str,
-    bgls: &[&wgpu::BindGroupLayout],
-    vertex_layout: wgpu::VertexBufferLayout<'static>,
-    topology: wgpu::PrimitiveTopology,
-) -> (DrawPipelinePair, DrawShader) {
-    let device = &ctx.device;
-
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&format!("{label_prefix}.shader")),
-        source: wgpu::ShaderSource::Wgsl(shader_source::expand(wgsl).into()),
-    });
-    let bind_group_layouts: Vec<_> = bgls.iter().map(|layout| Some(*layout)).collect();
-
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("{label_prefix}.pipeline_layout")),
-        bind_group_layouts: &bind_group_layouts,
-        immediate_size: 0,
-    });
-
-    let vertex_layout = Some(vertex_layout);
-    let vertex_buffers = std::slice::from_ref(&vertex_layout);
-
-    let translucent_targets = translucent_color_targets();
-    let translucent = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("{label_prefix}.pipeline")),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: vertex_buffers,
-        },
-        primitive: wgpu::PrimitiveState {
-            topology,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(crate::frame::MAIN_DEPTH.closer_or_equal()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &translucent_targets,
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-
-    let shader = DrawShader { module, layout };
-    let opaque = build_opaque_draw_pipeline(
-        ctx,
-        &format!("{label_prefix}.pipeline_opaque"),
-        &shader,
-        vertex_buffers,
-        topology,
-        "fs_opaque",
-    );
-    (
-        DrawPipelinePair {
-            translucent,
-            opaque,
-        },
-        shader,
-    )
+#[derive(Clone, Copy)]
+pub(crate) enum DrawPass {
+    Color(DrawPhase),
+    Shadow,
 }
 
-fn build_opaque_draw_pipeline(
-    ctx: &RenderContext,
-    label: &str,
-    shader: &DrawShader,
-    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
-    topology: wgpu::PrimitiveTopology,
-    fragment: &str,
-) -> wgpu::RenderPipeline {
-    let device = &ctx.device;
-    let DrawShader { module, layout } = shader;
-    let opaque_targets = opaque_color_target(ctx.color_format);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
+impl DrawShader {
+    fn new(
+        ctx: &RenderContext,
+        label: &'static str,
+        wgsl: &str,
+        layouts: &[&wgpu::BindGroupLayout],
+        vertex: wgpu::VertexBufferLayout<'static>,
+        topology: wgpu::PrimitiveTopology,
+    ) -> Self {
+        let module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&format!("{label}.shader")),
+                source: wgpu::ShaderSource::Wgsl(shader_source::expand(wgsl).into()),
+            });
+        let layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&format!("{label}.pipeline_layout")),
+                bind_group_layouts: &layouts.iter().copied().map(Some).collect::<Vec<_>>(),
+                immediate_size: 0,
+            });
+        Self {
             module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: vertex_buffers,
-        },
-        primitive: wgpu::PrimitiveState {
+            layout,
+            vertex,
             topology,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(crate::frame::MAIN_DEPTH.closer()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: &opaque_targets,
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+            label,
+        }
+    }
+
+    fn pipeline(
+        &self,
+        ctx: &RenderContext,
+        pass: DrawPass,
+        unfiltered: bool,
+    ) -> wgpu::RenderPipeline {
+        use crate::frame::{LIGHT_DEPTH, MAIN_DEPTH};
+        let (suffix, fragment, write, compare, targets): (_, _, _, _, &[_]) = match pass {
+            DrawPass::Color(DrawPhase::Opaque) => (
+                "pipeline_opaque",
+                "fs_opaque",
+                true,
+                MAIN_DEPTH.closer(),
+                &opaque_color_target(ctx.color_format),
+            ),
+            DrawPass::Color(DrawPhase::Wboit) => (
+                "pipeline",
+                "fs_main",
+                false,
+                MAIN_DEPTH.closer_or_equal(),
+                &translucent_color_targets(),
+            ),
+            DrawPass::Color(DrawPhase::FastOverlay) => (
+                "fast_overlay.pipeline",
+                "fs_opaque",
+                false,
+                MAIN_DEPTH.closer_or_equal(),
+                &opaque_color_target(ctx.color_format),
+            ),
+            DrawPass::Shadow => ("shadow", "fs_depth", true, LIGHT_DEPTH.closer(), &[]),
+        };
+        let variant = if unfiltered { ".unfiltered" } else { "" };
+        ctx.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("{}.{suffix}{variant}", self.label)),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(self.vertex.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: self.topology,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if unfiltered {
+                            &[("FULL_VISIBILITY", 1.0)]
+                        } else {
+                            &[]
+                        },
+                        ..Default::default()
+                    },
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    fn color(&self, ctx: &RenderContext, phase: DrawPhase) -> wgpu::RenderPipeline {
+        self.pipeline(ctx, DrawPass::Color(phase), false)
+    }
+
+    fn pipelines(&self, ctx: &RenderContext) -> DrawPipelines {
+        DrawPipelines {
+            opaque: self.color(ctx, DrawPhase::Opaque),
+            translucent: Some(self.color(ctx, DrawPhase::Wboit)),
+            shadow: Some(self.pipeline(ctx, DrawPass::Shadow, false)),
+        }
+    }
 }
 
-/// Single-target overlay pipeline. Used by visual surface samples such as
-/// dots: depth-tested against solid geometry, no WBOIT targets, no depth write.
-pub(crate) fn build_fast_overlay_pipeline(
-    ctx: &RenderContext,
-    label_prefix: &str,
-    wgsl: &str,
-    bgls: &[&wgpu::BindGroupLayout],
-    vertex_layout: wgpu::VertexBufferLayout<'static>,
-    topology: wgpu::PrimitiveTopology,
-) -> wgpu::RenderPipeline {
-    let device = &ctx.device;
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&format!("{label_prefix}.shader")),
-        source: wgpu::ShaderSource::Wgsl(shader_source::expand(wgsl).into()),
-    });
-    let bind_group_layouts: Vec<_> = bgls.iter().map(|layout| Some(*layout)).collect();
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("{label_prefix}.pipeline_layout")),
-        bind_group_layouts: &bind_group_layouts,
-        immediate_size: 0,
-    });
-    let vertex_buffers = [Some(vertex_layout)];
-    let color_targets = opaque_color_target(ctx.color_format);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("{label_prefix}.pipeline")),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &vertex_buffers,
-        },
-        primitive: wgpu::PrimitiveState {
-            topology,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(crate::frame::MAIN_DEPTH.closer_or_equal()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_opaque"),
-            compilation_options: Default::default(),
-            targets: &color_targets,
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+pub(crate) struct DrawPipelines {
+    pub(crate) opaque: wgpu::RenderPipeline,
+    pub(crate) translucent: Option<wgpu::RenderPipeline>,
+    pub(crate) shadow: Option<wgpu::RenderPipeline>,
+}
+
+/// Surface and cartoon use the same indexed geometry for either visibility mode.
+pub(crate) struct TrianglePipelines {
+    pub(crate) filtered: DrawPipelines,
+    shader: DrawShader,
+    opaque: std::sync::OnceLock<wgpu::RenderPipeline>,
+    translucent: std::sync::OnceLock<wgpu::RenderPipeline>,
+}
+
+impl TrianglePipelines {
+    fn new(ctx: &RenderContext, shader: DrawShader) -> Self {
+        Self {
+            filtered: shader.pipelines(ctx),
+            shader,
+            opaque: Default::default(),
+            translucent: Default::default(),
+        }
+    }
+
+    pub(crate) fn unfiltered(
+        &self,
+        ctx: &RenderContext,
+        phase: DrawPhase,
+    ) -> Option<&wgpu::RenderPipeline> {
+        let slot = match phase {
+            DrawPhase::Opaque => &self.opaque,
+            DrawPhase::Wboit => &self.translucent,
+            DrawPhase::FastOverlay => return None,
+        };
+        Some(slot.get_or_init(|| self.shader.pipeline(ctx, DrawPass::Color(phase), true)))
+    }
 }
 
 /// Single host-format target with no blending and full color/depth write.

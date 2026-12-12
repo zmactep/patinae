@@ -591,7 +591,7 @@ pub struct SceneStore {
     /// Savings from reallocating inherited buffers, measured on each flush after a scene swap.
     reused_capacity_savings: Option<u64>,
     slots: HashMap<u32, SourceObject>,
-    geometry_aliases: HashMap<u32, ObjectSlot>,
+    geometry_aliases: HashMap<u32, SourceObject>,
     instance_tables: HashMap<u32, patinae_mol::instancing::InstanceTable>,
     draw_offsets: HashMap<u32, Vec<u32>>,
     /// Linear allocation watermarks. Slot reclamation is left for a future
@@ -648,11 +648,14 @@ impl SceneStore {
         }
     }
 
-    pub fn slot(&self, object_id: ObjectId) -> Option<&ObjectSlot> {
+    fn source(&self, object_id: ObjectId) -> Option<&SourceObject> {
         self.slots
             .get(&object_id.0)
-            .map(|source| &source.slot)
             .or_else(|| self.geometry_aliases.get(&object_id.0))
+    }
+
+    pub fn slot(&self, object_id: ObjectId) -> Option<&ObjectSlot> {
+        self.source(object_id).map(|source| &source.slot)
     }
 
     pub fn has_slot(&self, object_id: ObjectId) -> bool {
@@ -660,10 +663,11 @@ impl SceneStore {
     }
 
     pub(crate) fn can_draw_unfiltered(&self, object: ObjectId, rep: patinae_mol::RepMask) -> bool {
-        self.slots
-            .get(&object.0)
+        // A transform changes positions, not visibility. An instanced source
+        // can mix subsets, so only its individual geometry aliases qualify.
+        self.source(object)
             .is_some_and(|source| source.fully_visible_reps.is_visible(rep))
-            && !self.needs_raw_draw(object)
+            && !self.instance_tables.contains_key(&object.0)
     }
 
     pub fn bind_group(&self) -> Option<&wgpu::BindGroup> {

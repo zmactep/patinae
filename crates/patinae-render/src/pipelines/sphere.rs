@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::{DrawPipelines, DrawShader};
 use crate::representations::sphere::SphereInstance;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::SPHERE_WGSL;
@@ -68,22 +68,13 @@ impl SphereParamsLayout {
     }
 }
 
-pub struct SpherePipeline {
-    /// WBOIT pipeline — used when the rep contains any per-atom α < 1.
-    /// Writes (accum, reveal); depth is read-only against the prepass.
-    pub pipeline: wgpu::RenderPipeline,
-    /// Opaque fast-path — single host-format target, writes depth.
-    /// Selected when every per-atom alpha is fully opaque.
-    pub pipeline_opaque: wgpu::RenderPipeline,
-}
-
-impl SpherePipeline {
-    pub fn new(
+impl DrawPipelines {
+    pub(crate) fn sphere(
         ctx: &RenderContext,
         scene_layout: &SceneStoreLayout,
         sphere_layout: &SphereParamsLayout,
     ) -> Self {
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.sphere",
             SPHERE_WGSL,
@@ -96,10 +87,7 @@ impl SpherePipeline {
             SphereInstance::vertex_layout(),
             wgpu::PrimitiveTopology::TriangleList,
         );
-        Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
-        }
+        shader.pipelines(ctx)
     }
 }
 

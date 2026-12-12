@@ -56,8 +56,14 @@ fn cartoon_rep_bit() -> u32 {
     return REP_BIT_CARTOON;
 }
 
-fn cartoon_visible(atom: AtomGpu) -> bool {
-    return scene_atom_in_rep(atom, cartoon_rep_bit());
+override FULL_VISIBILITY: bool = false;
+
+fn check_cartoon_visibility(global_id: u32) {
+    if !FULL_VISIBILITY {
+        if !scene_in_subset(global_id) || !scene_atom_in_rep(scene_atom(global_id), cartoon_rep_bit()) {
+            discard;
+        }
+    }
 }
 
 // {{INCLUDE_STD_VERTEX}}
@@ -85,7 +91,7 @@ fn cartoon_vs_out(position: vec3<f32>, normal_oct: u32, group_id: u32, flags: u3
     return out;
 }
 
-fn cartoon_shade_opaque(input: VsOut, front_facing: bool, global_id: u32) -> vec4<f32> {
+fn cartoon_color(input: VsOut, front_facing: bool, global_id: u32) -> vec4<f32> {
     var n = normalize(input.view_normal);
     if ((input.flags & FLAG_TWO_SIDED) != 0u) && !front_facing {
         n = -n;
@@ -96,7 +102,7 @@ fn cartoon_shade_opaque(input: VsOut, front_facing: bool, global_id: u32) -> vec
     lit = apply_shadow(lit, input.world_pos);
     lit = apply_fog(lit, -input.view_pos.z);
     lit = apply_depth_cue(lit, -input.view_pos.z);
-    return vec4<f32>(lit, 1.0);
+    return vec4<f32>(lit, base.a);
 }
 
 @vertex
@@ -132,36 +138,17 @@ fn vs_pull_reverse(
 @fragment
 fn fs_main(input: VsOut, @builtin(front_facing) front_facing: bool) -> TranslucentOut {
     let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    let atom = scene_atom(global_id);
-    if !cartoon_visible(atom) {
-        discard;
-    }
-    var n = normalize(input.view_normal);
-    if ((input.flags & FLAG_TWO_SIDED) != 0u) && !front_facing {
-        n = -n;
-    }
-    let base = cartoon_base_color(global_id);
-    let view_dir = -input.view_pos;
-    var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
-    let alpha_mul = scene_atom_cartoon_alpha(atom, cartoon_params.alpha_mul);
-    let alpha = base.a * alpha_mul;
-    let z_view = -input.view_pos.z;
-    return write_translucent(lit, alpha, z_view, frame.clip.w);
+    check_cartoon_visibility(global_id);
+    let color = cartoon_color(input, front_facing, global_id);
+    let alpha = color.a * scene_atom_cartoon_alpha(scene_atom(global_id), cartoon_params.alpha_mul);
+    return write_translucent(color.rgb, alpha, -input.view_pos.z, frame.clip.w);
 }
 
 @fragment
 fn fs_opaque(input: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    let atom = scene_atom(global_id);
-    if !cartoon_visible(atom) {
-        discard;
-    }
-    return cartoon_shade_opaque(input, front_facing, global_id);
+    check_cartoon_visibility(global_id);
+    return vec4<f32>(cartoon_color(input, front_facing, global_id).rgb, 1.0);
 }
 
 // Full-visibility opaque fragment shader for reverse-order `closer_or_equal` draws.
@@ -177,17 +164,14 @@ fn fs_opaque_full_vis(
         discard;
     }
     let global_id = obj.atom_offset + input.group;
-    return cartoon_shade_opaque(input, front_facing, global_id);
+    return vec4<f32>(cartoon_color(input, front_facing, global_id).rgb, 1.0);
 }
 
 @fragment
 fn fs_depth(input: VsOut) {
     let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
+    check_cartoon_visibility(global_id);
     let atom = scene_atom(global_id);
-    if !cartoon_visible(atom) {
-        discard;
-    }
     let base = cartoon_base_color(global_id);
     let alpha_mul = scene_atom_cartoon_alpha(atom, cartoon_params.alpha_mul);
     let alpha = base.a * alpha_mul;

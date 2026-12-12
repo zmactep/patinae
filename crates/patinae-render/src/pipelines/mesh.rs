@@ -8,17 +8,14 @@
 //! - 1: shadow placeholder (`RenderContext`)
 //! - 2: [`SceneStoreLayout`] — scene-wide LUTs + `obj` dynamic-uniform
 //! - 3: [`MeshParamsLayout`] — per-rep alpha multiplier
-//!
-//! Reuses `StdVertex` from the mesh module; only difference vs
-//! `SurfacePipeline` is `PrimitiveTopology::LineList`.
 
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
-use crate::representations::mesh::StdVertex;
+use crate::pipelines::{DrawPipelines, DrawShader};
+use crate::representations::{mesh::StdVertex, DrawPhase};
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::MESH_WGSL;
 
@@ -71,13 +68,8 @@ impl MeshParamsLayout {
     }
 }
 
-pub struct MeshPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
-}
-
-impl MeshPipeline {
-    pub fn new(
+impl DrawPipelines {
+    pub(crate) fn mesh(
         ctx: &RenderContext,
         scene_layout: &SceneStoreLayout,
         mesh_layout: &MeshParamsLayout,
@@ -88,7 +80,7 @@ impl MeshPipeline {
             &scene_layout.bind_group_layout,
             &mesh_layout.bind_group_layout,
         ];
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.mesh",
             MESH_WGSL,
@@ -97,8 +89,9 @@ impl MeshPipeline {
             wgpu::PrimitiveTopology::LineList,
         );
         Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
+            opaque: shader.color(ctx, DrawPhase::Opaque),
+            translucent: Some(shader.color(ctx, DrawPhase::Wboit)),
+            shadow: None,
         }
     }
 }

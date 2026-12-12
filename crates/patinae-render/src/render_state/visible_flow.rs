@@ -1,5 +1,6 @@
 use super::state::*;
 use crate::picking::ObjectId;
+use crate::pipelines::DrawPass;
 use crate::render_input::RenderMapMode;
 use crate::representations::catalog;
 use crate::representations::DrawPhase;
@@ -58,6 +59,67 @@ impl RenderState {
             .count() as u32
     }
 
+    fn draw_color_geometry<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        frame: &RenderFrame<'_>,
+        phase: DrawPhase,
+        keys: &[(u32, crate::RepKind)],
+    ) {
+        pass.set_bind_group(0, frame.uniform_bind_group, &[]);
+        pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
+        self.draw_geometry(pass, DrawPass::Color(phase), keys);
+    }
+
+    pub(super) fn draw_geometry<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        draw: DrawPass,
+        keys: &[(u32, crate::RepKind)],
+    ) {
+        let store = &self.scene.scene_store;
+        let Some(bg) = store.bind_group() else { return };
+        let mut current = None;
+        for key in keys {
+            let Some(entry) = self.scene.reps.get(key) else {
+                continue;
+            };
+            match draw {
+                DrawPass::Color(phase) if entry.draw_phase != phase => continue,
+                DrawPass::Shadow if !entry.rep.casts_shadow() => continue,
+                _ => {}
+            }
+            let object = ObjectId(key.0);
+            let Some(rep) = catalog::entry(entry.rep.kind()) else {
+                continue;
+            };
+            let Some(pipeline) = rep.draw_pipeline(
+                &self.ctx,
+                &self.geometry,
+                store,
+                object,
+                draw,
+                entry.rep.as_ref(),
+            ) else {
+                continue;
+            };
+            // Adjacent objects of the same kind can have different visibility.
+            if current != Some(pipeline) {
+                pass.set_pipeline(pipeline);
+                current = Some(pipeline);
+            }
+            let raw = matches!(draw, DrawPass::Shadow) || store.needs_raw_draw(object);
+            for &offset in store.draw_offsets(object) {
+                pass.set_bind_group(2, bg, &[offset]);
+                if raw {
+                    entry.rep.record_shadow_depth(pass);
+                } else {
+                    entry.rep.record_translucent(pass);
+                }
+            }
+        }
+    }
+
     pub(super) fn record_opaque_pass(
         &self,
         frame: &RenderFrame<'_>,
@@ -99,47 +161,8 @@ impl RenderState {
             multiview_mask: None,
         });
 
-        pass.set_bind_group(0, frame.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
-        let mut current = None;
         let (cartoons, ordinary) = self.scene.draw_order.split_at(frame.deferred_cartoons);
-        for key in ordinary {
-            let Some(entry) = self.scene.reps.get(key) else {
-                continue;
-            };
-            if entry.draw_phase != DrawPhase::Opaque {
-                continue;
-            }
-            let kind = entry.rep.kind();
-            let native_lines = catalog::uses_native_lines(entry.rep.as_ref());
-            if current != Some((kind, native_lines)) {
-                let Some(pipeline) = catalog::entry(kind).and_then(|rep| {
-                    rep.color_pipeline(&self.geometry, DrawPhase::Opaque, native_lines)
-                }) else {
-                    continue;
-                };
-                let pipeline = if kind == crate::picking::RepKind::Surface && !cartoons.is_empty() {
-                    // This pass contains only fully visible, opaque surfaces.
-                    self.geometry.surface_pipeline.unfiltered(&self.ctx)
-                } else {
-                    pipeline
-                };
-                pass.set_pipeline(pipeline);
-                current = Some((kind, native_lines));
-            }
-            let store = &self.scene.scene_store;
-            let Some(bg) = store.bind_group() else {
-                continue;
-            };
-            for &offset in store.draw_offsets(ObjectId(key.0)) {
-                pass.set_bind_group(2, bg, &[offset]);
-                if store.needs_raw_draw(ObjectId(key.0)) {
-                    entry.rep.record_shadow_depth(&mut pass);
-                } else {
-                    entry.rep.record_translucent(&mut pass);
-                }
-            }
-        }
+        self.draw_color_geometry(&mut pass, frame, DrawPhase::Opaque, ordinary);
         self.record_maps_opaque(&mut pass);
         drop(pass);
         if !cartoons.is_empty() {
@@ -222,40 +245,12 @@ impl RenderState {
             multiview_mask: None,
         });
 
-        pass.set_bind_group(0, frame.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
-        let mut current = None;
-        for key in &self.scene.draw_order[range] {
-            let Some(entry) = self.scene.reps.get(key) else {
-                continue;
-            };
-            if entry.draw_phase != DrawPhase::Wboit {
-                continue;
-            }
-            let kind = entry.rep.kind();
-            let native_lines = catalog::uses_native_lines(entry.rep.as_ref());
-            if current != Some((kind, native_lines)) {
-                let Some(pipeline) = catalog::entry(kind).and_then(|rep| {
-                    rep.color_pipeline(&self.geometry, DrawPhase::Wboit, native_lines)
-                }) else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                current = Some((kind, native_lines));
-            }
-            let store = &self.scene.scene_store;
-            let Some(bg) = store.bind_group() else {
-                continue;
-            };
-            for &offset in store.draw_offsets(ObjectId(key.0)) {
-                pass.set_bind_group(2, bg, &[offset]);
-                if store.needs_raw_draw(ObjectId(key.0)) {
-                    entry.rep.record_shadow_depth(&mut pass);
-                } else {
-                    entry.rep.record_translucent(&mut pass);
-                }
-            }
-        }
+        self.draw_color_geometry(
+            &mut pass,
+            frame,
+            DrawPhase::Wboit,
+            &self.scene.draw_order[range],
+        );
         if last {
             self.record_maps_translucent(&mut pass);
         }
@@ -302,40 +297,12 @@ impl RenderState {
             multiview_mask: None,
         });
 
-        pass.set_bind_group(0, frame.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
-        let mut current = None;
-        for key in &self.scene.draw_order {
-            let Some(entry) = self.scene.reps.get(key) else {
-                continue;
-            };
-            if entry.draw_phase != DrawPhase::FastOverlay {
-                continue;
-            }
-            let kind = entry.rep.kind();
-            let native_lines = catalog::uses_native_lines(entry.rep.as_ref());
-            if current != Some((kind, native_lines)) {
-                let Some(pipeline) = catalog::entry(kind).and_then(|rep| {
-                    rep.color_pipeline(&self.geometry, DrawPhase::FastOverlay, native_lines)
-                }) else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                current = Some((kind, native_lines));
-            }
-            let store = &self.scene.scene_store;
-            let Some(bg) = store.bind_group() else {
-                continue;
-            };
-            for &offset in store.draw_offsets(ObjectId(key.0)) {
-                pass.set_bind_group(2, bg, &[offset]);
-                if store.needs_raw_draw(ObjectId(key.0)) {
-                    entry.rep.record_shadow_depth(&mut pass);
-                } else {
-                    entry.rep.record_translucent(&mut pass);
-                }
-            }
-        }
+        self.draw_color_geometry(
+            &mut pass,
+            frame,
+            DrawPhase::FastOverlay,
+            &self.scene.draw_order,
+        );
     }
 
     pub(super) fn record_wboit_composite(
@@ -534,4 +501,54 @@ fn gpu_split_wboit_preserves_both_meshes() {
         .iter()
         .any(|p| p[0] > p[1] && p[2] > p[1]));
     assert_eq!(split, single);
+}
+
+#[test]
+#[ignore = "requires a GPU; checks visibility changes between adjacent draws"]
+fn gpu_mesh_visibility_is_per_object_and_refreshes() {
+    use super::sync_flow::{instance_test_device, instance_test_molecule, instance_test_object};
+    use crate::{FrameUniforms, RenderInput, SceneLod};
+    use patinae_mol::{DirtyFlags, RepMask};
+    use patinae_settings::{ResolvedSettings, Settings};
+
+    let (device, queue) = instance_test_device();
+    let mut state = RenderState::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (128, 128));
+    let frame = FrameUniforms::default()
+        .with_test_camera(20., 6., false, (0., 40.))
+        .with_flat_lighting();
+    let red = [[1., 0., 0., 1.]; 24];
+    let blue = [[0., 0., 1., 1.]; 24];
+    let mut settings = ResolvedSettings::resolve(&Settings::default(), None);
+    settings.surface.transparency = 0.5;
+    for rep in [RepMask::CARTOON, RepMask::RIBBON, RepMask::SURFACE] {
+        let left = instance_test_molecule(rep);
+        let mut right = instance_test_molecule(rep);
+        for (index, visible) in [true, false, true].into_iter().enumerate() {
+            for atom in right.atoms_mut() {
+                atom.repr.visible_reps = if visible { rep } else { RepMask::NONE };
+            }
+            let mut objects = [
+                instance_test_object(&left, &red, rep, 1, None),
+                instance_test_object(&right, &blue, rep, 2, None),
+            ];
+            objects[0].transform[3][0] = -1003.5;
+            objects[1].transform[3][0] = -997.5;
+            if index != 0 {
+                objects[0].dirty = DirtyFlags::empty();
+                objects[1].dirty = DirtyFlags::VISIBILITY;
+            }
+            let input = RenderInput {
+                objects: &objects,
+                maps: &[],
+                strokes: &[],
+                settings: &settings,
+                lod: SceneLod::Auto,
+            };
+            let pixels =
+                crate::capture::capture_rgba(&mut state, 128, 128, &frame, &input).unwrap();
+            let mut colors = pixels.as_chunks::<4>().0.iter();
+            assert!(colors.clone().any(|p| p[0] > p[2]), "missing left {rep:?}");
+            assert_eq!(colors.any(|p| p[2] > p[0]), visible, "right {rep:?}");
+        }
+    }
 }

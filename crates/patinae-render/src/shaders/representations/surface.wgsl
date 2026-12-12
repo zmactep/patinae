@@ -26,6 +26,8 @@ struct SurfaceParams {
 
 @group(3) @binding(0) var<uniform> surface_params: SurfaceParams;
 
+override FULL_VISIBILITY: bool = false;
+
 struct StdVertex {
     @location(0) position:    vec3<f32>,
     @location(1) normal_oct:  u32,
@@ -78,8 +80,7 @@ fn surface_blended_color(owner_global: u32, secondary_local: u32, world_pos: vec
     }
 
     let secondary_global = obj.atom_offset + secondary_local;
-    let secondary_atom = scene_atom(secondary_global);
-    if !scene_atom_in_rep(secondary_atom, REP_BIT_SURFACE) {
+    if !FULL_VISIBILITY && !scene_atom_in_rep(scene_atom(secondary_global), REP_BIT_SURFACE) {
         return owner_color;
     }
 
@@ -89,13 +90,16 @@ fn surface_blended_color(owner_global: u32, secondary_local: u32, world_pos: vec
     return mix(owner_color, scene_surface_color(secondary_global), blend);
 }
 
-@fragment
-fn fs_main(input: VsOut) -> TranslucentOut {
-    let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    if !scene_atom_in_rep(scene_atom(global_id), REP_BIT_SURFACE) {
-        discard;
+fn check_surface_visibility(global_id: u32) {
+    if !FULL_VISIBILITY {
+        if !scene_in_subset(global_id) || !scene_atom_in_rep(scene_atom(global_id), REP_BIT_SURFACE) {
+            discard;
+        }
     }
+}
+
+fn surface_color(input: VsOut, global_id: u32) -> vec4<f32> {
+    check_surface_visibility(global_id);
     let n = normalize(input.view_normal);
     let base = surface_blended_color(global_id, input.flags, input.world_pos);
     let view_dir = -input.view_pos;
@@ -103,46 +107,27 @@ fn fs_main(input: VsOut) -> TranslucentOut {
     lit = apply_shadow(lit, input.world_pos);
     lit = apply_fog(lit, -input.view_pos.z);
     lit = apply_depth_cue(lit, -input.view_pos.z);
-    let atom = scene_atom(global_id);
-    let alpha_mul = scene_atom_surface_alpha(atom, surface_params.alpha_mul);
-    let alpha = base.a * alpha_mul;
-    let z_view = -input.view_pos.z;
-    return write_translucent(lit, alpha, z_view, frame.clip.w);
+    return vec4<f32>(lit, base.a);
+}
+
+@fragment
+fn fs_main(input: VsOut) -> TranslucentOut {
+    let global_id = obj.atom_offset + input.group;
+    let color = surface_color(input, global_id);
+    let alpha = color.a * scene_atom_surface_alpha(scene_atom(global_id), surface_params.alpha_mul);
+    return write_translucent(color.rgb, alpha, -input.view_pos.z, frame.clip.w);
 }
 
 @fragment
 fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    if !scene_atom_in_rep(scene_atom(global_id), REP_BIT_SURFACE) {
-        discard;
-    }
-    return opaque_color(input, global_id);
-}
-
-@fragment
-fn fs_opaque_unfiltered(input: VsOut) -> @location(0) vec4<f32> {
-    return opaque_color(input, obj.atom_offset + input.group);
-}
-
-fn opaque_color(input: VsOut, global_id: u32) -> vec4<f32> {
-    let n = normalize(input.view_normal);
-    let base = surface_blended_color(global_id, input.flags, input.world_pos);
-    let view_dir = -input.view_pos;
-    var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
-    return vec4<f32>(lit, 1.0);
+    return vec4<f32>(surface_color(input, global_id).rgb, 1.0);
 }
 
 @fragment
 fn fs_depth(input: VsOut) {
     let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    if !scene_atom_in_rep(scene_atom(global_id), REP_BIT_SURFACE) {
-        discard;
-    }
+    check_surface_visibility(global_id);
     let base = scene_surface_color(global_id);
     let atom = scene_atom(global_id);
     let alpha_mul = scene_atom_surface_alpha(atom, surface_params.alpha_mul);

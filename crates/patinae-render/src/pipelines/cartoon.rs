@@ -16,10 +16,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
 use crate::frame::DEPTH_FORMAT;
-use crate::pipelines::{build_draw_pair, opaque_color_target};
+use crate::pipelines::{opaque_color_target, DrawShader, TrianglePipelines};
 use crate::representations::mesh::StdVertex;
 use crate::scene_store::SceneStoreLayout;
-use crate::shader_source::{self, CARTOON_WGSL};
+use crate::shader_source::CARTOON_WGSL;
 
 /// Mirror of `CartoonParams` in `shaders/representations/cartoon.wgsl`.
 #[repr(C, align(16))]
@@ -69,18 +69,13 @@ impl CartoonParamsLayout {
     }
 }
 
-pub struct CartoonPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
-}
-
-impl CartoonPipeline {
-    pub fn new(
+impl TrianglePipelines {
+    pub(crate) fn cartoon(
         ctx: &RenderContext,
         scene_layout: &SceneStoreLayout,
         cartoon_layout: &CartoonParamsLayout,
     ) -> Self {
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.cartoon",
             CARTOON_WGSL,
@@ -93,10 +88,7 @@ impl CartoonPipeline {
             StdVertex::vertex_layout(),
             wgpu::PrimitiveTopology::TriangleList,
         );
-        Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
-        }
+        Self::new(ctx, shader)
     }
 }
 
@@ -106,9 +98,14 @@ pub(crate) struct OccludedCartoonPipeline {
 }
 
 impl OccludedCartoonPipeline {
-    pub(crate) fn new(ctx: &RenderContext, scene_layout: &SceneStoreLayout) -> Self {
+    pub(crate) fn new(
+        ctx: &RenderContext,
+        scene_layout: &SceneStoreLayout,
+        cartoon: &TrianglePipelines,
+    ) -> Self {
         let layout = create_occluded_pull_layout(&ctx.device);
-        let pipeline = build_occluded_pull_pipeline(ctx, scene_layout, &layout);
+        let pipeline =
+            build_occluded_pull_pipeline(ctx, scene_layout, &layout, &cartoon.shader.module);
         Self { layout, pipeline }
     }
 }
@@ -179,11 +176,12 @@ fn create_occluded_pull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Reverse primitive order and LessEqual preserve the original winner on depth ties.
+/// Reverse primitive order and an inclusive depth test preserve the original winner on depth ties.
 fn build_occluded_pull_pipeline(
     ctx: &RenderContext,
     scene_layout: &SceneStoreLayout,
     pull_layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
     let bgls = [
         Some(&ctx.frame.bind_group_layout),
@@ -198,19 +196,13 @@ fn build_occluded_pull_pipeline(
             bind_group_layouts: &bgls,
             immediate_size: 0,
         });
-    let module = ctx
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("patinae.cartoon.occluded_pull.shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source::expand(CARTOON_WGSL).into()),
-        });
     let targets = opaque_color_target(ctx.color_format);
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("patinae.cartoon.occluded_pull.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &module,
+                module,
                 entry_point: Some("vs_pull_reverse"),
                 compilation_options: Default::default(),
                 buffers: &[],
@@ -229,7 +221,7 @@ fn build_occluded_pull_pipeline(
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &module,
+                module,
                 entry_point: Some("fs_opaque_full_vis"),
                 compilation_options: Default::default(),
                 targets: &targets,

@@ -25,18 +25,17 @@ use crate::passes::shadow::DirectionalShadowPass;
 use crate::picking::pass::PickingPass;
 use crate::picking::readback::{PickReadbacks, PickRegion};
 use crate::picking::{PickingMode, PickingStateKey, RepKind};
-use crate::pipelines::cartoon::{CartoonParamsLayout, CartoonPipeline};
-use crate::pipelines::depth_prepass::DepthPrepassPipelines;
-use crate::pipelines::dot::DotPipeline;
-use crate::pipelines::ellipsoid::{EllipsoidParamsLayout, EllipsoidPipeline};
+use crate::pipelines::cartoon::CartoonParamsLayout;
+use crate::pipelines::ellipsoid::EllipsoidParamsLayout;
 use crate::pipelines::line::LinePipeline;
 use crate::pipelines::map::{MapParamsLayout, MapPipeline};
-use crate::pipelines::mesh::{MeshParamsLayout, MeshPipeline};
-use crate::pipelines::sphere::{SphereParamsLayout, SpherePipeline};
-use crate::pipelines::stick::{StickParamsLayout, StickPipeline};
+use crate::pipelines::mesh::MeshParamsLayout;
+use crate::pipelines::sphere::SphereParamsLayout;
+use crate::pipelines::stick::StickParamsLayout;
 use crate::pipelines::stroke::StrokePipeline;
-use crate::pipelines::surface::{SurfaceParamsLayout, SurfacePipeline};
+use crate::pipelines::surface::SurfaceParamsLayout;
 use crate::pipelines::wboit_composite::WboitComposite;
+use crate::pipelines::{DrawPipelines, TrianglePipelines};
 use crate::postprocess::marking::{MarkingBindGroups, MarkingPass};
 use crate::postprocess::raster_aa::{RasterAaPass, RasterBindings};
 use crate::postprocess::silhouette::{SilhouetteParams, SilhouettePass};
@@ -162,19 +161,17 @@ pub struct GeometryRuntime {
     pub(crate) surface_ses_morph_compute: SurfaceSesMorphCompute,
     pub(crate) surface_index_compute: crate::compute::surface_index::SurfaceIndexCompute,
     pub(crate) surface_mc_compute: SurfaceMcCompute,
-    pub(crate) sphere_pipeline: SpherePipeline,
-    pub(crate) stick_pipeline: StickPipeline,
+    pub(crate) sphere_pipeline: DrawPipelines,
+    pub(crate) stick_pipeline: DrawPipelines,
     pub(crate) line_pipeline: LinePipeline,
-    pub(crate) dot_pipeline: DotPipeline,
+    pub(crate) dot_pipeline: wgpu::RenderPipeline,
     pub(crate) map_params_layout: MapParamsLayout,
     pub(crate) map_pipeline: MapPipeline,
     pub(crate) stroke_pipeline: StrokePipeline,
-    pub(crate) mesh_pipeline: MeshPipeline,
-    pub(crate) ellipsoid_pipeline: EllipsoidPipeline,
-    pub(crate) cartoon_pipeline: CartoonPipeline,
-    pub(crate) surface_pipeline: SurfacePipeline,
-    /// Depth-only sibling pipelines used by the shadow-map pass.
-    pub(crate) depth_prepass: DepthPrepassPipelines,
+    pub(crate) mesh_pipeline: DrawPipelines,
+    pub(crate) ellipsoid_pipeline: DrawPipelines,
+    pub(crate) cartoon_pipeline: TrianglePipelines,
+    pub(crate) surface_pipeline: TrianglePipelines,
     /// Per-rep cull pipeline. Owns the sphere/stick/... compute pipelines
     /// under a shared bind-group layout.
     pub(crate) cull_pipeline: CullPipeline,

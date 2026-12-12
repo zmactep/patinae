@@ -75,9 +75,16 @@ impl SceneStore {
                 self.draw_offsets.entry(alias.0).or_default().push(offset);
                 self.geometry_aliases
                     .entry(alias.0)
-                    .or_insert(super::ObjectSlot {
-                        table_index,
-                        ..slot
+                    .or_insert(super::SourceObject {
+                        slot: super::ObjectSlot {
+                            table_index,
+                            ..slot
+                        },
+                        fully_visible_reps: if subset[1] == 0 {
+                            object.fully_visible_reps
+                        } else {
+                            patinae_mol::RepMask::NONE
+                        },
                     });
 
                 rows.push(ObjectEntry {
@@ -217,5 +224,55 @@ mod tests {
         store.instance_tables.insert(1, InstanceTable::default());
         store.rebuild_instance_entries();
         assert!(store.draw_offsets(ObjectId(1)).is_empty());
+    }
+}
+
+#[test]
+fn only_whole_copies_inherit_full_source_visibility() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::instancing::{InstanceGroup, InstanceTable, ObjectInstance};
+    use patinae_mol::{Atom, CoordSet, DirtyFlags, Element, ObjectMolecule, RepMask};
+
+    let mut store = SceneStore::new();
+    let mut mol = ObjectMolecule::new("copies");
+    let mut atom = Atom::new("CA", Element::Carbon);
+    atom.repr.visible_reps = RepMask::SURFACE;
+    mol.add_atom(atom.clone());
+    let second = mol.add_atom(atom);
+    let coords = CoordSet::from_vec3(&[Vec3::new(0., 0., 0.), Vec3::new(1., 0., 0.)]);
+    let colors = [[1.; 4]; 2];
+    let table = InstanceTable {
+        groups: vec![
+            InstanceGroup { indices: vec![] },
+            InstanceGroup { indices: vec![0] },
+        ],
+        copies: (0..2)
+            .map(|group| ObjectInstance {
+                group,
+                transform: IDENTITY_TRANSFORM,
+            })
+            .collect(),
+    };
+    for (dirty, visible) in [
+        (DirtyFlags::ALL, true),
+        (DirtyFlags::VISIBILITY, false),
+        (DirtyFlags::VISIBILITY, true),
+    ] {
+        mol.get_atom_mut(second).unwrap().repr.visible_reps = if visible {
+            RepMask::SURFACE
+        } else {
+            RepMask::NONE
+        };
+        let mut input = super::sync::render_input(&mol, &coords, &colors);
+        input.instances = Some(&table);
+        store.sync_object(&input, dirty);
+        store.rebuild_instance_entries();
+
+        let whole = input.for_subset(0).object_id;
+        let partial = input.for_subset(1).object_id;
+        assert_eq!(store.can_draw_unfiltered(whole, RepMask::SURFACE), visible);
+        assert!(!store.can_draw_unfiltered(partial, RepMask::SURFACE));
+        assert!(!store.can_draw_unfiltered(input.object_id, RepMask::SURFACE));
+        assert!(store.needs_raw_draw(whole));
     }
 }

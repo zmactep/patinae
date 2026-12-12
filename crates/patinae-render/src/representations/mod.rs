@@ -195,17 +195,14 @@ pub trait Representation: std::any::Any {
     fn record_raw_picking<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.record_picking(pass);
     }
-    fn record_depth_prepass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        self.record_translucent(pass);
-    }
     /// Prepare any per-representation draw state needed by the shadow pass.
     /// Camera-culled reps use this to derive an uncullled indirect draw from
     /// their raw instance count before the render pass begins.
     fn prepare_shadow_depth(&self, _encoder: &mut wgpu::CommandEncoder, _queue: &wgpu::Queue) {}
-    /// Depth-only shadow draw. Defaults to the normal depth pre-pass path;
-    /// camera-culled reps override this to draw raw, uncullled geometry.
+    /// Use the full source for shadows and transformed copies. Only camera-culled
+    /// representations need a separate draw for this.
     fn record_shadow_depth<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        self.record_depth_prepass(pass);
+        self.record_translucent(pass);
     }
 }
 

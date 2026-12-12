@@ -97,18 +97,3 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     lit = apply_depth_cue(lit, -input.view_pos.z);
     return vec4<f32>(lit, 1.0);
 }
-
-@fragment
-fn fs_depth(input: VsOut) {
-    let global_id = obj.atom_offset + input.group;
-    if !scene_in_subset(global_id) { discard; }
-    if !mesh_visible(global_id) {
-        discard;
-    }
-    let base = scene_mesh_color(global_id);
-    let alpha = base.a * mesh_params.alpha_mul;
-    if alpha < 0.999 {
-        discard;
-    }
-    return;
-}

@@ -6,24 +6,23 @@
 //! - 1: shadow placeholder (`RenderContext`)
 //! - 2: [`SceneStoreLayout`] — scene-wide LUTs + `obj` dynamic-uniform
 //!
-//! No group 3: lines have no per-rep transparency. The WBOIT path keeps
-//! `depth_write = false`; the opaque fast-path writes depth.
+//! Lines always write opaque color and can cast shadows.
 
 use crate::context::RenderContext;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::{DrawPass, DrawPipelines, DrawShader};
 use crate::representations::line::{LineInstance, LINE_TOPOLOGY};
+use crate::representations::DrawPhase;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::{LINE_NATIVE_WGSL, LINE_WGSL};
 
-pub struct LinePipeline {
-    pub(crate) native: crate::pipelines::DrawPipelinePair,
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
+pub(crate) struct LinePipeline {
+    pub(crate) standard: DrawPipelines,
+    pub(crate) native: DrawPipelines,
 }
 
 impl LinePipeline {
     pub fn new(ctx: &RenderContext, scene_layout: &SceneStoreLayout) -> Self {
-        let pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.line",
             LINE_WGSL,
@@ -35,7 +34,7 @@ impl LinePipeline {
             LineInstance::vertex_layout(),
             LINE_TOPOLOGY,
         );
-        let native = build_draw_pair(
+        let native = DrawShader::new(
             ctx,
             "patinae.line.native",
             LINE_NATIVE_WGSL,
@@ -47,10 +46,14 @@ impl LinePipeline {
             LineInstance::vertex_layout(),
             wgpu::PrimitiveTopology::LineList,
         );
+        let line = |shader: DrawShader| DrawPipelines {
+            opaque: shader.color(ctx, DrawPhase::Opaque),
+            translucent: None,
+            shadow: Some(shader.pipeline(ctx, DrawPass::Shadow, false)),
+        };
         Self {
-            native,
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
+            standard: line(shader),
+            native: line(native),
         }
     }
 }

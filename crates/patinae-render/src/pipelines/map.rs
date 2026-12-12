@@ -9,7 +9,8 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::RenderContext;
 use crate::map_contour::MapVertex;
-use crate::pipelines::build_draw_pair;
+use crate::pipelines::DrawShader;
+use crate::representations::DrawPhase;
 use crate::shader_source::MAP_WGSL;
 
 /// Uniform payload for one rendered map contour.
@@ -58,7 +59,7 @@ pub struct MapPipeline {
 
 impl MapPipeline {
     pub fn new(ctx: &RenderContext, map_layout: &MapParamsLayout) -> Self {
-        let line_pair = build_draw_pair(
+        let shader = DrawShader::new(
             ctx,
             "patinae.map.line",
             MAP_WGSL,
@@ -70,23 +71,18 @@ impl MapPipeline {
             MapVertex::vertex_layout(),
             wgpu::PrimitiveTopology::LineList,
         );
-        let triangle_pair = build_draw_pair(
-            ctx,
-            "patinae.map.triangle",
-            MAP_WGSL,
-            &[
-                &ctx.frame.bind_group_layout,
-                &ctx.lighting.bind_group_layout,
-                &map_layout.bind_group_layout,
-            ],
-            MapVertex::vertex_layout(),
-            wgpu::PrimitiveTopology::TriangleList,
-        );
+        let line = shader.color(ctx, DrawPhase::Wboit);
+        let line_opaque = shader.color(ctx, DrawPhase::Opaque);
+        let triangles = DrawShader {
+            label: "patinae.map.triangle",
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..shader
+        };
         Self {
-            line: line_pair.translucent,
-            line_opaque: line_pair.opaque,
-            triangles: triangle_pair.translucent,
-            triangles_opaque: triangle_pair.opaque,
+            line,
+            line_opaque,
+            triangles: triangles.color(ctx, DrawPhase::Wboit),
+            triangles_opaque: triangles.color(ctx, DrawPhase::Opaque),
         }
     }
 }

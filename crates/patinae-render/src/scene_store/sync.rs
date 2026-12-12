@@ -561,42 +561,45 @@ fn write_csr_for_object(store: &mut SceneStore, slot: &ObjectSlot, input: &Rende
 }
 
 #[cfg(test)]
+pub(super) fn render_input<'a>(
+    mol: &'a ObjectMolecule,
+    coord: &'a CoordSet,
+    colors: &'a [[f32; 4]],
+) -> RenderObjectInput<'a> {
+    use crate::picking::ObjectId;
+    use crate::render_input::{SceneLod, IDENTITY_TRANSFORM};
+
+    RenderObjectInput {
+        instances: None,
+        object_id: ObjectId(7),
+        molecule: mol,
+        coord_set: coord,
+        transform: IDENTITY_TRANSFORM,
+        visible_reps: RepMask::ALL,
+        draw_reps: RepMask::ALL,
+        object_settings: None,
+        colors: crate::RenderAtomColors::Separate {
+            base: colors,
+            reps: &[],
+        },
+        atom_markers: &[],
+        recent_atom_markers: None,
+        marker_updates: &[],
+        has_markers: false,
+        lod: SceneLod::Auto,
+        dirty: DirtyFlags::empty(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::picking::ObjectId;
-    use crate::render_input::{SceneLod, IDENTITY_TRANSFORM};
     use lin_alg::f32::Vec3;
     use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
 
     fn add_atom(mol: &mut ObjectMolecule, name: &str) -> AtomIndex {
         mol.add_atom(Atom::new(name, Element::Carbon))
-    }
-
-    fn render_input<'a>(
-        mol: &'a ObjectMolecule,
-        coord: &'a CoordSet,
-        colors: &'a [[f32; 4]],
-    ) -> RenderObjectInput<'a> {
-        RenderObjectInput {
-            instances: None,
-            object_id: ObjectId(7),
-            molecule: mol,
-            coord_set: coord,
-            transform: IDENTITY_TRANSFORM,
-            visible_reps: RepMask::ALL,
-            draw_reps: RepMask::ALL,
-            object_settings: None,
-            colors: crate::RenderAtomColors::Separate {
-                base: colors,
-                reps: &[],
-            },
-            atom_markers: &[],
-            recent_atom_markers: None,
-            marker_updates: &[],
-            has_markers: false,
-            lod: SceneLod::Auto,
-            dirty: DirtyFlags::empty(),
-        }
     }
 
     fn first_perp(mol: &ObjectMolecule, coord: &CoordSet) -> [f32; 3] {

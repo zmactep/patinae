@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::RenderContext;
 use crate::memory::{buffer_usage, GpuMemoryUsage};
-use crate::pipelines::{build_draw_pair, build_fast_overlay_pipeline};
+use crate::pipelines::DrawShader;
 use crate::representations::dot::DotAtomInstance;
 use crate::scene_store::SceneStoreLayout;
 use crate::shader_source::DOT_WGSL;
@@ -131,44 +131,24 @@ fn golden_spiral_direction(slot: u32, count: u32) -> [f32; 4] {
     [theta.cos() * r, y, theta.sin() * r, 0.0]
 }
 
-pub struct DotPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub pipeline_opaque: wgpu::RenderPipeline,
-    pub pipeline_fast_overlay: wgpu::RenderPipeline,
-}
-
-impl DotPipeline {
-    pub fn new(
-        ctx: &RenderContext,
-        scene_layout: &SceneStoreLayout,
-        dot_layout: &DotParamsLayout,
-    ) -> Self {
-        let layouts = [
-            &ctx.frame.bind_group_layout,
-            &ctx.lighting.bind_group_layout,
-            &scene_layout.bind_group_layout,
-            &dot_layout.bind_group_layout,
-        ];
-        let pair = build_draw_pair(
-            ctx,
-            "patinae.dot",
-            DOT_WGSL,
-            &layouts,
-            DotAtomInstance::vertex_layout(),
-            wgpu::PrimitiveTopology::TriangleList,
-        );
-        let pipeline_fast_overlay = build_fast_overlay_pipeline(
-            ctx,
-            "patinae.dot.fast_overlay",
-            DOT_WGSL,
-            &layouts,
-            DotAtomInstance::vertex_layout(),
-            wgpu::PrimitiveTopology::TriangleList,
-        );
-        Self {
-            pipeline: pair.translucent,
-            pipeline_opaque: pair.opaque,
-            pipeline_fast_overlay,
-        }
-    }
+pub(crate) fn overlay_pipeline(
+    ctx: &RenderContext,
+    scene_layout: &SceneStoreLayout,
+    dot_layout: &DotParamsLayout,
+) -> wgpu::RenderPipeline {
+    let layouts = [
+        &ctx.frame.bind_group_layout,
+        &ctx.lighting.bind_group_layout,
+        &scene_layout.bind_group_layout,
+        &dot_layout.bind_group_layout,
+    ];
+    let shader = DrawShader::new(
+        ctx,
+        "patinae.dot",
+        DOT_WGSL,
+        &layouts,
+        DotAtomInstance::vertex_layout(),
+        wgpu::PrimitiveTopology::TriangleList,
+    );
+    shader.color(ctx, crate::representations::DrawPhase::FastOverlay)
 }

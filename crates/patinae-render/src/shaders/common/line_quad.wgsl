@@ -14,7 +14,6 @@ struct LineQuadVertex {
     local: vec2<f32>,
     // Projected bond length, in half-widths.
     span: f32,
-    view_z: f32,
     group_t: f32,
     depths: vec2<f32>,
     ownership: vec4<f32>, // clipped endpoint t values and homogeneous w
@@ -50,7 +49,6 @@ fn line_quad_vertex(
     out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.local = vec2<f32>(2.0);
     out.span = 0.0;
-    out.view_z = 0.0;
 
     // Near plane: clip_near_distance >= 0.
     let za = clip_near_distance(start_clip_in);
@@ -127,8 +125,6 @@ fn line_quad_vertex(
     out.group_t = group_t;
     out.depths = depths;
     out.ownership = ownership;
-    let view_position = frame.proj_inv * endpoint;
-    out.view_z = -view_position.z / view_position.w;
     return out;
 }
 
