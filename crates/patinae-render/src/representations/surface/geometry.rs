@@ -53,6 +53,10 @@ impl PackedSurface {
         }
     }
 
+    pub(super) fn triangle_count(&self) -> u64 {
+        u64::from(self.index_count / 3)
+    }
+
     fn record<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);

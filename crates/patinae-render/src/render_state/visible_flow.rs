@@ -6,21 +6,47 @@ use crate::representations::DrawPhase;
 #[cfg(feature = "stats")]
 use crate::stats::Pass as StatsPass;
 
+#[derive(Default)]
+pub(super) struct WboitPlan {
+    pub(super) count: u32,
+    /// Index where the second pass starts. Maps always follow the last draw.
+    pub(super) split_at: Option<usize>,
+}
+
 impl RenderState {
-    pub(super) fn count_wboit_reps(&self) -> u32 {
-        self.scene
-            .draw_order
+    pub(super) fn wboit_plan(&self, targets: &crate::frame::FrameTargets) -> WboitPlan {
+        // On Metal, a pass boundary can overlap vertex work with the previous
+        // mesh's fragments. Reloading attachments costs pixels. Conservatively
+        // require two meshes with at least one indexed triangle per target pixel
+        // each. Split just once, preserving the original fp16 blend order.
+        let pixels = u64::from(targets.width) * u64::from(targets.height);
+        let can_split = self.unbudgeted_metal();
+        let mut plan = WboitPlan::default();
+        let mut seen_large_mesh = false;
+        for (index, key) in self.scene.draw_order.iter().enumerate() {
+            let Some(entry) = self.scene.reps.get(key) else {
+                continue;
+            };
+            if entry.draw_phase != DrawPhase::Wboit {
+                continue;
+            }
+            plan.count += 1;
+            if can_split && plan.split_at.is_none() && entry.rep.indexed_triangle_count() >= pixels
+            {
+                if seen_large_mesh {
+                    plan.split_at = Some(index);
+                }
+                seen_large_mesh = true;
+            }
+        }
+        plan.count += self
+            .scene
+            .map_draw_order
             .iter()
-            .filter_map(|k| self.scene.reps.get(k))
-            .filter(|entry| entry.draw_phase == DrawPhase::Wboit)
-            .count() as u32
-            + self
-                .scene
-                .map_draw_order
-                .iter()
-                .filter_map(|id| self.scene.maps.get(id))
-                .filter(|entry| !entry.is_opaque)
-                .count() as u32
+            .filter_map(|id| self.scene.maps.get(id))
+            .filter(|entry| !entry.is_opaque)
+            .count() as u32;
+        plan
     }
 
     pub(super) fn count_fast_overlay_reps(&self) -> u32 {
@@ -134,15 +160,30 @@ impl RenderState {
         &self,
         frame: &RenderFrame<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        n_wboit: u32,
+        range: std::ops::Range<usize>,
     ) {
-        if n_wboit == 0 {
-            return;
-        }
+        let first = range.start == 0;
+        let last = range.end == self.scene.draw_order.len();
+        let load = |clear| {
+            if first {
+                wgpu::LoadOp::Clear(clear)
+            } else {
+                wgpu::LoadOp::Load
+            }
+        };
         #[cfg(feature = "stats")]
         let translucent_ts = self
             .stats
-            .render_pass_timestamp_writes(StatsPass::Translucent);
+            .render_pass_timestamp_writes(StatsPass::Translucent)
+            .map(|mut ts| {
+                if !first {
+                    ts.beginning_of_pass_write_index = None;
+                }
+                if !last {
+                    ts.end_of_pass_write_index = None;
+                }
+                ts
+            });
         #[cfg(not(feature = "stats"))]
         let translucent_ts = None;
 
@@ -154,7 +195,7 @@ impl RenderState {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: load(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -163,12 +204,7 @@ impl RenderState {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 1.0,
-                        }),
+                        load: load(wgpu::Color::WHITE),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -189,7 +225,7 @@ impl RenderState {
         pass.set_bind_group(0, frame.uniform_bind_group, &[]);
         pass.set_bind_group(1, &self.ctx.lighting.bind_group, &[]);
         let mut current = None;
-        for key in &self.scene.draw_order {
+        for key in &self.scene.draw_order[range] {
             let Some(entry) = self.scene.reps.get(key) else {
                 continue;
             };
@@ -220,7 +256,9 @@ impl RenderState {
                 }
             }
         }
-        self.record_maps_translucent(&mut pass);
+        if last {
+            self.record_maps_translucent(&mut pass);
+        }
     }
 
     pub(super) fn record_fast_overlay_pass(
@@ -305,11 +343,7 @@ impl RenderState {
         frame: &RenderFrame<'_>,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        n_wboit: u32,
     ) {
-        if n_wboit == 0 {
-            return;
-        }
         #[cfg(feature = "stats")]
         let composite_ts = self
             .stats
@@ -424,4 +458,80 @@ impl RenderState {
             entry.record(pass);
         }
     }
+}
+
+#[test]
+#[ignore = "requires a GPU; compares the Metal WBOIT split to one pass"]
+fn gpu_split_wboit_preserves_both_meshes() {
+    use super::sync_flow::{instance_test_device, instance_test_molecule, instance_test_object};
+    use crate::{FrameUniforms, RenderConfig, RenderInput, RenderMemoryPolicy, SceneLod};
+    use patinae_mol::RepMask;
+    use patinae_settings::{ResolvedSettings, Settings};
+
+    let (device, queue) = instance_test_device();
+    let mut settings = ResolvedSettings::resolve(&Settings::default(), None);
+    settings.cartoon.transparency = 0.5;
+    let rep = RepMask::CARTOON;
+    let molecule = instance_test_molecule(rep);
+    let red = [[1., 0., 0., 1.]; 24];
+    let blue = [[0., 0., 1., 1.]; 24];
+    let mut objects = [
+        instance_test_object(&molecule, &red, rep, 1, None),
+        instance_test_object(&molecule, &blue, rep, 2, None),
+    ];
+    // Overlapping meshes with different tessellation must both contribute.
+    let mut coarse = settings.clone();
+    coarse.cartoon.sampling = 4;
+    objects[0].object_settings = Some(coarse);
+    settings.cartoon.sampling = 12;
+    for object in &mut objects {
+        object.transform[3][0] = -1000.0;
+    }
+    let input = RenderInput {
+        objects: &objects,
+        maps: &[],
+        strokes: &[],
+        settings: &settings,
+        lod: SceneLod::Auto,
+    };
+    let frame = FrameUniforms::default().with_test_camera(20., 4., false, (0., 40.));
+    let render = |budget_bytes| {
+        let memory = RenderMemoryPolicy {
+            budget_bytes,
+            ..RenderMemoryPolicy::performance()
+        };
+        let mut state = RenderState::with_config(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (16, 16),
+            RenderConfig {
+                memory,
+                ..Default::default()
+            },
+        );
+        let image = crate::capture::capture_rgba(&mut state, 16, 16, &frame, &input).unwrap();
+        let plan = state.wboit_plan(&state.targets);
+        assert_eq!(plan.count, 2);
+        assert_eq!(plan.split_at, state.unbudgeted_metal().then_some(1));
+        // Once only the second mesh exceeds the threshold, keep one pass.
+        let triangles = |id| {
+            state.scene.reps[&(id, crate::RepKind::Cartoon)]
+                .rep
+                .indexed_triangle_count()
+        };
+        let side = triangles(1).isqrt() + 1;
+        assert!(side * side < triangles(2));
+        state.resize((side as u32, side as u32));
+        assert_eq!(state.wboit_plan(&state.targets).split_at, None);
+        image
+    };
+    let single = render(Some(1 << 30));
+    let split = render(None);
+    assert!(single
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] > p[1] && p[2] > p[1]));
+    assert_eq!(split, single);
 }

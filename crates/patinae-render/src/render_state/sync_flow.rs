@@ -1564,7 +1564,7 @@ fn gpu_representation_transparency_updates_cached_draw_phase() {
                     })
                     .unwrap();
                 assert_eq!(
-                    renderer.count_wboit_reps(),
+                    renderer.wboit_plan(&renderer.targets).count,
                     u32::from(transparency > 0.0),
                     "{setting_name}={transparency}, object_override={object_override}",
                 );
@@ -1611,7 +1611,7 @@ fn gpu_representation_transparency_updates_cached_draw_phase() {
                 })
                 .unwrap();
             assert_eq!(
-                renderer.count_wboit_reps(),
+                renderer.wboit_plan(&renderer.targets).count,
                 u32::from(alpha < 1.0),
                 "{mode:?}: alpha={alpha}"
             );
@@ -1764,7 +1764,7 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
 }
 
 #[cfg(test)]
-fn instance_test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+pub(super) fn instance_test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))

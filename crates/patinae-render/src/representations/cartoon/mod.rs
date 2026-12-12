@@ -770,6 +770,14 @@ impl Representation for CartoonRep {
         Box::new(self.mesh_part().into_iter())
     }
 
+    fn indexed_triangle_count(&self) -> u64 {
+        if self.resources.as_ref().is_some_and(|r| r.indexed) {
+            u64::from(self.vertex_count / 3)
+        } else {
+            0
+        }
+    }
+
     fn kind(&self) -> RepKind {
         self.mode.rep_kind()
     }

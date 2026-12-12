@@ -213,13 +213,22 @@ impl RenderState {
         } else {
             frame.output
         };
-        let n_wboit = self.count_wboit_reps();
         let n_fast_overlay = self.count_fast_overlay_reps();
         self.record_opaque_pass(&frame, encoder, effective_target);
         self.record_ssao_chain(&frame, encoder, effective_target);
         self.record_fast_overlay_pass(&frame, encoder, effective_target, n_fast_overlay);
-        self.record_translucent_pass(&frame, encoder, n_wboit);
-        self.record_wboit_composite(&frame, encoder, effective_target, n_wboit);
+        let wboit = self.wboit_plan(frame.targets);
+        if wboit.count != 0 {
+            if let Some(split) = wboit.split_at {
+                self.record_translucent_pass(&frame, encoder, 0..split);
+            }
+            self.record_translucent_pass(
+                &frame,
+                encoder,
+                wboit.split_at.unwrap_or(0)..self.scene.draw_order.len(),
+            );
+            self.record_wboit_composite(&frame, encoder, effective_target);
+        }
         self.record_stroke_overlay(&frame, encoder, effective_target);
         self.record_silhouette_overlay(&frame, encoder, effective_target);
         if frame.purpose == FramePurpose::Viewport {

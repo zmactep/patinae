@@ -100,6 +100,13 @@ pub trait Representation: std::any::Any {
         Box::new(std::iter::empty())
     }
 
+    /// Indexed triangles per instance, summed across draws without allocating
+    /// mesh parts. The pass scheduling heuristic excludes flat geometry, even
+    /// when its count is known, since its vertex workload differs.
+    fn indexed_triangle_count(&self) -> u64 {
+        0
+    }
+
     // Scene sync and per-representation ownership.
     /// CPU-side rebuild + per-rep buffer prep. Most reps record a compute
     /// dispatch in [`Self::record_compute_build`] and do little here.

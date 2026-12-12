@@ -1183,6 +1183,14 @@ impl Representation for SurfaceRep {
         }))
     }
 
+    fn indexed_triangle_count(&self) -> u64 {
+        self.parts
+            .iter()
+            .flat_map(|part| &part.batches)
+            .map(PackedSurface::triangle_count)
+            .sum()
+    }
+
     fn kind(&self) -> RepKind {
         self.mode.rep_kind()
     }
