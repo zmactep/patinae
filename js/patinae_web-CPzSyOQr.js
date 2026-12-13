@@ -153,8 +153,8 @@ class M {
    */
   export_file(e, t, _) {
     try {
-      const f = o.__wbindgen_add_to_stack_pointer(-16), m = l(e, o.__wbindgen_export, o.__wbindgen_export2), h = w, I = l(t, o.__wbindgen_export, o.__wbindgen_export2), G = w;
-      o.webviewer_export_file(f, this.__wbg_ptr, m, h, I, G, _);
+      const f = o.__wbindgen_add_to_stack_pointer(-16), m = l(e, o.__wbindgen_export, o.__wbindgen_export2), h = w, I = l(t, o.__wbindgen_export, o.__wbindgen_export2), F = w;
+      o.webviewer_export_file(f, this.__wbg_ptr, m, h, I, F, _);
       var r = s().getInt32(f + 0, !0), c = s().getInt32(f + 4, !0), u = s().getInt32(f + 8, !0);
       if (u)
         throw b(c);
@@ -276,7 +276,7 @@ class M {
     try {
       const r = o.__wbindgen_add_to_stack_pointer(-16);
       o.webviewer_label_highlights(r, this.__wbg_ptr);
-      var e = s().getInt32(r + 0, !0), t = s().getInt32(r + 4, !0), _ = B(e, t).slice();
+      var e = s().getInt32(r + 0, !0), t = s().getInt32(r + 4, !0), _ = S(e, t).slice();
       return o.__wbindgen_export4(e, t * 1, 1), _;
     } finally {
       o.__wbindgen_add_to_stack_pointer(16);
@@ -314,8 +314,8 @@ class M {
    */
   load_data(e, t, _) {
     try {
-      const f = o.__wbindgen_add_to_stack_pointer(-16), m = Ae(e, o.__wbindgen_export), h = w, I = l(t, o.__wbindgen_export, o.__wbindgen_export2), G = w, te = l(_, o.__wbindgen_export, o.__wbindgen_export2), ne = w;
-      o.webviewer_load_data(f, this.__wbg_ptr, m, h, I, G, te, ne);
+      const f = o.__wbindgen_add_to_stack_pointer(-16), m = Ae(e, o.__wbindgen_export), h = w, I = l(t, o.__wbindgen_export, o.__wbindgen_export2), F = w, te = l(_, o.__wbindgen_export, o.__wbindgen_export2), ne = w;
+      o.webviewer_load_data(f, this.__wbg_ptr, m, h, I, F, te, ne);
       var r = s().getInt32(f + 0, !0), c = s().getInt32(f + 4, !0), u = s().getInt32(f + 8, !0);
       if (u)
         throw b(c);
@@ -574,6 +574,10 @@ function Q() {
       __wbg_aborted_5b2b5f06b5e59fde: function(e) {
         return n(e).aborted;
       },
+      __wbg_adapterInfo_f9744bfff61e772c: function(e) {
+        const t = n(e).adapterInfo;
+        return a(t);
+      },
       __wbg_arrayBuffer_f07be74819944ea2: function() {
         return d(function(e) {
           const t = n(e).arrayBuffer();
@@ -635,11 +639,6 @@ function Q() {
       __wbg_copyTextureToBuffer_1234b3210431ad05: function() {
         return d(function(e, t, _, r) {
           n(e).copyTextureToBuffer(n(t), n(_), n(r));
-        }, arguments);
-      },
-      __wbg_copyTextureToTexture_d2e6a1eb3254b828: function() {
-        return d(function(e, t, _, r) {
-          n(e).copyTextureToTexture(n(t), n(_), n(r));
         }, arguments);
       },
       __wbg_createBindGroupLayout_b1bd63b4e88459d8: function() {
@@ -715,6 +714,9 @@ function Q() {
         const _ = n(t).description, r = l(_, o.__wbindgen_export, o.__wbindgen_export2), c = w;
         s().setInt32(e + 4, c, !0), s().setInt32(e + 0, r, !0);
       },
+      __wbg_dispatchWorkgroupsIndirect_efe17f2da3a39a3f: function(e, t, _) {
+        n(e).dispatchWorkgroupsIndirect(n(t), _);
+      },
       __wbg_dispatchWorkgroups_56b943172790add0: function(e, t, _, r) {
         n(e).dispatchWorkgroups(t >>> 0, _ >>> 0, r >>> 0);
       },
@@ -774,6 +776,14 @@ function Q() {
       __wbg_fontBoundingBoxDescent_e0d660bcc3049b29: function(e) {
         return n(e).fontBoundingBoxDescent;
       },
+      __wbg_getBindGroupLayout_349f9101ad6d4d76: function(e, t) {
+        const _ = n(e).getBindGroupLayout(t >>> 0);
+        return a(_);
+      },
+      __wbg_getBindGroupLayout_fb40c3b93d37f466: function(e, t) {
+        const _ = n(e).getBindGroupLayout(t >>> 0);
+        return a(_);
+      },
       __wbg_getContext_635e36719cad2623: function() {
         return d(function(e, t, _) {
           const r = n(e).getContext(g(t, _));
@@ -808,7 +818,7 @@ function Q() {
       },
       __wbg_getRandomValues_a608c4436c19407a: function() {
         return d(function(e, t) {
-          globalThis.crypto.getRandomValues(B(e, t));
+          globalThis.crypto.getRandomValues(S(e, t));
         }, arguments);
       },
       __wbg_get_31af05bd4842a84f: function() {
@@ -1160,7 +1170,7 @@ function Q() {
         return a(e);
       },
       __wbg_new_from_slice_9a868026ffa4208a: function(e, t) {
-        const _ = new Uint8Array(B(e, t));
+        const _ = new Uint8Array(S(e, t));
         return a(_);
       },
       __wbg_new_typed_689a3a281a8d4da6: function() {
@@ -1249,7 +1259,7 @@ function Q() {
         return a(t);
       },
       __wbg_prototypesetcall_bc27214492979395: function(e, t, _) {
-        Uint8Array.prototype.set.call(B(e, t), n(_));
+        Uint8Array.prototype.set.call(S(e, t), n(_));
       },
       __wbg_pushErrorScope_fa7df784c43bdb51: function(e, t) {
         n(e).pushErrorScope(be[t]);
@@ -1393,7 +1403,7 @@ function Q() {
         n(e).aspect = Y[t];
       },
       __wbg_set_attributes_9e38cb1dde387a5b: function(e, t, _) {
-        n(e).attributes = x(t, _);
+        n(e).attributes = y(t, _);
       },
       __wbg_set_b_a3297ee7e7cac3a8: function(e, t) {
         n(e).b = t;
@@ -1414,7 +1424,7 @@ function Q() {
         n(e).beginningOfPassWriteIndex = t >>> 0;
       },
       __wbg_set_bind_group_layouts_458c44ba55100b82: function(e, t, _) {
-        n(e).bindGroupLayouts = x(t, _);
+        n(e).bindGroupLayouts = y(t, _);
       },
       __wbg_set_binding_81b3fac7f7acaf8d: function(e, t) {
         n(e).binding = t >>> 0;
@@ -1435,9 +1445,12 @@ function Q() {
         n(e).buffer = n(t);
       },
       __wbg_set_buffers_5d0e0c50791f710e: function(e, t, _) {
-        n(e).buffers = x(t, _);
+        n(e).buffers = y(t, _);
       },
       __wbg_set_bytes_per_row_1e824a5502b54b3d: function(e, t) {
+        n(e).bytesPerRow = t >>> 0;
+      },
+      __wbg_set_bytes_per_row_c28583f0063160f1: function(e, t) {
         n(e).bytesPerRow = t >>> 0;
       },
       __wbg_set_clear_value_gpu_color_dict_a9f763e8372ac1de: function(e, t) {
@@ -1450,7 +1463,7 @@ function Q() {
         n(e).color = n(t);
       },
       __wbg_set_color_attachments_622fe2d5997fda7a: function(e, t, _) {
-        n(e).colorAttachments = x(t, _);
+        n(e).colorAttachments = y(t, _);
       },
       __wbg_set_compare_080c9e492ff36990: function(e, t) {
         n(e).compare = R[t];
@@ -1510,7 +1523,7 @@ function Q() {
         n(e).device = n(t);
       },
       __wbg_set_dimension_3da9d03131a9f446: function(e, t) {
-        n(e).dimension = xe[t];
+        n(e).dimension = ye[t];
       },
       __wbg_set_dimension_56332450afa3e0c0: function(e, t) {
         n(e).dimension = z[t];
@@ -1528,10 +1541,10 @@ function Q() {
         n(e).endOfPassWriteIndex = t >>> 0;
       },
       __wbg_set_entries_6f866302103b81e9: function(e, t, _) {
-        n(e).entries = x(t, _);
+        n(e).entries = y(t, _);
       },
       __wbg_set_entries_f26b77ab9548e906: function(e, t, _) {
-        n(e).entries = x(t, _);
+        n(e).entries = y(t, _);
       },
       __wbg_set_entry_point_71cef95c137b5774: function(e, t, _) {
         n(e).entryPoint = g(t, _);
@@ -1722,6 +1735,9 @@ function Q() {
       __wbg_set_offset_f64_457756429ede426d: function(e, t) {
         n(e).offset = t;
       },
+      __wbg_set_offset_f64_a903425d5a8e5815: function(e, t) {
+        n(e).offset = t;
+      },
       __wbg_set_offset_f64_d1d115dd438165b5: function(e, t) {
         n(e).offset = t;
       },
@@ -1750,7 +1766,7 @@ function Q() {
         n(e).r = t;
       },
       __wbg_set_required_features_bbab71414c45e621: function(e, t, _) {
-        n(e).requiredFeatures = x(t, _);
+        n(e).requiredFeatures = y(t, _);
       },
       __wbg_set_required_limits_837f62d865e7cfac: function(e, t) {
         n(e).requiredLimits = n(t);
@@ -1767,6 +1783,9 @@ function Q() {
       __wbg_set_resource_gpu_texture_view_4cffe7bc7c8e5cbe: function(e, t) {
         n(e).resource = n(t);
       },
+      __wbg_set_rows_per_image_c6d50d227e634379: function(e, t) {
+        n(e).rowsPerImage = t >>> 0;
+      },
       __wbg_set_rows_per_image_deb456502f23c260: function(e, t) {
         n(e).rowsPerImage = t >>> 0;
       },
@@ -1774,7 +1793,7 @@ function Q() {
         n(e).sampleCount = t >>> 0;
       },
       __wbg_set_sample_type_ebc5fcd029513bda: function(e, t) {
-        n(e).sampleType = ye[t];
+        n(e).sampleType = xe[t];
       },
       __wbg_set_sampler_89cb4a7efcfc6005: function(e, t) {
         n(e).sampler = n(t);
@@ -1840,7 +1859,7 @@ function Q() {
         n(e).stripIndexFormat = D[t];
       },
       __wbg_set_targets_674b33931e512fb1: function(e, t, _) {
-        n(e).targets = x(t, _);
+        n(e).targets = y(t, _);
       },
       __wbg_set_texture_95f2bfdf7767e76f: function(e, t) {
         n(e).texture = n(t);
@@ -1891,10 +1910,10 @@ function Q() {
         n(e).viewDimension = z[t];
       },
       __wbg_set_view_formats_427069064d8b7139: function(e, t, _) {
-        n(e).viewFormats = x(t, _);
+        n(e).viewFormats = y(t, _);
       },
       __wbg_set_view_formats_9c2f01a6f3b365c7: function(e, t, _) {
-        n(e).viewFormats = x(t, _);
+        n(e).viewFormats = y(t, _);
       },
       __wbg_set_view_gpu_texture_view_35f4655788535c4d: function(e, t) {
         n(e).view = n(t);
@@ -1964,7 +1983,7 @@ function Q() {
         return n(e).subgroupMinSize;
       },
       __wbg_submit_077c85cc28e36892: function(e, t, _) {
-        n(e).submit(x(t, _));
+        n(e).submit(y(t, _));
       },
       __wbg_then_c949d5a25a4e78f8: function(e, t, _) {
         const r = n(e).then(n(t), n(_));
@@ -1999,7 +2018,12 @@ function Q() {
       },
       __wbg_writeBuffer_f4bb3f54adfe1330: function() {
         return d(function(e, t, _, r, c, u, f) {
-          n(e).writeBuffer(n(t), _, B(r, c), u, f);
+          n(e).writeBuffer(n(t), _, S(r, c), u, f);
+        }, arguments);
+      },
+      __wbg_writeTexture_30e592e8c061c3d9: function() {
+        return d(function(e, t, _, r, c, u) {
+          n(e).writeTexture(n(t), S(_, r), n(c), n(u));
         }, arguments);
       },
       __wbindgen_generic_0000000000000001: function(e, t) {
@@ -2025,7 +2049,7 @@ function Q() {
         return a(e);
       },
       __wbindgen_generic_0000000000000007: function(e, t) {
-        const _ = B(e, t);
+        const _ = S(e, t);
         return a(_);
       },
       __wbindgen_generic_0000000000000008: function(e, t) {
@@ -2047,12 +2071,12 @@ function Q() {
   };
 }
 function $(i, e, t, _) {
-  o.__wasm_bindgen_func_elem_18685(i, e, a(t), a(_));
+  o.__wasm_bindgen_func_elem_20873(i, e, a(t), a(_));
 }
 function _e(i, e, t) {
   try {
     const c = o.__wbindgen_add_to_stack_pointer(-16);
-    o.__wasm_bindgen_func_elem_18683(c, i, e, a(t));
+    o.__wasm_bindgen_func_elem_20871(c, i, e, a(t));
     var _ = s().getInt32(c + 0, !0), r = s().getInt32(c + 4, !0);
     if (r)
       throw b(_);
@@ -2063,7 +2087,7 @@ function _e(i, e, t) {
 function re(i, e, t) {
   try {
     const c = o.__wbindgen_add_to_stack_pointer(-16);
-    o.__wasm_bindgen_func_elem_16884(c, i, e, a(t));
+    o.__wasm_bindgen_func_elem_19054(c, i, e, a(t));
     var _ = s().getInt32(c + 0, !0), r = s().getInt32(c + 4, !0);
     if (r)
       throw b(_);
@@ -2074,7 +2098,7 @@ function re(i, e, t) {
 function oe(i, e, t) {
   try {
     const c = o.__wbindgen_add_to_stack_pointer(-16);
-    o.__wasm_bindgen_func_elem_16884_51(c, i, e, a(t));
+    o.__wasm_bindgen_func_elem_19054_51(c, i, e, a(t));
     var _ = s().getInt32(c + 0, !0), r = s().getInt32(c + 4, !0);
     if (r)
       throw b(_);
@@ -2085,7 +2109,7 @@ function oe(i, e, t) {
 function ce(i, e, t) {
   try {
     const c = o.__wbindgen_add_to_stack_pointer(-16);
-    o.__wasm_bindgen_func_elem_16884_52(c, i, e, a(t));
+    o.__wasm_bindgen_func_elem_19054_52(c, i, e, a(t));
     var _ = s().getInt32(c + 0, !0), r = s().getInt32(c + 4, !0);
     if (r)
       throw b(_);
@@ -2093,13 +2117,13 @@ function ce(i, e, t) {
     o.__wbindgen_add_to_stack_pointer(16);
   }
 }
-const L = ["clamp-to-edge", "repeat", "mirror-repeat"], N = ["auto"], H = ["zero", "one", "src", "one-minus-src", "src-alpha", "one-minus-src-alpha", "dst", "one-minus-dst", "dst-alpha", "one-minus-dst-alpha", "src-alpha-saturated", "constant", "one-minus-constant", "src1", "one-minus-src1", "src1-alpha", "one-minus-src1-alpha"], ie = ["add", "subtract", "reverse-subtract", "min", "max"], ae = ["uniform", "storage", "read-only-storage"], se = ["opaque", "premultiplied"], ue = ["standard", "extended"], R = ["never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"], fe = ["none", "front", "back"], be = ["validation", "out-of-memory", "internal"], X = ["nearest", "linear"], ge = ["ccw", "cw"], D = ["uint16", "uint32"], U = ["load", "clear"], de = ["nearest", "linear"], we = ["low-power", "high-performance"], le = ["point-list", "line-list", "line-strip", "triangle-list", "triangle-strip"], pe = ["filtering", "non-filtering", "comparison"], j = ["keep", "zero", "replace", "invert", "increment-clamp", "decrement-clamp", "increment-wrap", "decrement-wrap"], me = ["write-only", "read-only", "read-write"], E = ["store", "discard"], Y = ["all", "stencil-only", "depth-only"], xe = ["1d", "2d", "3d"], v = ["r8unorm", "r8snorm", "r8uint", "r8sint", "r16unorm", "r16snorm", "r16uint", "r16sint", "r16float", "rg8unorm", "rg8snorm", "rg8uint", "rg8sint", "r32uint", "r32sint", "r32float", "rg16unorm", "rg16snorm", "rg16uint", "rg16sint", "rg16float", "rgba8unorm", "rgba8unorm-srgb", "rgba8snorm", "rgba8uint", "rgba8sint", "bgra8unorm", "bgra8unorm-srgb", "rgb9e5ufloat", "rgb10a2uint", "rgb10a2unorm", "rg11b10ufloat", "rg32uint", "rg32sint", "rg32float", "rgba16unorm", "rgba16snorm", "rgba16uint", "rgba16sint", "rgba16float", "rgba32uint", "rgba32sint", "rgba32float", "stencil8", "depth16unorm", "depth24plus", "depth24plus-stencil8", "depth32float", "depth32float-stencil8", "bc1-rgba-unorm", "bc1-rgba-unorm-srgb", "bc2-rgba-unorm", "bc2-rgba-unorm-srgb", "bc3-rgba-unorm", "bc3-rgba-unorm-srgb", "bc4-r-unorm", "bc4-r-snorm", "bc5-rg-unorm", "bc5-rg-snorm", "bc6h-rgb-ufloat", "bc6h-rgb-float", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "etc2-rgb8unorm", "etc2-rgb8unorm-srgb", "etc2-rgb8a1unorm", "etc2-rgb8a1unorm-srgb", "etc2-rgba8unorm", "etc2-rgba8unorm-srgb", "eac-r11unorm", "eac-r11snorm", "eac-rg11unorm", "eac-rg11snorm", "astc-4x4-unorm", "astc-4x4-unorm-srgb", "astc-5x4-unorm", "astc-5x4-unorm-srgb", "astc-5x5-unorm", "astc-5x5-unorm-srgb", "astc-6x5-unorm", "astc-6x5-unorm-srgb", "astc-6x6-unorm", "astc-6x6-unorm-srgb", "astc-8x5-unorm", "astc-8x5-unorm-srgb", "astc-8x6-unorm", "astc-8x6-unorm-srgb", "astc-8x8-unorm", "astc-8x8-unorm-srgb", "astc-10x5-unorm", "astc-10x5-unorm-srgb", "astc-10x6-unorm", "astc-10x6-unorm-srgb", "astc-10x8-unorm", "astc-10x8-unorm-srgb", "astc-10x10-unorm", "astc-10x10-unorm-srgb", "astc-12x10-unorm", "astc-12x10-unorm-srgb", "astc-12x12-unorm", "astc-12x12-unorm-srgb"], ye = ["float", "unfilterable-float", "depth", "sint", "uint"], z = ["1d", "2d", "2d-array", "cube", "cube-array", "3d"], he = ["uint8", "uint8x2", "uint8x4", "sint8", "sint8x2", "sint8x4", "unorm8", "unorm8x2", "unorm8x4", "snorm8", "snorm8x2", "snorm8x4", "uint16", "uint16x2", "uint16x4", "sint16", "sint16x2", "sint16x4", "unorm16", "unorm16x2", "unorm16x4", "snorm16", "snorm16x2", "snorm16x4", "float16", "float16x2", "float16x4", "float32", "float32x2", "float32x3", "float32x4", "uint32", "uint32x2", "uint32x3", "uint32x4", "sint32", "sint32x2", "sint32x3", "sint32x4", "unorm10-10-10-2", "unorm8x4-bgra"], ve = ["vertex", "instance"], J = typeof FinalizationRegistry > "u" ? { register: () => {
+const L = ["clamp-to-edge", "repeat", "mirror-repeat"], N = ["auto"], H = ["zero", "one", "src", "one-minus-src", "src-alpha", "one-minus-src-alpha", "dst", "one-minus-dst", "dst-alpha", "one-minus-dst-alpha", "src-alpha-saturated", "constant", "one-minus-constant", "src1", "one-minus-src1", "src1-alpha", "one-minus-src1-alpha"], ie = ["add", "subtract", "reverse-subtract", "min", "max"], ae = ["uniform", "storage", "read-only-storage"], se = ["opaque", "premultiplied"], ue = ["standard", "extended"], R = ["never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"], fe = ["none", "front", "back"], be = ["validation", "out-of-memory", "internal"], X = ["nearest", "linear"], ge = ["ccw", "cw"], D = ["uint16", "uint32"], U = ["load", "clear"], de = ["nearest", "linear"], we = ["low-power", "high-performance"], le = ["point-list", "line-list", "line-strip", "triangle-list", "triangle-strip"], pe = ["filtering", "non-filtering", "comparison"], j = ["keep", "zero", "replace", "invert", "increment-clamp", "decrement-clamp", "increment-wrap", "decrement-wrap"], me = ["write-only", "read-only", "read-write"], E = ["store", "discard"], Y = ["all", "stencil-only", "depth-only"], ye = ["1d", "2d", "3d"], v = ["r8unorm", "r8snorm", "r8uint", "r8sint", "r16unorm", "r16snorm", "r16uint", "r16sint", "r16float", "rg8unorm", "rg8snorm", "rg8uint", "rg8sint", "r32uint", "r32sint", "r32float", "rg16unorm", "rg16snorm", "rg16uint", "rg16sint", "rg16float", "rgba8unorm", "rgba8unorm-srgb", "rgba8snorm", "rgba8uint", "rgba8sint", "bgra8unorm", "bgra8unorm-srgb", "rgb9e5ufloat", "rgb10a2uint", "rgb10a2unorm", "rg11b10ufloat", "rg32uint", "rg32sint", "rg32float", "rgba16unorm", "rgba16snorm", "rgba16uint", "rgba16sint", "rgba16float", "rgba32uint", "rgba32sint", "rgba32float", "stencil8", "depth16unorm", "depth24plus", "depth24plus-stencil8", "depth32float", "depth32float-stencil8", "bc1-rgba-unorm", "bc1-rgba-unorm-srgb", "bc2-rgba-unorm", "bc2-rgba-unorm-srgb", "bc3-rgba-unorm", "bc3-rgba-unorm-srgb", "bc4-r-unorm", "bc4-r-snorm", "bc5-rg-unorm", "bc5-rg-snorm", "bc6h-rgb-ufloat", "bc6h-rgb-float", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "etc2-rgb8unorm", "etc2-rgb8unorm-srgb", "etc2-rgb8a1unorm", "etc2-rgb8a1unorm-srgb", "etc2-rgba8unorm", "etc2-rgba8unorm-srgb", "eac-r11unorm", "eac-r11snorm", "eac-rg11unorm", "eac-rg11snorm", "astc-4x4-unorm", "astc-4x4-unorm-srgb", "astc-5x4-unorm", "astc-5x4-unorm-srgb", "astc-5x5-unorm", "astc-5x5-unorm-srgb", "astc-6x5-unorm", "astc-6x5-unorm-srgb", "astc-6x6-unorm", "astc-6x6-unorm-srgb", "astc-8x5-unorm", "astc-8x5-unorm-srgb", "astc-8x6-unorm", "astc-8x6-unorm-srgb", "astc-8x8-unorm", "astc-8x8-unorm-srgb", "astc-10x5-unorm", "astc-10x5-unorm-srgb", "astc-10x6-unorm", "astc-10x6-unorm-srgb", "astc-10x8-unorm", "astc-10x8-unorm-srgb", "astc-10x10-unorm", "astc-10x10-unorm-srgb", "astc-12x10-unorm", "astc-12x10-unorm-srgb", "astc-12x12-unorm", "astc-12x12-unorm-srgb"], xe = ["float", "unfilterable-float", "depth", "sint", "uint"], z = ["1d", "2d", "2d-array", "cube", "cube-array", "3d"], he = ["uint8", "uint8x2", "uint8x4", "sint8", "sint8x2", "sint8x4", "unorm8", "unorm8x2", "unorm8x4", "snorm8", "snorm8x2", "snorm8x4", "uint16", "uint16x2", "uint16x4", "sint16", "sint16x2", "sint16x4", "unorm16", "unorm16x2", "unorm16x4", "snorm16", "snorm16x2", "snorm16x4", "float16", "float16x2", "float16x4", "float32", "float32x2", "float32x3", "float32x4", "uint32", "uint32x2", "uint32x3", "uint32x4", "sint32", "sint32x2", "sint32x3", "sint32x4", "unorm10-10-10-2", "unorm8x4-bgra"], ve = ["vertex", "instance"], J = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
 } } : new FinalizationRegistry((i) => o.__wbg_webviewer_free(i, 1));
 function a(i) {
-  P === y.length && y.push(y.length + 1);
-  const e = P;
-  return P = y[e], y[e] = i, e;
+  C === x.length && x.push(x.length + 1);
+  const e = C;
+  return C = x[e], x[e] = i, e;
 }
 const Z = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
@@ -2142,9 +2166,9 @@ function q(i) {
 ${i.stack}` : _;
 }
 function Se(i) {
-  i < 1028 || (y[i] = P, P = i);
+  i < 1028 || (x[i] = C, C = i);
 }
-function x(i, e) {
+function y(i, e) {
   i = i >>> 0;
   const t = s(), _ = [];
   for (let r = i; r < i + 4 * e; r += 4)
@@ -2154,18 +2178,18 @@ function x(i, e) {
 function K(i, e) {
   return i = i >>> 0, ke().subarray(i / 4, i / 4 + e);
 }
-function B(i, e) {
+function S(i, e) {
   return i = i >>> 0, k().subarray(i / 1, i / 1 + e);
 }
 function Be(i, e) {
   return i = i >>> 0, Ie().subarray(i / 1, i / 1 + e);
 }
-let S = null;
+let B = null;
 function s() {
-  return (S === null || S.buffer.detached === !0 || S.buffer.detached === void 0 && S.buffer !== o.memory.buffer) && (S = new DataView(o.memory.buffer)), S;
+  return (B === null || B.buffer.detached === !0 || B.buffer.detached === void 0 && B.buffer !== o.memory.buffer) && (B = new DataView(o.memory.buffer)), B;
 }
 function g(i, e) {
-  return Ce(i >>> 0, e);
+  return Pe(i >>> 0, e);
 }
 let A = null;
 function ke() {
@@ -2175,12 +2199,12 @@ let T = null;
 function k() {
   return (T === null || T.byteLength === 0) && (T = new Uint8Array(o.memory.buffer)), T;
 }
-let C = null;
+let P = null;
 function Ie() {
-  return (C === null || C.byteLength === 0) && (C = new Uint8ClampedArray(o.memory.buffer)), C;
+  return (P === null || P.byteLength === 0) && (P = new Uint8ClampedArray(o.memory.buffer)), P;
 }
 function n(i) {
-  return y[i];
+  return x[i];
 }
 function d(i, e) {
   try {
@@ -2189,9 +2213,9 @@ function d(i, e) {
     o.__wbindgen_export3(a(t));
   }
 }
-let y = new Array(1024).fill(void 0);
-y.push(void 0, null, !0, !1);
-let P = y.length;
+let x = new Array(1024).fill(void 0);
+x.push(void 0, null, !0, !1);
+let C = x.length;
 function p(i) {
   return i == null;
 }
@@ -2238,12 +2262,12 @@ function b(i) {
   const e = n(i);
   return Se(i), e;
 }
-let F = new TextDecoder("utf-8", { ignoreBOM: !0, fatal: !0 });
-F.decode();
+let G = new TextDecoder("utf-8", { ignoreBOM: !0, fatal: !0 });
+G.decode();
 const Te = 2146435072;
 let V = 0;
-function Ce(i, e) {
-  return V += e, V >= Te && (F = new TextDecoder("utf-8", { ignoreBOM: !0, fatal: !0 }), F.decode(), V = e), F.decode(k().subarray(i, i + e));
+function Pe(i, e) {
+  return V += e, V >= Te && (G = new TextDecoder("utf-8", { ignoreBOM: !0, fatal: !0 }), G.decode(), V = e), G.decode(k().subarray(i, i + e));
 }
 const O = new TextEncoder();
 "encodeInto" in O || (O.encodeInto = function(i, e) {
@@ -2255,9 +2279,9 @@ const O = new TextEncoder();
 });
 let w = 0, o;
 function ee(i, e) {
-  return o = i.exports, S = null, A = null, T = null, C = null, o.__wbindgen_start(), o;
+  return o = i.exports, B = null, A = null, T = null, P = null, o.__wbindgen_start(), o;
 }
-async function Pe(i, e) {
+async function Ce(i, e) {
   if (typeof Response == "function" && i instanceof Response) {
     if (!i.ok)
       throw new Error(`failed to fetch Wasm: ${i.status} ${i.statusText} fetching '${i.url}'`);
@@ -2299,7 +2323,7 @@ async function We(i) {
   i !== void 0 && (Object.getPrototypeOf(i) === Object.prototype ? { module_or_path: i } = i : console.warn("using deprecated parameters for the initialization function; pass a single object instead")), i === void 0 && (i = new URL("patinae_web_bg.wasm", /* @__PURE__ */ ((r) => r)(import.meta.url)));
   const e = Q();
   (typeof i == "string" || typeof Request == "function" && i instanceof Request || typeof URL == "function" && i instanceof URL) && (i = fetch(i));
-  const { instance: t, module: _ } = await Pe(await i, e);
+  const { instance: t, module: _ } = await Ce(await i, e);
   return ee(t);
 }
 export {
