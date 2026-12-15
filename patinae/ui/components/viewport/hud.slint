@@ -61,7 +61,7 @@ component MemoryPanel inherits VerticalLayout {
             }
         }
         UiText {
-            y: (parent.height - self.height) / 2;
+            vertical-alignment: center;
             text: ViewportState.perf-memory-total-text;
             color: Theme.text-secondary;
             text-style: Typography.hud;

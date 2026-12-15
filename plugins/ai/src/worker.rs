@@ -252,6 +252,10 @@ async fn conversation(
 ) -> Result<String, TaskError> {
     let config = Config::load(path)?;
     let key = config.api_key()?;
+    #[allow(
+        deprecated,
+        reason = "Keep ring to avoid aws-lc-sys and CMake in cross builds"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .timeout(config.timeout())

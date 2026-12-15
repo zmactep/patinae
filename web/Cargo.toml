@@ -56,7 +56,7 @@ console_log = "1"
 console_error_panic_hook = "0.1"
 
 # getrandom needs wasm_js backend on wasm32 (used transitively via ahash)
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [profile.release]
 opt-level = "z"        # optimize for size

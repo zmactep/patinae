@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use lin_alg::f32::Vec3;
 use patinae_color::{NamedPalette, ThemedPalette};
 use patinae_mol::{
@@ -34,6 +34,7 @@ use patinae_render::{
 use patinae_scene::bridge::frame_uniforms_from_camera;
 use patinae_scene::{Camera, ColorResolver, Projection};
 use patinae_settings::{ResolvedSettings, Settings};
+use std::hint::black_box;
 
 fn project_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

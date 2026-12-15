@@ -27,7 +27,7 @@ jobs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Determine release tag
         id: tag
@@ -72,7 +72,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Choose package version
         id: version
@@ -170,7 +170,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -245,7 +245,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -269,7 +269,7 @@ jobs:
 
       - name: Setup Python
         id: setup-python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -328,7 +328,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Patch Python package version
         shell: bash
@@ -348,7 +348,7 @@ jobs:
           workspaces: python
 
       - name: Download web build
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: patinae-web
           path: web-artifact
@@ -363,15 +363,19 @@ jobs:
           cp web-artifact/dist/patinae_web-*.js python/patinae/widget/static/patinae_web_glue.js
 
       - name: Setup Python 3.13
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
       - name: Setup Python 3.14
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-          allow-prereleases: true
+
+      - name: Setup Python 3.15
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -394,7 +398,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Patch Python package version
         shell: bash
@@ -426,7 +430,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -439,7 +443,7 @@ jobs:
           key: wasm32
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -482,7 +486,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -493,7 +497,7 @@ jobs:
           key: dmg-aarch64-apple-darwin
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Python 3.13 via uv
         run: uv python install 3.13
@@ -505,7 +509,7 @@ jobs:
         run: uv tool install maturin
 
       - name: Download web build
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: patinae-web
           path: web-artifact
@@ -577,7 +581,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install make
         run: choco install make -y
@@ -591,7 +595,7 @@ jobs:
           key: bundle-${{ matrix.name }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Python 3.13 via uv
         run: uv python install 3.13
@@ -610,7 +614,7 @@ jobs:
         run: uv tool install maturin
 
       - name: Download web build
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: patinae-web
           path: web-artifact
@@ -634,11 +638,11 @@ jobs:
       - name: Test relocated bundle
         run: ./windows/test-bundle.ps1 -Arch ${{ matrix.arch }}
 
-      - name: Install Inno Setup 7.1.0
+      - name: Install Inno Setup 7.1.1
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.0-x64.exe'
-          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe' -OutFile $setup
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
           $signature = Get-AuthenticodeSignature $setup
           if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Pyrsys B\.V\.') {
             throw 'Inno Setup publisher signature verification failed'
@@ -698,7 +702,7 @@ jobs:
       id-token: write
     steps:
       - name: Download all wheels and sdist
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: wheels-*
           path: dist
@@ -745,10 +749,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -775,7 +779,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.validate-release.outputs.tag }}
           name: Release ${{ needs.validate-release.outputs.tag }}

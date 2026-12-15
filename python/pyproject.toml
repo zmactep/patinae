@@ -7,8 +7,7 @@ name = "patinae"
 version = "0.5.5"
 description = "Patinae: Modern molecular visualization in Rust with WebGPU rendering"
 readme = "README.md"
-# PyO3 0.27 supports Python through 3.14; maturin also uses this for discovery.
-requires-python = ">=3.8,<3.15"
+requires-python = ">=3.9,<3.16"
 license = { text = "BSD-3-Clause" }
 authors = [
     { name = "Pavel Yakovlev" }
@@ -20,11 +19,13 @@ classifiers = [
     "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Bio-Informatics",

@@ -24,7 +24,7 @@ patinae-plugin-host = { workspace = true }
 patinae-render = { workspace = true, features = ["native-memory"] }
 patinae-scene = { workspace = true, features = ["render-bridge"] }
 patinae-settings = { workspace = true }
-pollster = "0.4"
+pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

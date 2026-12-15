@@ -58,7 +58,7 @@ pub(crate) fn highlight_python(source: &str) -> Vec<PanelTextHighlight> {
     config.configure(HIGHLIGHT_NAMES);
 
     let mut highlighter = Highlighter::new();
-    let Ok(events) = highlighter.highlight(&config, source.as_bytes(), None, |_| None) else {
+    let Ok(events) = highlighter.highlight(&config, source.as_bytes(), None, None, |_| None) else {
         return Vec::new();
     };
 

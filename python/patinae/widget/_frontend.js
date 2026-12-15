@@ -143,9 +143,7 @@ export default {
       const wasmB64 = model.get("_wasm_b64");
       if (!wasmB64) throw new Error("WASM binary not received");
 
-      const wasmBuf = decodeBase64(wasmB64);
-      const wasmModule = await WebAssembly.compile(wasmBuf);
-      glue.initSync(wasmModule);
+      await glue.default({ module_or_path: decodeBase64(wasmB64) });
 
       // Sync canvas pixel size before creating viewer
       const dpr = window.devicePixelRatio || 1;

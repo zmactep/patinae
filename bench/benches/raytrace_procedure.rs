@@ -9,14 +9,13 @@
 //!   cargo bench -p patinae-bench --bench raytrace_procedure
 //! ```
 
-use criterion::{
-    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
-};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use patinae_render::bytes_to_mib;
 use raytracer_plugin::bvh::Bvh;
 use raytracer_plugin::gpu::{raytrace_profiled, RaytraceContext, RaytraceParams, RaytraceProfile};
 use raytracer_plugin::primitive::{GpuCapsule, GpuSphere, GpuTriangle, Primitives};
 use raytracer_plugin::settings::RaytraceSettings;
+use std::hint::black_box;
 
 #[derive(Clone, Copy, Debug)]
 struct SceneSpec {

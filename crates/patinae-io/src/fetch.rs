@@ -48,7 +48,6 @@ use std::io::Cursor;
 use std::io::Read;
 #[cfg(feature = "fetch-async")]
 use std::pin::Pin;
-#[cfg(feature = "fetch-async")]
 use std::sync::OnceLock;
 #[cfg(feature = "fetch-async")]
 use std::time::Duration;
@@ -94,10 +93,13 @@ const USER_AGENT: &str = concat!("patinae/", env!("CARGO_PKG_VERSION"));
 #[cfg(feature = "fetch-async")]
 const ASYNC_HTTP_TIMEOUT_SECS: u64 = 10;
 
-#[cfg(feature = "fetch-async")]
 fn ensure_rustls_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
+        #[allow(
+            deprecated,
+            reason = "Keep ring to avoid aws-lc-sys and CMake in cross builds"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -277,6 +279,7 @@ struct UreqFetchTransport;
 #[cfg(feature = "fetch")]
 impl SyncFetchTransport for UreqFetchTransport {
     fn get(&self, url: &str, user_agent: &str) -> Result<SyncFetchResponse, String> {
+        ensure_rustls_crypto_provider();
         let response = ureq::get(url)
             .header("User-Agent", user_agent)
             .call()

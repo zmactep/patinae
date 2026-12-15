@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +51,7 @@ jobs:
           key: wasm32
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -104,7 +104,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Patch version in pyproject.toml
         shell: bash
@@ -122,7 +122,7 @@ jobs:
           workspaces: python
 
       - name: Download web build
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: patinae-web
           path: web-artifact
@@ -137,15 +137,19 @@ jobs:
           cp web-artifact/dist/patinae_web-*.js python/patinae/widget/static/patinae_web_glue.js
 
       - name: Setup Python 3.13
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
       - name: Setup Python 3.14
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-          allow-prereleases: true
+
+      - name: Setup Python 3.15
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -168,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Patch version in pyproject.toml
         run: |
@@ -199,7 +203,7 @@ jobs:
       id-token: write
     steps:
       - name: Download all wheels and sdist
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: wheels-*
           path: dist

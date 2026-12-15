@@ -203,16 +203,17 @@ impl McpConnections {
             request_timeout,
             connection.client.send_request_with_option(
                 ClientRequest::CallToolRequest(CallToolRequest::new(params)),
-                PeerRequestOptions::with_timeout(request_timeout),
+                PeerRequestOptions::no_options(),
             ),
         )
         .await
         .map_err(|_| failure(&connection.name, "tool dispatch timed out"))?
         .map_err(|_| failure(&connection.name, "tool dispatch failed"))?;
         self.active_call = Some((tool.connection, handle.id.clone()));
-        // The SDK sends notifications/cancelled on timeout. Keep the request ID
-        // outside this future so host cancellation can send the same notification.
-        let result = timeout(request_timeout + SHUTDOWN_TIMEOUT, handle.await_response())
+        // rmcp's own timeout queues a best-effort cancellation that can race
+        // shutdown. On timeout or host cancellation, leave the ID for close()
+        // so it awaits the notification before shutting down the transport.
+        let result = timeout(request_timeout, handle.await_response())
             .await
             .map_err(|_| {
                 failure(

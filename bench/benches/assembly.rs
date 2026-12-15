@@ -7,7 +7,8 @@ mod common;
 use std::io::Read;
 use std::time::Duration;
 
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use std::hint::black_box;
 
 use patinae_algos::{Dssp, PyMolDss};
 use patinae_mol::dss::assign_secondary_structure;

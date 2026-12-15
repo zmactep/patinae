@@ -19,8 +19,8 @@ use nom::{
     combinator::{map, recognize},
     multi::{many0, separated_list0},
     number::complete::recognize_float,
-    sequence::{delimited, pair, preceded, tuple},
-    IResult,
+    sequence::{delimited, pair, preceded},
+    IResult, Parser,
 };
 
 use crate::args::{ArgValue, ParsedCommand};
@@ -325,7 +325,8 @@ fn parse_command_name(input: &str) -> IResult<&str, &str> {
         recognize(none_of(
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ \t\r\n;#\"'",
         )),
-    ))(input)
+    ))
+    .parse(input)
 }
 
 /// Parse command arguments (comma-separated or space-separated list)
@@ -340,13 +341,14 @@ fn parse_arguments(input: &str) -> IResult<&str, Vec<(Option<String>, ArgValue)>
     let (input, rest) = many0(preceded(
         alt((
             // Comma separator (with optional whitespace)
-            map(tuple((multispace0, char(','), multispace0)), |_| ()),
+            map((multispace0, char(','), multispace0), |_| ()),
             // Space separator (only whitespace, no comma) — must have at least one space
             // Only match if the next char is not a comma or end-of-input
             map(take_while1(|c: char| c == ' ' || c == '\t'), |_| ()),
         )),
         parse_argument,
-    ))(input)?;
+    ))
+    .parse(input)?;
 
     let mut args = vec![first];
     args.extend(rest);
@@ -358,12 +360,13 @@ fn parse_argument(input: &str) -> IResult<&str, (Option<String>, ArgValue)> {
     let (input, _) = multispace0(input)?;
 
     // Try to parse as named argument (name=value)
-    if let Ok((remaining, (name, _, _, value))) = tuple((
+    if let Ok((remaining, (name, _, _, value))) = (
         parse_arg_name,
         multispace0,
         char('='),
         preceded(multispace0, parse_arg_value),
-    ))(input)
+    )
+        .parse(input)
     {
         return Ok((remaining, (Some(name.to_string()), value)));
     }
@@ -375,7 +378,7 @@ fn parse_argument(input: &str) -> IResult<&str, (Option<String>, ArgValue)> {
 
 /// Parse an argument name (for named arguments)
 fn parse_arg_name(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_alphanumeric() || c == '_')(input)
+    take_while1(|c: char| c.is_alphanumeric() || c == '_').parse(input)
 }
 
 /// Parse an argument value
@@ -393,7 +396,8 @@ fn parse_arg_value(input: &str) -> IResult<&str, ArgValue> {
         parse_bool,
         // Try unquoted string/identifier
         map(parse_unquoted_value, |s| ArgValue::String(s.to_string())),
-    ))(input)
+    ))
+    .parse(input)
 }
 
 /// Parse a parenthesized expression (typically a selection)
@@ -403,7 +407,8 @@ fn parse_arg_value(input: &str) -> IResult<&str, ArgValue> {
 /// After matching the initial `(...)`, continues to consume selection operators
 /// (`and`, `or`, `not`, `&`, `|`, `+`, `-`, `!`) and any subsequent terms.
 fn parse_paren_expr(input: &str) -> IResult<&str, &str> {
-    let (rest, _) = recognize(delimited(char('('), take_balanced_parens, char(')')))(input)?;
+    let (rest, _) =
+        recognize(delimited(char('('), take_balanced_parens, char(')'))).parse(input)?;
 
     // After the first (...), check if there are selection operators followed by more content.
     // This handles expressions like: (chain A and resi 29) or (chain A and resi 31)
@@ -498,14 +503,12 @@ fn take_balanced_parens(input: &str) -> IResult<&str, &str> {
 
 /// Parse a bracketed list
 fn parse_list(input: &str) -> IResult<&str, ArgValue> {
-    let (input, _) = char('[')(input)?;
+    let (input, _) = char('[').parse(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, items) = separated_list0(
-        tuple((multispace0, char(','), multispace0)),
-        parse_arg_value,
-    )(input)?;
+    let (input, items) =
+        separated_list0((multispace0, char(','), multispace0), parse_arg_value).parse(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, _) = char(']')(input)?;
+    let (input, _) = char(']').parse(input)?;
 
     Ok((input, ArgValue::List(items)))
 }
@@ -540,7 +543,8 @@ fn parse_quoted_string(input: &str) -> IResult<&str, String> {
             delimited(tag("\"\"\""), take_till(|c| c == '"'), tag("\"\"\"")),
             |s: &str| s.to_string(),
         ),
-    ))(input)
+    ))
+    .parse(input)
 }
 
 /// Characters that, when following a number, indicate the number is part of a
@@ -600,7 +604,8 @@ fn parse_bool(input: &str) -> IResult<&str, ArgValue> {
         tag("no"),
         tag("on"),
         tag("off"),
-    ))(input)?;
+    ))
+    .parse(input)?;
 
     // Ensure word boundary - next char must not be alphanumeric or underscore
     if !remaining.is_empty() {
@@ -625,7 +630,8 @@ fn parse_bool(input: &str) -> IResult<&str, ArgValue> {
 /// Parse an unquoted value (stops at comma, semicolon, or whitespace before named arg)
 fn parse_unquoted_value(input: &str) -> IResult<&str, &str> {
     // Take characters until we hit a delimiter
-    take_while1(|c: char| !matches!(c, ',' | ';' | '\n' | '\r'))(input)
+    take_while1(|c: char| !matches!(c, ',' | ';' | '\n' | '\r'))
+        .parse(input)
         .map(|(remaining, value)| (remaining, value.trim_end()))
 }
 

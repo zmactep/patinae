@@ -49,8 +49,8 @@ log = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-naga = { version = "28", features = ["wgsl-in"] }
-pollster = "0.4"
+naga = { workspace = true }
+pollster = { workspace = true }
 
 [lints]
 workspace = true

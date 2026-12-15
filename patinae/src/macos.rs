@@ -3,7 +3,7 @@
 //! Makes the native title bar transparent so the app's theme background
 //! color shows through, and updates it dynamically on theme changes.
 
-use objc2::rc::Id;
+use objc2::rc::Retained;
 
 use objc2_app_kit::{NSColor, NSView, NSWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -34,14 +34,11 @@ pub fn set_background_color(slint_window: &slint::Window, r: f32, g: f32, b: f32
 
         // SAFETY: The AppKit raw window handle comes from the live winit
         // window for this callback, so retaining its NSView pointer is valid.
-        let ns_view: Id<NSView> = unsafe { Id::retain(appkit.ns_view.as_ptr().cast()) }?;
-        let ns_window: Id<NSWindow> = ns_view.window()?;
+        let ns_view: Retained<NSView> =
+            unsafe { Retained::retain(appkit.ns_view.as_ptr().cast()) }?;
+        let ns_window: Retained<NSWindow> = ns_view.window()?;
 
-        // SAFETY: NSColor construction is an Objective-C class call with
-        // primitive sRGB components and returns an owned color object.
-        let color = unsafe {
-            NSColor::colorWithSRGBRed_green_blue_alpha(r as f64, g as f64, b as f64, 1.0)
-        };
+        let color = NSColor::colorWithSRGBRed_green_blue_alpha(r as f64, g as f64, b as f64, 1.0);
         ns_window.setBackgroundColor(Some(&color));
 
         Some(())

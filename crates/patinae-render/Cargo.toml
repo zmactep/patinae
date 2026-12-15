@@ -36,11 +36,11 @@ web-time = "1"
 rayon = { workspace = true }
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = { workspace = true }
 half = "2"
 patinae-io = { workspace = true }
 image = { workspace = true }
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { workspace = true }
 winit = "0.30"
 
 [lints]

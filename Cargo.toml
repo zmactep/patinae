@@ -89,10 +89,12 @@ anyhow = "1"
 bitflags = { version = "2", features = ["serde"] }
 lin_alg = { version = "1.1", features = ["computer_graphics"] }
 wgpu = "30"
-nom = "7"
+pollster = "1"
+naga = { version = "30", features = ["wgsl-in"] }
+nom = "8"
 thiserror = "2"
 log = "0.4"
-libloading = "0.8"
+libloading = "0.9"
 env_logger = "0.11"
 bytemuck = { version = "1", features = ["derive"] }
 ahash = { version = "0.8", features = ["serde"] }
@@ -100,11 +102,11 @@ smallvec = { version = "1", features = ["serde"] }
 flate2 = "1"
 rayon = "1"
 bitvec = "1"
-phf = { version = "0.11", features = ["macros"] }
+phf = { version = "0.14", features = ["macros"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ab_glyph = "0.2"
 shellexpand = "3"
-dirs = "5"
+dirs = "7"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rmp-serde = "1"
@@ -114,7 +116,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 webbrowser = "1.2"
 
 # Slint integration (Patinae GUI)
-slint = { version = "~1.18.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "unstable-wgpu-30", "unstable-winit-030"] }
+slint = { version = "~1.19.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "unstable-wgpu-30", "unstable-winit-030"] }
 
 [profile.release]
 lto = "fat"

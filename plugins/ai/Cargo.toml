@@ -20,7 +20,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "io-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rmcp = { version = "3.3", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 toml = "1.1"
-base64 = "0.22"
+base64 = "0.23"
 image.workspace = true
 tempfile = "3.24"
 

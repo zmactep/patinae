@@ -41,8 +41,8 @@ function wasmExternalPlugin(): Plugin {
       if (!isBuild) return;
       try {
         copyFileSync(
-          resolve(__dirname, "pkg/patinae_web_bg.wasm"),
-          resolve(__dirname, "dist/patinae_web_bg.wasm"),
+          resolve(import.meta.dirname, "pkg/patinae_web_bg.wasm"),
+          resolve(import.meta.dirname, "dist/patinae_web_bg.wasm"),
         );
       } catch {
         // wasm file may not exist during dev
@@ -56,7 +56,7 @@ export default defineConfig({
   plugins: [wasmExternalPlugin()],
   build: {
     lib: {
-      entry: resolve(__dirname, "ts/src/index.ts"),
+      entry: resolve(import.meta.dirname, "ts/src/index.ts"),
       name: "Patinae",
       fileName: "patinae-viewer",
       formats: ["es"],

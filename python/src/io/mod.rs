@@ -9,7 +9,7 @@ use crate::error::ResultExt;
 use crate::mol::PyObjectMolecule;
 
 /// Supported file formats
-#[pyclass(name = "FileFormat", eq, eq_int)]
+#[pyclass(name = "FileFormat", eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PyFileFormat {
     /// PDB format
@@ -68,25 +68,6 @@ impl From<PyFileFormat> for patinae_io::FileFormat {
             PyFileFormat::Trr => patinae_io::FileFormat::Trr,
             PyFileFormat::Ccp4 => patinae_io::FileFormat::Ccp4,
             PyFileFormat::Unknown => patinae_io::FileFormat::Unknown,
-        }
-    }
-}
-
-#[pymethods]
-impl PyFileFormat {
-    fn __repr__(&self) -> &'static str {
-        match self {
-            PyFileFormat::Pdb => "FileFormat.Pdb",
-            PyFileFormat::Sdf => "FileFormat.Sdf",
-            PyFileFormat::Mol2 => "FileFormat.Mol2",
-            PyFileFormat::Cif => "FileFormat.Cif",
-            PyFileFormat::Bcif => "FileFormat.Bcif",
-            PyFileFormat::Xyz => "FileFormat.Xyz",
-            PyFileFormat::Gro => "FileFormat.Gro",
-            PyFileFormat::Xtc => "FileFormat.Xtc",
-            PyFileFormat::Trr => "FileFormat.Trr",
-            PyFileFormat::Ccp4 => "FileFormat.Ccp4",
-            PyFileFormat::Unknown => "FileFormat.Unknown",
         }
     }
 }
