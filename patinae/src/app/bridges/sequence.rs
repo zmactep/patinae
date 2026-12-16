@@ -362,7 +362,6 @@ fn test_residue(resv: i32) -> SeqResidue {
         display_label: "T".to_string(),
         char_width: 1,
         atom_range: 0..1,
-        named_color: [0, 0, 0],
         viewer_color: [0, 0, 0],
         kind: ResidueKind::AminoAcidCanonical,
     }
@@ -383,6 +382,48 @@ fn test_slot(chain_id: &str, residues: Vec<SeqResidue>) -> ChainSlot {
         chain_rgb: [0, 0, 0],
         top: 0.0,
     }
+}
+
+#[test]
+fn disabling_viewer_colors_restores_sequence_text_after_recoloring() {
+    use patinae_mol::{AtomBuilder, AtomFlags};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    let state = window.global::<SequenceState>();
+    state.set_viewport_height(100.0);
+    let mut app = crate::app::app_with_atoms([AtomBuilder::new()
+        .name("CA")
+        .element_symbol("C")
+        .resn("ALA")
+        .resv(1)
+        .flags(AtomFlags::PROTEIN | AtomFlags::POLYMER)
+        .build()]);
+    let strip = || {
+        state
+            .get_chains()
+            .row_data(0)
+            .unwrap()
+            .strip_image
+            .to_rgba8()
+            .unwrap()
+    };
+    app.sequence.sync(&app.kernel, &window);
+    let original = strip();
+    app.kernel
+        .execute_command("color blue, mol", false, None, (800, 600))
+        .unwrap();
+    events::dispatch(events::Event::ViewerColors, &mut app, &window);
+    app.sequence.sync(&app.kernel, &window);
+    assert!(strip()
+        .as_slice()
+        .iter()
+        .any(|p| p.r == 0 && p.g == 0 && p.b > 0));
+
+    events::dispatch(events::Event::ViewerColors, &mut app, &window);
+    app.sequence.sync(&app.kernel, &window);
+    assert!(!state.get_viewer_colors());
+    assert!(strip().as_bytes() == original.as_bytes());
 }
 
 #[test]

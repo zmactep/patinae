@@ -22,7 +22,7 @@ pub struct SequenceColorContext<'a> {
 }
 use patinae_mol::{
     is_capping_group, is_ion, is_standard_amino_acid, is_standard_nucleotide, is_water,
-    nucleotide_to_char, residue_to_char, three_to_one, Atom, ObjectMolecule,
+    nucleotide_to_char, residue_to_char, three_to_one, ObjectMolecule,
 };
 use patinae_scene::{ColorResolver, Object, ObjectRegistry, RepColorDefaults};
 
@@ -67,10 +67,6 @@ pub struct SeqResidue {
     /// Number of character cells this residue occupies in the sequence row
     pub char_width: usize,
     pub atom_range: Range<usize>,
-    /// Pre-resolved color for the default residue coloring mode (RGB).
-    /// For canonical amino acids this is the named-color of the representative atom;
-    /// for other kinds the render path uses fixed constants instead.
-    pub named_color: [u8; 3],
     /// Pre-resolved color matching the 3D viewer (RGB)
     pub viewer_color: [u8; 3],
     /// Drives color and font size in the sequence viewer
@@ -233,16 +229,6 @@ pub fn compress_resi_list(values: &[i32]) -> String {
     parts.join("+")
 }
 
-/// Resolve an atom's named color index to RGB, if it has a named color.
-fn resolve_named_color(atom: &Atom, named_palette: &NamedPalette) -> Option<[u8; 3]> {
-    let color = atom.repr.colors.base;
-    color.as_rgb8().or_else(|| {
-        color
-            .palette_index()
-            .and_then(|id| named_palette.get_by_index(id).map(|rgb| rgb.to_rgb8()))
-    })
-}
-
 /// Build sequence data for one molecule object.
 ///
 /// Each `ChainView` covers all atoms sharing one chain identifier (polymer,
@@ -306,10 +292,6 @@ pub fn build_seq_object(
                 .map(|(_, atom)| atom)
                 .or_else(|| residue_view.iter().next());
 
-            let named_color = repr_atom
-                .and_then(|a| resolve_named_color(a, color_ctx.named_palette))
-                .unwrap_or([200, 200, 200]);
-
             let viewer_color = repr_atom
                 .map(|a| {
                     let [r, g, b, _] = resolver.resolve_cartoon_with_defaults(a, &defaults);
@@ -325,7 +307,6 @@ pub fn build_seq_object(
                 display_label,
                 char_width,
                 atom_range: residue_view.atom_range.clone(),
-                named_color,
                 viewer_color,
                 kind,
             });
@@ -476,7 +457,6 @@ mod tests {
             display_label: display_char.to_string(),
             char_width: 1,
             atom_range: 0..1,
-            named_color: [0, 0, 0],
             viewer_color: [0, 0, 0],
             kind,
         }

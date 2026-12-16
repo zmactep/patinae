@@ -217,6 +217,8 @@ impl SequenceBridge {
                 }
             }
         }
+        let text = window.global::<ThemeGlobal>().get_text_primary();
+        let text_rgb = [text.red(), text.green(), text.blue()];
         let ghost = if dark_mode {
             [58, 58, 67]
         } else {
@@ -238,7 +240,8 @@ impl SequenceBridge {
         for index in range.clone() {
             if !self.rendered_rows.contains(&index) {
                 if let Some(mut row) = rows.row_data(index) {
-                    row.strip_image = self.render_strip_image(&slots[index], dpr, ghost, ligand);
+                    row.strip_image =
+                        self.render_strip_image(&slots[index], dpr, ghost, ligand, text_rgb);
                     row.highlight_image =
                         self.render_highlight_image(&slots[index], dpr, highlight);
                     rows.set_row_data(index, row);
@@ -265,6 +268,7 @@ impl SequenceBridge {
         dpr: f32,
         ghost_rgb: [u8; 3],
         ligand_rgb: [u8; 3],
+        text_rgb: [u8; 3],
     ) -> Image {
         let w = slot.strip_w_phys;
         let h = slot.strip_h_phys;
@@ -306,7 +310,7 @@ impl SequenceBridge {
             } else if self.viewer_colors {
                 r.viewer_color
             } else {
-                r.named_color
+                text_rgb
             };
             draw_text_centered(
                 &mut buf,
