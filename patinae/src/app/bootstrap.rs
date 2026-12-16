@@ -28,6 +28,12 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let repl_at_top = config
         .as_ref()
         .is_ok_and(|config| config.repl_position == patinae_settings::config::ReplPosition::Top);
+    let auto_check = config
+        .as_ref()
+        .is_ok_and(|config| config.auto_check_updates);
+    app_state
+        .updates
+        .configure(discovery.config_path(), auto_check);
     if let Err(error) = &config {
         log::error!("{error}");
         app_state.kernel.output.print_error(error.clone());
@@ -37,6 +43,9 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
         patinae_settings::paths::patinaerc_path(),
         std::env::args_os().skip(1).map(PathBuf::from).collect(),
     );
+    app_state
+        .startup_actions
+        .push_back(StartupAction::CheckUpdates);
     let app = Rc::new(RefCell::new(app_state));
 
     let window = match AppWindow::new() {
@@ -47,6 +56,9 @@ pub(crate) fn run(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let events = app.borrow().events.clone();
     events.bind(&app, &window);
     window.global::<LayoutState>().set_repl_at_top(repl_at_top);
+    window
+        .global::<MenuState>()
+        .set_auto_check_updates(auto_check);
 
     #[cfg(target_os = "macos")]
     let display_link_heartbeat: Rc<

@@ -32,19 +32,32 @@ pub struct PluginEntry {
 }
 
 /// Application preferences, separate from molecular session settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// Appearance preference, following the operating system by default.
-    #[serde(default, deserialize_with = "deserialize_theme")]
+    #[serde(deserialize_with = "deserialize_theme")]
     pub theme: ThemeMode,
     /// Input placement, defaulting to the bottom.
-    #[serde(default)]
     pub repl_position: ReplPosition,
+    /// Check for new desktop releases on startup.
+    pub auto_check_updates: bool,
     /// Ordered allowlist; `None` means automatic discovery.
     pub plugin: Option<Vec<PluginEntry>>,
     /// Disabled bundled library IDs, relative to their installation layout.
-    #[serde(default)]
     pub disabled_bundled_plugins: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            repl_position: ReplPosition::default(),
+            auto_check_updates: true,
+            plugin: None,
+            disabled_bundled_plugins: Vec::new(),
+        }
+    }
 }
 
 // Config strings are lowercase; session serialization retains its existing enum format.
@@ -147,6 +160,7 @@ fn document(path: &Path) -> Result<(DocumentMut, bool), ConfigError> {
             let mut doc = DocumentMut::new();
             doc["repl_position"] = value("bottom");
             doc["theme"] = value("system");
+            doc["auto_check_updates"] = value(AppConfig::default().auto_check_updates);
             Ok((doc, false))
         }
     }
@@ -258,17 +272,56 @@ pub fn initialize_config(path: &Path) -> Result<AppConfig, ConfigError> {
 /// # Errors
 /// Returns an error for invalid documents, invalid paths, or filesystem failures.
 pub fn save_theme(path: &Path, theme: ThemeMode) -> Result<(), ConfigError> {
+    save_preference(path, "theme", theme.name().into())
+}
+
+/// Saves the automatic desktop update check preference.
+///
+/// # Errors
+/// Returns an error for invalid documents, invalid paths, or filesystem failures.
+pub fn save_auto_check_updates(path: &Path, enabled: bool) -> Result<(), ConfigError> {
+    save_preference(path, "auto_check_updates", enabled.into())
+}
+
+fn save_preference(
+    path: &Path,
+    key: &str,
+    mut replacement: toml_edit::Value,
+) -> Result<(), ConfigError> {
     let (mut doc, exists) = document(path)?;
-    let decor = doc
-        .get("theme")
-        .and_then(Item::as_value)
-        .map(|v| v.decor().clone());
-    let mut replacement = toml_edit::Value::from(theme.name());
-    if let Some(decor) = decor {
-        *replacement.decor_mut() = decor;
+    if let Some(previous) = doc.get(key).and_then(Item::as_value) {
+        *replacement.decor_mut() = previous.decor().clone();
     }
-    doc["theme"] = Item::Value(replacement);
+    doc[key] = Item::Value(replacement);
     save(path, &doc, exists)
+}
+
+#[test]
+fn auto_check_updates_round_trips_without_replacing_other_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let legacy = "repl_position = 'top'\ntheme = 'light'\n[[plugin]]\npath = 'custom'\n";
+    std::fs::write(&path, legacy).unwrap();
+    assert!(initialize_config(&path).unwrap().auto_check_updates);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+    save_auto_check_updates(&path, false).unwrap();
+    save_theme(&path, ThemeMode::Dark).unwrap();
+    let config = read_config(&path).unwrap().unwrap();
+    assert!(!config.auto_check_updates);
+    assert_eq!(config.repl_position, ReplPosition::Top);
+    assert_eq!(config.plugin.unwrap()[0].path, "custom");
+    std::fs::write(&path, "auto_check_updates = false # network\n").unwrap();
+    save_auto_check_updates(&path, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "auto_check_updates = true # network\n"
+    );
+    std::fs::write(&path, "auto_check_updates = 'false'").unwrap();
+    assert!(save_auto_check_updates(&path, true).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "auto_check_updates = 'false'"
+    );
 }
 
 #[cfg(test)]
@@ -364,7 +417,7 @@ mod tests {
         assert_eq!(config, AppConfig::default());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "repl_position = \"bottom\"\ntheme = \"system\"\n"
+            "repl_position = \"bottom\"\ntheme = \"system\"\nauto_check_updates = true\n"
         );
         for (text, position, entries) in [
             ("", ReplPosition::Bottom, None),
@@ -381,6 +434,7 @@ mod tests {
                 AppConfig {
                     theme: ThemeMode::System,
                     repl_position: position,
+                    auto_check_updates: true,
                     plugin: entries,
                     disabled_bundled_plugins: Vec::new(),
                 }

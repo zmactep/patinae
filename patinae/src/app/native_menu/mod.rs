@@ -86,6 +86,25 @@ fn dispatch_menu_action(app: &mut crate::app::App, window: &AppWindow, action: &
         "bg-black" => enqueue_command(app, "bg_color black"),
         "fullscreen" => enqueue_command(app, "full_screen"),
         "help" => enqueue_command(app, "help"),
+        "check-updates" => app.updates.check_manually(&app.kernel, window),
+        "toggle-auto-check-updates" => app.updates.toggle(window),
+        "update-download" | "update-notes" => {
+            let state = window.global::<crate::NotificationState>();
+            let notice = state.get_update();
+            let url = if action == "update-download" {
+                state.set_update(Default::default());
+                notice.download_url
+            } else {
+                notice.notes_url
+            };
+            if !url.is_empty() {
+                app.effects
+                    .push(super::effects::Effect::OpenUrl(url.into()));
+            }
+        }
+        "update-dismiss" => window
+            .global::<crate::NotificationState>()
+            .set_update(Default::default()),
         "quit" => enqueue_command(app, "quit"),
         other => {
             app.kernel

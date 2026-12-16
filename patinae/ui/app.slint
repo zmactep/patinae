@@ -10,6 +10,7 @@ import { ViewportState } from "states/viewport-state.slint";
 import { ReplState, OutputItem, CompletionItem } from "states/repl-state.slint";
 import { StartState } from "states/start-state.slint";
 import { NotificationState, TaskNotification } from "states/notification-state.slint";
+export { UpdateNotice } from "states/notification-state.slint";
 import { SequenceState, SeqChainRow } from "states/sequence-state.slint";
 import {
     MovieState,
@@ -373,6 +374,17 @@ export component AppWindow inherits Window {
                 activated => {
                     MenuState.action("help");
                 }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Check for Updates…";
+                activated => { MenuState.action("check-updates"); }
+            }
+            MenuItem {
+                title: "Automatically Check for Updates";
+                checkable: true;
+                checked: MenuState.auto-check-updates;
+                activated => { MenuState.action("toggle-auto-check-updates"); }
             }
         }
     }

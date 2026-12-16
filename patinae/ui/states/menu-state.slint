@@ -8,6 +8,7 @@ export struct RecentFileItem {
 }
 
 export global MenuState {
+    in-out property <bool> auto-check-updates;
     callback fetch-close();
     callback fetch-format-selected(string);
     callback action(string);

@@ -11,11 +11,13 @@ impl App {
     }
 
     pub(super) fn sync_notifications(&mut self, app: &AppWindow) {
+        self.updates.poll(&self.kernel, app);
         let tasks: Vec<_> = self
             .kernel
             .tasks
             .active_snapshots()
             .into_iter()
+            .filter(|snapshot| !self.updates.is_background_check(snapshot.id))
             .map(|snapshot| {
                 let message = snapshot
                     .progress

@@ -6,7 +6,15 @@ export struct TaskNotification {
     cancellable: bool,
 }
 
+export struct UpdateNotice {
+    text: string,
+    download-label: string,
+    download-url: string,
+    notes-url: string,
+}
+
 export global NotificationState {
+    in-out property <UpdateNotice> update;
     in-out property <bool> visible: false;
     in-out property <string> text: "";
     in-out property <[TaskNotification]> tasks;

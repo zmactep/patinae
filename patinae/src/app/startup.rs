@@ -10,6 +10,7 @@ impl App {
         }
         while let Some(action) = self.startup_actions.pop_front() {
             match action {
+                StartupAction::CheckUpdates => self.updates.check_on_startup(&self.kernel),
                 StartupAction::Warning(message) => {
                     self.kernel.bus.print_warning(message);
                 }

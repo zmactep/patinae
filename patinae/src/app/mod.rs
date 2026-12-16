@@ -21,6 +21,7 @@ use diagnostics::*;
 mod startup;
 use startup::*;
 mod notifications;
+mod updates;
 
 mod plugins;
 use plugins::*;
@@ -87,6 +88,7 @@ enum StartupAction {
     Warning(String),
     RunPatinaerc(PathBuf),
     RouteArgvFile(PathBuf),
+    CheckUpdates,
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +111,7 @@ struct App {
     viewport: ViewportBridge,
     platform: PlatformBridge,
     theme: bridges::theme::ThemeBridge,
+    updates: updates::Updates,
     last_animation_instant: Cell<Option<Instant>>,
     startup_actions: VecDeque<StartupAction>,
     transient_notification: Option<(String, Instant)>,
@@ -142,6 +145,7 @@ impl App {
             viewport: ViewportBridge::new(800, 500),
             platform: PlatformBridge::new(),
             theme: bridges::theme::ThemeBridge::default(),
+            updates: updates::Updates::default(),
             last_animation_instant: Cell::new(None),
             startup_actions: VecDeque::new(),
             transient_notification: None,
