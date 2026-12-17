@@ -1931,6 +1931,42 @@ impl Drop for AbiScriptHandlerProxy {
     }
 }
 
+#[test]
+fn format_reader_restores_bond_lookups_for_each_molecule() {
+    use patinae_mol::{Atom, AtomIndex, BondOrder};
+    use patinae_plugin::registrar::PluginRegistrar;
+
+    let mut sink = RegistrationSink::new();
+    let handle = HostRegistrarHandle(std::ptr::from_mut(&mut sink).cast());
+    // SAFETY: The sink outlives registration and uses the host's static callback table.
+    let mut registrar = unsafe { PluginRegistrar::from_abi(handle, &HOST_CALLBACKS) }.unwrap();
+    registrar.register_format_handler(FormatHandler {
+        name: "bonded".into(),
+        extensions: vec!["bonded".into()],
+        reader: Some(Arc::new(|_| {
+            let mut mol = ObjectMolecule::new("pair");
+            let a = mol.add_atom(Atom::default());
+            let b = mol.add_atom(Atom::default());
+            mol.add_bond(a, b, BondOrder::Single).unwrap();
+            Ok(vec![mol.clone(), mol])
+        })),
+        writer: None,
+    });
+    assert_eq!(registrar.finish(), AbiStatus::OK);
+    let library = Arc::new(LoadedLibrary {
+        _handle: LibraryHandle::Static,
+        activity: Default::default(),
+    });
+    let handler = AbiFormatHandlerProxy::into_handler(sink.format_handlers.pop().unwrap(), library);
+    let molecules = handler.reader.unwrap()(Box::new(std::io::empty())).unwrap();
+    assert_eq!(molecules.len(), 2);
+    for mol in molecules {
+        assert_eq!(mol.bond_count(), 1);
+        assert!(mol.find_bond(AtomIndex(0), AtomIndex(1)).is_some());
+        assert_eq!(mol.bonded_atoms(AtomIndex(1)), [AtomIndex(0)]);
+    }
+}
+
 struct AbiFormatHandlerProxy {
     name: String,
     handle: PluginFormatHandlerHandle,
@@ -1995,9 +2031,14 @@ impl AbiFormatHandlerProxy {
                     unsafe { callback(self.handle, slice, sink, user_data) }
                 })?;
         validate_runtime_wire_version(output.wire_version)?;
-        output
+        let mut molecules = output
             .result
-            .map_err(|error| format!("plugin format '{}' read failed: {error}", self.name))
+            .map_err(|error| format!("plugin format '{}' read failed: {error}", self.name))?;
+        // The wire carries bonds but skips the adjacency lists needed by DSS and selections.
+        for molecule in &mut molecules {
+            molecule.rebuild_atom_bonds();
+        }
+        Ok(molecules)
     }
 
     fn write(
