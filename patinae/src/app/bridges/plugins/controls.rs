@@ -56,13 +56,11 @@ pub(crate) fn to_slint_control(control: &CoreControl) -> PluginControl {
             row.kind = "row".into();
             row.gap = layout.gap;
             row.children = control_nodes_model(&layout.children);
-            // Rows of editors share the panel's spare vertical space. Mixed
-            // form rows keep their natural height, as do buttons and labels.
-            if !layout.children.is_empty()
-                && layout
-                    .children
-                    .iter()
-                    .all(|node| matches!(node.control, CoreControl::TextArea(_)))
+            // An editor still needs the spare height when it has adjacent actions.
+            if layout
+                .children
+                .iter()
+                .any(|node| matches!(node.control, CoreControl::TextArea(_)))
             {
                 row.grow = 1.0;
             }
@@ -424,6 +422,28 @@ fn format_number(v: f32) -> String {
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string()
+}
+
+#[test]
+fn editor_with_actions_shares_spare_panel_height() {
+    let editor = CoreControl::TextArea(patinae_framework::plugin_ui::PanelTextArea::new(
+        "text", "", "", "", 2, false,
+    ));
+    let actions = CoreControl::ButtonRow {
+        id: "actions".into(),
+        buttons: vec![CoreButton::new("remove", "Remove", "clear", false)],
+    };
+    let row = to_slint_control(&CoreControl::Row(
+        patinae_framework::plugin_ui::PanelRow::new(
+            "entry",
+            vec![
+                CoreControlNode::new(editor.clone()).grow(1.0),
+                CoreControlNode::new(actions),
+            ],
+        ),
+    ));
+    assert_eq!(row.height, control_height(&editor));
+    assert_eq!(row.grow, 1.0);
 }
 
 #[cfg(test)]

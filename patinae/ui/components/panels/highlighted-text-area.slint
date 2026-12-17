@@ -17,6 +17,8 @@ export component HighlightedTextArea inherits Rectangle {
     property <length> pad-y: 5px;
     property <string> editor-text: root.value-text;
     property <bool> editor-focused: false;
+    // Highlight runs use fixed line and column coordinates.
+    private property <bool> soft-wrap: root.highlight-lines.length == 0;
     property <length> char-width: max(1px, char-probe.preferred-width / 10);
     property <length> line-height: max(root.font-size * 1.35, line-probe.preferred-height);
 
@@ -69,7 +71,7 @@ export component HighlightedTextArea inherits Rectangle {
     if !root.read-only: Flickable {
         width: 100%;
         height: 100%;
-        content-width: max(self.width, editor.preferred-width + 2 * root.pad-x);
+        content-width: root.soft-wrap ? self.width : max(self.width, editor.preferred-width + 2 * root.pad-x);
         content-height: max(self.height, editor.preferred-height + 2 * root.pad-y);
         interactive: true;
 
@@ -109,12 +111,12 @@ export component HighlightedTextArea inherits Rectangle {
         editor := TextInput {
             x: root.pad-x;
             y: root.pad-y;
-            width: max(parent.width - 2 * root.pad-x, self.preferred-width);
+            width: max(0px, parent.content-width - 2 * root.pad-x);
             height: max(parent.height - 2 * root.pad-y, self.preferred-height);
             text <=> root.editor-text;
             single-line: false;
-            wrap: no-wrap;
-            color: root.highlight-lines.length > 0 ? Theme.text-secondary.with-alpha(0.04) : Theme.text-secondary;
+            wrap: root.soft-wrap ? char-wrap : no-wrap;
+            color: root.soft-wrap ? Theme.text-secondary : Theme.text-secondary.with-alpha(0.04);
             font-family: root.font-family;
             font-size: root.font-size;
             font-weight: 400;
@@ -135,7 +137,9 @@ export component HighlightedTextArea inherits Rectangle {
             }
 
             cursor-position-changed(position) => {
-                if position.x + parent.content-x < 8px {
+                if root.soft-wrap {
+                    parent.content-x = 0px;
+                } else if position.x + parent.content-x < 8px {
                     parent.content-x = min(0px, max(parent.width - self.width, -position.x + 8px));
                 } else if position.x + parent.content-x > parent.width - 12px {
                     parent.content-x = min(0px, max(parent.width - self.width, parent.width - position.x - 12px));
