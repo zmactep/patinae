@@ -199,10 +199,6 @@ fn headless_raster_images_follow_viewport_camera_and_color() {
     };
     let first = read("red.png");
     assert_eq!(first.dimensions(), (320, 180));
-    assert!(
-        read("plugin.png") == first,
-        "plugin capture differs from PML"
-    );
     let opaque = read("opaque.png");
     assert_eq!(opaque.dimensions(), first.dimensions());
     assert!(opaque.pixels().all(|pixel| pixel[3] == 255));
@@ -262,50 +258,4 @@ fn headless_raster_images_follow_viewport_camera_and_color() {
         .filter(|(a, b)| (a[3] > 128) != (b[3] > 128))
         .count();
     assert!(moved > 100, "turn did not change the molecule silhouette");
-}
-
-#[test]
-#[ignore = "reads the native CLI captures produced by scripts/test.sh gpu-headless"]
-fn headless_ray_exports_match_stored_images() {
-    let dir = std::path::PathBuf::from(std::env::var_os("PATINAE_TEST_CAPTURE_DIR").unwrap());
-    let read = |name: &str| image::open(dir.join(name)).unwrap().into_rgba8();
-    let red = read("ray-red.png");
-    assert!(
-        red == read("ray-stored.png"),
-        "direct and stored ray images differ"
-    );
-    let blue = read("ray-blue.png");
-    let rotated = read("ray-rotated.png");
-    for frame in [&red, &blue, &rotated] {
-        assert_eq!(frame.dimensions(), (320, 180));
-        assert!(
-            frame.pixels().any(|p| p[3] == 0),
-            "missing transparent background"
-        );
-    }
-
-    let is_blue = |p: &image::Rgba<u8>| p[3] > 200 && p[2] > p[0].saturating_add(32);
-    let mut recolored = 0;
-    let mut appeared = 0;
-    let mut disappeared = 0;
-    for ((r, b), turned) in red.pixels().zip(blue.pixels()).zip(rotated.pixels()) {
-        assert_eq!(r[3] > 128, b[3] > 128, "recoloring changed the silhouette");
-        if r[3] > 200 && r[0] > r[2].saturating_add(32) && is_blue(b) {
-            recolored += 1;
-        }
-        match (b[3] > 128, turned[3] > 128) {
-            (false, true) if is_blue(turned) => appeared += 1,
-            (true, false) => disappeared += 1,
-            _ => {}
-        }
-    }
-    assert!(recolored > 100, "expected red spheres to turn blue");
-    assert!(
-        appeared > 100 && disappeared > 100,
-        "rotation did not move the silhouette"
-    );
-    assert!(
-        red == read("ray-restored.png"),
-        "scene recall did not restore the ray image"
-    );
 }

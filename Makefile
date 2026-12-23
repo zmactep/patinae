@@ -361,7 +361,7 @@ help:
 	@echo "  test             Run all workspace CPU tests"
 	@echo "  test-core        Test core and application without plugin runtimes"
 	@echo "  test-bindings    Test Rust bindings and an installed Python wheel"
-	@echo "  test-abi         Build and test the dynamic AI plugin ABI"
+	@echo "  test-abi         Build and test the dynamic plugin ABI and CLI scenarios"
 	@echo "  test-gpu         Run explicit GPU contracts (adapter required)"
 	@echo "  test-ci          Run all local CI checks and report every failed lane"
 	@echo "  clean            Clean all build artifacts"
