@@ -865,7 +865,7 @@ mod tests {
     fn performance_keeps_rep_budgeting_pass_through() {
         let policy = RenderMemoryPolicy::performance();
 
-        assert!(!policy.budget_bytes.is_some());
+        assert!(policy.budget_bytes.is_none());
         assert_eq!(
             policy.scene_store.compaction.min_orphaned_bytes,
             mib_to_bytes(512)

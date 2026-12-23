@@ -121,7 +121,7 @@ impl PluginList {
             return;
         };
         let disabled = self.draft.disabled_bundled.contains(&plugin.id);
-        if enabled == !disabled {
+        if enabled != disabled {
             return;
         }
         if enabled {
