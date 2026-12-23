@@ -124,7 +124,9 @@ impl Command for RayCommand {
                     path.to_path_buf()
                 };
 
-                image::save_buffer(&path, &image_data, w, h, image::ColorType::Rgba8)
+                std::fs::File::create(&path)
+                    .map_err(png::EncodingError::from)
+                    .and_then(|file| write_png(std::io::BufWriter::new(file), &image_data, w, h))
                     .map_err(|e| CmdError::execution(format!("Failed to save PNG: {e}")))?;
 
                 if !quiet {
@@ -184,6 +186,21 @@ impl Command for RayCommand {
 
         Ok(())
     }
+}
+
+fn write_png(
+    output: impl std::io::Write,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(output, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgba)?;
+    writer.finish()
 }
 
 fn ray_dimensions(viewport: (u32, u32), args: &ParsedCommand) -> CmdResult<(u32, u32)> {
@@ -254,6 +271,42 @@ fn dirs_hint() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_png_reports_final_flush_failure() {
+        let sink = std::io::Cursor::new(&mut [][..]);
+        let error = write_png(std::io::BufWriter::new(sink), &[255; 4], 1, 1).unwrap_err();
+        assert!(
+            matches!(error, png::EncodingError::IoError(e) if e.kind() == std::io::ErrorKind::WriteZero)
+        );
+    }
+
+    #[test]
+    fn ray_png_reports_transient_end_chunk_failure() {
+        use std::io::{self, BufWriter, Write};
+
+        struct FailOnce(bool);
+
+        impl Write for FailOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::Error::other("transient write failure"));
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut png = Vec::new();
+        write_png(&mut png, &[255; 4], 1, 1).unwrap();
+        // Force the first buffered write during IEND, before the final flush.
+        let output = BufWriter::with_capacity(png.len() - 1, FailOnce(false));
+        assert!(write_png(output, &[255; 4], 1, 1).is_err());
+    }
 
     #[test]
     fn ray_command_requests_native_gpu_artifacts() {
