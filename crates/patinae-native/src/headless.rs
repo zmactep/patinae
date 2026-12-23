@@ -263,3 +263,25 @@ fn headless_raster_images_follow_viewport_camera_and_color() {
         .count();
     assert!(moved > 100, "turn did not change the molecule silhouette");
 }
+
+#[test]
+#[ignore = "reads the native CLI captures produced by scripts/test.sh gpu-headless"]
+fn headless_ray_exports_match_stored_images() {
+    let dir = std::path::PathBuf::from(std::env::var_os("PATINAE_TEST_CAPTURE_DIR").unwrap());
+    let read = |name: &str| image::open(dir.join(name)).unwrap().into_rgba8();
+    let red = read("ray-red.png");
+    assert_eq!(red.dimensions(), (320, 180));
+    assert!(
+        red == read("ray-stored.png"),
+        "direct and stored ray images differ"
+    );
+    assert!(
+        red.pixels().any(|p| p[3] == 0),
+        "missing transparent background"
+    );
+    let visible = red
+        .pixels()
+        .filter(|p| p[3] > 200 && p[0] > p[2].saturating_add(32))
+        .count();
+    assert!(visible > 100, "missing red spheres");
+}

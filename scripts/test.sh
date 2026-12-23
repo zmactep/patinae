@@ -207,9 +207,11 @@ case "${1:-}" in
         export PATINAE_AI_TEST_LIBRARY="$plugins/libraries/${prefix}ai_plugin.$suffix"
         "$cargo_bin" test --locked -p ai-plugin dynamic_plugin_round_trips_commands_images_and_cancellation -- --ignored --test-threads=1
         ;;
-    gpu)
-        "$cargo_bin" test --locked -p patinae -p patinae-native -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
-        "$cargo_bin" build --locked -p patinae-native -p python-plugin
+    gpu|gpu-headless)
+        if [[ $1 == gpu ]]; then
+            "$cargo_bin" test --locked -p patinae -p patinae-native -p patinae-render -p raytracer-plugin -p patinae-plugin-host gpu_ -- --ignored --test-threads=1 --nocapture
+        fi
+        "$cargo_bin" build --locked -p patinae-native -p python-plugin -p raytracer-plugin
         build_dir=$(cd "${CARGO_TARGET_DIR:-$root/target}" && pwd)
         captures=$(mktemp -d "$work/captures.XXXXXX")
         trap 'rm -rf "$captures"' EXIT
@@ -287,9 +289,25 @@ PML
             run_headless oversized.pml > stdout 2> stderr || status=$?
             [[ $status == 1 && -s warmup.png && ! -e unreachable.png ]]
             cmp expected protected.png
+
+            cp "$build_dir/debug/${prefix}raytracer_plugin.$suffix" libraries/
+            cat > ray.pml <<'PML'
+load model.xyz, mol
+hide everything
+show spheres, mol
+orient mol
+viewport 160, 90
+color red, mol
+set ray_opaque_background, 0
+ray 320, 180, 2, ray-red.png
+ray 320, 180, 2
+png ray-stored.png
+PML
+            run_headless ray.pml
         )
         PATINAE_TEST_CAPTURE_DIR="$captures" "$cargo_bin" test --locked -p patinae-native --lib \
-            headless::headless_raster_images_follow_viewport_camera_and_color -- --ignored --exact
+            -- --ignored --exact headless::headless_raster_images_follow_viewport_camera_and_color \
+            headless::headless_ray_exports_match_stored_images
         ;;
-    *) echo 'Usage: scripts/test.sh {clippy|core|workspace|bindings|headless|abi|gpu}' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test.sh {clippy|core|workspace|bindings|headless|abi|gpu|gpu-headless}' >&2; exit 2 ;;
 esac
