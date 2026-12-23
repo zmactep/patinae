@@ -49,6 +49,7 @@ log = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 naga = { workspace = true }
 pollster = { workspace = true }
 

@@ -199,10 +199,6 @@ fn headless_raster_images_follow_viewport_camera_and_color() {
     };
     let first = read("red.png");
     assert_eq!(first.dimensions(), (320, 180));
-    assert!(
-        read("plugin.png") == first,
-        "plugin capture differs from PML"
-    );
     let opaque = read("opaque.png");
     assert_eq!(opaque.dimensions(), first.dimensions());
     assert!(opaque.pixels().all(|pixel| pixel[3] == 255));

@@ -4534,6 +4534,7 @@ dependencies = [
 name = "python-plugin"
 version = "0.5.5"
 dependencies = [
+ "image",
  "log",
  "numpy",
  "patinae-mol",
@@ -4637,6 +4638,7 @@ name = "raytracer-plugin"
 version = "0.5.5"
 dependencies = [
  "bytemuck",
+ "image",
  "lin_alg",
  "log",
  "naga",

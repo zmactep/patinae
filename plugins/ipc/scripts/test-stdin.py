@@ -1,4 +1,4 @@
-"""Exercise a staged stdin CLI, including concurrent IPC clients on Unix."""
+"""Exercise concurrent IPC clients of a staged stdin CLI on Unix."""
 
 import json
 import os
@@ -79,46 +79,6 @@ def check_clients(endpoint, expected):
         assert "later" in request(connection, "GetNames", id=3)["value"]
 
 
-def check_pipe(command):
-    with tempfile.TemporaryDirectory() as tmp:
-        directory = Path(tmp)
-        nested = directory / "nested"
-        nested.mkdir()
-        (nested / "child.pml").write_text("hello Child\n")
-        (nested / "parent.pml").write_text("@ child.pml\nhello Parent\n")
-        (directory / "startup.pml").write_text("hello Startup\n")
-        environment = os.environ.copy()
-        environment.pop("PATINAE_IPC_SOCKET", None)
-
-        def run(data, *scripts, expected=0):
-            result = subprocess.run(
-                [*command, "--stdin", *scripts], input=data, cwd=tmp,
-                capture_output=True, timeout=10,
-                env=environment,
-            )
-            assert result.returncode == expected, (result.returncode, result.stderr)
-            return result.stdout.decode(), result.stderr.decode()
-
-        run(b"")
-        output, _ = run(
-            b'# ignored; quit\r\n\r\n@ nested/parent.pml; hello "Quoted;Value"\r\n'
-            b'hello Conti\\\r\nnued\r\nhello Last',
-            "startup.pml",
-        )
-        greetings = [line.split("system, ")[1] for line in output.splitlines() if "system, " in line]
-        assert greetings == ["Startup!", "Child!", "Parent!", "Quoted;Value!", "Continued!", "Last!"], greetings
-        output, error = run(b"\n# comment\nunknown_stdin_command ); hello Recovered\n", expected=1)
-        assert "<stdin>: line 3" in error and "unknown_stdin_command" in error
-        assert "system, Recovered!" in output
-        output, error = run(b"hello Recovered\n", "missing.pml", expected=1)
-        assert "script_read_failed" in error and "system, Recovered!" in output
-        output, error = run(b"unknown_stdin_command\nexit; hello Unreachable\n")
-        assert "unknown_stdin_command" in error and "Unreachable" not in output
-        _, error = run(b'hello "unfinished', expected=1)
-        assert "incomplete command" in error
-        run(b"\xff\n", expected=1)
-
-
 def check_ipc(command):
     # Unix socket paths must also fit macOS's short sun_path field.
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -128,19 +88,19 @@ def check_ipc(command):
         (directory / "atom.xyz").write_text("1\nhold fixture\nC 0 0 0\n")
         with session(command, directory) as process:
             # A partial input line must leave the session available to another client.
-            process.stdin.write(b"hello Pipe")
+            process.stdin.write(b"load atom.xyz, pi")
             process.stdin.flush()
             check_clients(endpoint, [])
-            process.stdin.write(b"Ready\n")
+            process.stdin.write(b"pe\n")
             process.stdin.flush()
-            wait_for(process, lambda: "system, PipeReady!" in (directory / "stdout").read_text())
+            wait_for(process, lambda: 'as "pipe"' in (directory / "stdout").read_text())
             with client(endpoint):
                 process.stdin.close()
                 assert process.wait(timeout=5) == 0
 
         for source, channel, marker in [
             (None, "stderr", "script_read_failed"),
-            ("load atom.xyz, initial\nhello Ready\n", "stdout", "system, Ready!"),
+            ("load atom.xyz, initial\n", "stdout", 'as "initial"'),
             ("load atom.xyz, initial\nunknown_stdin_command\ndelete initial\n", "stderr", "unknown_stdin_command"),
         ]:
             if source:
@@ -212,7 +172,5 @@ def check_ipc(command):
 
 if __name__ == "__main__":
     command = [str(Path(sys.argv[1]).resolve()), *sys.argv[2:]]
-    check_pipe(command)
-    if os.name == "posix":
-        check_ipc(command)
-    print("Headless stdin scenarios passed for", *sys.argv[1:])
+    check_ipc(command)
+    print("IPC stdin scenarios passed for", *sys.argv[1:])

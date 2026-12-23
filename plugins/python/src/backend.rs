@@ -650,6 +650,37 @@ fn parse_task_id(value: &str) -> PyResult<patinae_plugin::tasks::TaskId> {
         })
 }
 
+#[test]
+#[ignore = "reads the captures produced by this plugin's make test-gpu scenario"]
+fn headless_python_capture_matches_pml_capture() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("PATINAE_TEST_CAPTURE_DIR").expect("run make test-gpu"),
+    );
+    let read = |name: &str| {
+        image::open(dir.join(name))
+            .unwrap_or_else(|error| panic!("cannot read capture {name}: {error}"))
+            .into_rgba8()
+    };
+    let direct = read("direct.png");
+    assert!(
+        read("plugin.png") == direct,
+        "plugin capture differs from PML"
+    );
+    assert_eq!(direct.dimensions(), (320, 180));
+    assert!(
+        direct.pixels().any(|pixel| pixel[3] == 0),
+        "missing transparent background"
+    );
+    let red = direct
+        .pixels()
+        .filter(|pixel| pixel[3] > 200 && pixel[0] > pixel[2].saturating_add(32))
+        .count();
+    assert!(
+        red > 100,
+        "expected visible red geometry, found {red} pixels"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

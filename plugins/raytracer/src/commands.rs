@@ -251,6 +251,126 @@ fn ray_dimensions_follow_the_viewport_and_validate_requested_axes() {
     }
 }
 
+#[test]
+#[ignore = "requires a GPU adapter and PATINAE_TEST_BUILD_DIR from make test-gpu"]
+fn gpu_headless_ray_exports_follow_scene_changes() {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command as Process, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let build =
+        PathBuf::from(std::env::var_os("PATINAE_TEST_BUILD_DIR").expect("run make test-gpu"));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("patinae-ray-{}-{nanos}", std::process::id()));
+    // Fails instead of reusing a directory that belongs to another run.
+    fs::create_dir(&dir).unwrap();
+    let work = Workspace(dir);
+    let dir = work.0.as_path();
+    for child in ["bin", "config", "libraries"] {
+        fs::create_dir(dir.join(child)).unwrap();
+    }
+    // The staged executable has no adjacent plugin directory to discover.
+    let exe = dir
+        .join("bin")
+        .join(format!("patinae-headless{EXE_SUFFIX}"));
+    fs::copy(build.join(exe.file_name().unwrap()), &exe).unwrap();
+    let library = format!("{DLL_PREFIX}raytracer_plugin{DLL_SUFFIX}");
+    fs::copy(build.join(&library), dir.join("libraries").join(&library)).unwrap();
+    fs::write(
+        dir.join("model.xyz"),
+        "3\nAsymmetric geometry for camera and color checks\n\
+         C -2.0 0.0 0.0\nO  1.0 0.0 0.0\nN  0.0 2.0 1.0\n",
+    )
+    .unwrap();
+    // `ray` is the first GPU command, so the plugin brings up the device.
+    fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/resources/headless.pml"),
+        dir.join("ray.pml"),
+    )
+    .unwrap();
+
+    let mut child = Process::new(&exe)
+        .arg("ray.pml")
+        .current_dir(dir)
+        .env("PATINAE_CONFIG_DIR", dir.join("config"))
+        .env("PATINAE_PLUGIN_DIR", dir.join("libraries"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("patinae-headless timed out");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "patinae-headless failed: {status}");
+
+    let read = |name: &str| {
+        image::open(dir.join(name))
+            .unwrap_or_else(|error| panic!("cannot read capture {name}: {error}"))
+            .into_rgba8()
+    };
+    let red = read("ray-red.png");
+    assert!(
+        red == read("ray-stored.png"),
+        "direct and stored ray images differ"
+    );
+    let blue = read("ray-blue.png");
+    let rotated = read("ray-rotated.png");
+    for frame in [&red, &blue, &rotated] {
+        assert_eq!(frame.dimensions(), (320, 180));
+        assert!(
+            frame.pixels().any(|p| p[3] == 0),
+            "missing transparent background"
+        );
+    }
+
+    let is_blue = |p: &image::Rgba<u8>| p[3] > 200 && p[2] > p[0].saturating_add(32);
+    let mut recolored = 0;
+    let mut appeared = 0;
+    let mut disappeared = 0;
+    for ((r, b), turned) in red.pixels().zip(blue.pixels()).zip(rotated.pixels()) {
+        assert_eq!(r[3] > 128, b[3] > 128, "recoloring changed the silhouette");
+        if r[3] > 200 && r[0] > r[2].saturating_add(32) && is_blue(b) {
+            recolored += 1;
+        }
+        match (b[3] > 128, turned[3] > 128) {
+            (false, true) if is_blue(turned) => appeared += 1,
+            (true, false) => disappeared += 1,
+            _ => {}
+        }
+    }
+    assert!(recolored > 100, "expected red spheres to turn blue");
+    assert!(
+        appeared > 100 && disappeared > 100,
+        "rotation did not move the silhouette"
+    );
+    assert!(
+        red == read("ray-restored.png"),
+        "scene recall did not restore the ray image"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Helper: expand ~ in paths
 // ---------------------------------------------------------------------------
