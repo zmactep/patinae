@@ -4637,7 +4637,6 @@ name = "raytracer-plugin"
 version = "0.5.5"
 dependencies = [
  "bytemuck",
- "image",
  "lin_alg",
  "log",
  "naga",
@@ -4647,6 +4646,7 @@ dependencies = [
  "patinae-render",
  "patinae-scene",
  "patinae-settings",
+ "png",
  "pollster",
  "thiserror 2.0.21",
  "wgpu",

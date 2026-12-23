@@ -40,7 +40,7 @@ lin_alg = { workspace = true }
 bytemuck = { workspace = true }
 
 # Image export
-image = { workspace = true }
+png = "0.18"
 
 # Logging
 log = { workspace = true }
