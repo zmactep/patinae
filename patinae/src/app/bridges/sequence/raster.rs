@@ -390,6 +390,7 @@ impl SequenceBridge {
         };
 
         let ss = window.global::<SequenceState>();
+        ss.set_has_selection(!self.model.highlighted.is_empty());
         let chains_model = ss.get_chains();
         for ci in self.rendered_rows.clone() {
             let Some(mut row) = chains_model.row_data(ci) else {

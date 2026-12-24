@@ -32,6 +32,7 @@ export global SequenceState {
     callback close-context();
     in-out property <[SeqChainRow]> chains;
     in-out property <bool> has-data;
+    in-out property <bool> has-selection;
     in-out property <string> footer-text;
     // Maximum row content width across all chains (px); drives Flickable
     // content-width so all rows can be horizontally scrolled together.
@@ -84,6 +85,7 @@ export global SequenceState {
 
     // Callbacks
     callback viewer-colors-toggled();
+    callback clear-selection();
     callback copy-chain-fasta(int);
     callback copy-all-fasta();
 }

@@ -1,3 +1,4 @@
+import { TextButton } from "../../controls/button.slint";
 import { Toggle } from "../../controls/toggle.slint";
 import { TooltipAnchor } from "../../controls/tooltip.slint";
 import { TooltipState } from "../../states/tooltip-state.slint";
@@ -291,6 +292,14 @@ export component SequenceBar inherits Rectangle {
                     help-text := UiText { text: SequenceState.footer-text; text-style: Typography.hint; color: Theme.text-placeholder; width: parent.width; height: parent.height; overflow: elide; vertical-alignment: center; }
                     help-touch := TouchArea {}
                     TooltipAnchor { width: parent.width; height: parent.height; text: SequenceState.footer-text; active: help-touch.has-hover && help-text.preferred-width > help-text.width; }
+                }
+                if SequenceState.has-selection: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        label: "Clear";
+                        height: ComponentMetrics.row-btn-h;
+                        clicked => { SequenceState.clear-selection(); }
+                    }
                 }
             }
         }

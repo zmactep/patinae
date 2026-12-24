@@ -65,6 +65,8 @@ pub(crate) fn setup_callbacks(sender: EventSender, window: &AppWindow) {
     let s = sender.clone();
     state.on_viewer_colors_toggled(move || s.send(GuiEvent::Sequence(Event::ViewerColors)));
     let s = sender.clone();
+    state.on_clear_selection(move || s.send(GuiEvent::Command("deselect sele".into())));
+    let s = sender.clone();
     state.on_copy_chain_fasta(move |row| s.send(GuiEvent::Sequence(Event::CopyChain(row))));
     let s = sender.clone();
     state.on_copy_all_fasta(move || s.send(GuiEvent::Sequence(Event::CopyAll)));
@@ -290,4 +292,38 @@ fn copy_text(text: Option<(String, String)>, app: &mut App) {
             app.notify_short("No polymer sequence available.");
         }
     }
+}
+
+#[test]
+fn clear_selection_only_removes_the_current_sequence_selection() {
+    use patinae_mol::{Atom, Element};
+    use std::cell::RefCell;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    let state = window.global::<SequenceState>();
+    let atom = Atom::new("CA", Element::Carbon);
+    let app = Rc::new(RefCell::new(crate::app::app_with_atoms([atom])));
+    let sender = app.borrow().events.clone();
+    sender.bind(&app, &window);
+    setup_callbacks(sender.clone(), &window);
+    let sync = || {
+        sender.drain();
+        let app = &mut *app.borrow_mut();
+        app.sequence.sync(&app.kernel, &window);
+    };
+
+    sender.send(GuiEvent::Command("select saved, all".into()));
+    sync();
+    assert!(!state.get_has_selection());
+    sender.send(GuiEvent::Command("select sele, all".into()));
+    sync();
+    assert!(state.get_has_selection());
+
+    state.invoke_clear_selection();
+    sync();
+    assert!(!state.get_has_selection());
+    let selections = &app.borrow().kernel.session.selections;
+    assert!(!selections.contains("sele"));
+    assert!(selections.contains("saved"));
 }
