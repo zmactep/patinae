@@ -73,15 +73,6 @@ pub enum Token {
 }
 
 impl Token {
-    /// Check if this token is an operator
-    #[allow(dead_code)]
-    pub fn is_operator(&self) -> bool {
-        matches!(
-            self,
-            Token::Plus | Token::Minus | Token::Ampersand | Token::Pipe | Token::Exclamation
-        )
-    }
-
     /// Check if this token is a comparison operator
     #[allow(dead_code)]
     pub fn is_comparison(&self) -> bool {
@@ -324,7 +315,7 @@ fn eof_token(input: &str) -> LexResult<'_, Token> {
 }
 
 /// Parse a single token
-fn token(input: &str) -> LexResult<'_, Token> {
+pub(super) fn token(input: &str) -> LexResult<'_, Token> {
     preceded(
         ws,
         alt((

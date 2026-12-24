@@ -217,7 +217,7 @@ pub(crate) fn split_command(
             .match_indices('\n')
             .find_map(|(i, _)| (!input[..i].trim_end_matches('\r').ends_with('\\')).then_some(i))
     } else {
-        pml_separator(input)
+        pml_separator(input, &[';', '\n'])
     };
     let (step, rest) = match separator {
         Some(end) => (&input[..end], &input[end + 1..]),
@@ -227,7 +227,8 @@ pub(crate) fn split_command(
     Some((if comment { "" } else { step.trim() }, rest))
 }
 
-fn pml_separator(input: &str) -> Option<usize> {
+/// Find a delimiter outside quoted strings and nested groups.
+fn pml_separator(input: &str, delimiters: &[char]) -> Option<usize> {
     let mut depth: usize = 0;
     let mut in_string = false;
     let mut string_char = '"';
@@ -247,6 +248,7 @@ fn pml_separator(input: &str) -> Option<usize> {
                     in_string = true;
                     string_char = c;
                 }
+                _ if depth == 0 && delimiters.contains(&c) => return Some(i),
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth = depth.saturating_sub(1),
                 '\\' if chars.peek().is_some_and(|(_, next)| *next == '\n') => {
@@ -256,7 +258,6 @@ fn pml_separator(input: &str) -> Option<usize> {
                     chars.next();
                     chars.next();
                 }
-                ';' | '\n' if depth == 0 => return Some(i),
                 _ => {}
             }
         }
@@ -360,14 +361,7 @@ fn parse_argument(input: &str) -> IResult<&str, (Option<String>, ArgValue)> {
     let (input, _) = multispace0(input)?;
 
     // Try to parse as named argument (name=value)
-    if let Ok((remaining, (name, _, _, value))) = (
-        parse_arg_name,
-        multispace0,
-        char('='),
-        preceded(multispace0, parse_arg_value),
-    )
-        .parse(input)
-    {
+    if let Ok((remaining, (name, value))) = (parse_named_prefix, parse_arg_value).parse(input) {
         return Ok((remaining, (Some(name.to_string()), value)));
     }
 
@@ -376,9 +370,11 @@ fn parse_argument(input: &str) -> IResult<&str, (Option<String>, ArgValue)> {
     Ok((input, (None, value)))
 }
 
-/// Parse an argument name (for named arguments)
-fn parse_arg_name(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_alphanumeric() || c == '_').parse(input)
+/// Parse the name and assignment sign of a named argument.
+fn parse_named_prefix(input: &str) -> IResult<&str, &str> {
+    let (input, name) = take_while1(|c: char| c.is_alphanumeric() || c == '_').parse(input)?;
+    let (input, _) = (multispace0, char('='), multispace0).parse(input)?;
+    Ok((input, name))
 }
 
 /// Parse an argument value
@@ -400,105 +396,77 @@ fn parse_arg_value(input: &str) -> IResult<&str, ArgValue> {
     .parse(input)
 }
 
-/// Parse a parenthesized expression (typically a selection)
-///
-/// Handles both simple parenthesized expressions like `(1.0, 2.0)` and
-/// selection algebra like `(chain A and resi 29) or (chain A and resi 31)`.
-/// After matching the initial `(...)`, continues to consume selection operators
-/// (`and`, `or`, `not`, `&`, `|`, `+`, `-`, `!`) and any subsequent terms.
+/// A group can stand alone (set_view, consecutive selections) or start a
+/// larger selection. Once an operator follows, keep even an incomplete operand
+/// for the selection parser to validate.
 fn parse_paren_expr(input: &str) -> IResult<&str, &str> {
-    let (rest, _) =
-        recognize(delimited(char('('), take_balanced_parens, char(')'))).parse(input)?;
+    let (inner, _) = char('(').parse(input)?;
+    let close = pml_separator(inner, &[')']).unwrap_or(inner.len());
+    let (rest, _) = char(')').parse(&inner[close..])?;
+    let group = &input[..input.len() - rest.len()];
 
-    // After the first (...), check if there are selection operators followed by more content.
-    // This handles expressions like: (chain A and resi 29) or (chain A and resi 31)
-    let mut end = input.len() - rest.len();
-    let mut remaining = rest;
-
-    loop {
-        // Skip whitespace
-        let trimmed = remaining.trim_start();
-        if trimmed.is_empty() {
-            break;
-        }
-
-        // Check for selection operators: and, or, not, in, like, &, |, +, -, !
-        let has_operator = trimmed.starts_with("and ")
-            || trimmed.starts_with("or ")
-            || trimmed.starts_with("not ")
-            || trimmed.starts_with("in ")
-            || trimmed.starts_with("like ")
-            || trimmed.starts_with("& ")
-            || trimmed.starts_with("| ")
-            || trimmed.starts_with("+ ")
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with("! ");
-
-        if !has_operator {
-            break;
-        }
-
-        // Consume the rest of the selection expression after the operator
-        let consumed_ws = remaining.len() - trimmed.len();
-        let taken: usize = trimmed
-            .chars()
-            .take_while(|c| !matches!(c, ',' | ';' | '\n' | '\r' | '[' | ']'))
-            .map(|c| c.len_utf8())
-            .sum();
-        if taken == 0 {
-            break;
-        }
-        let taken_trimmed = trimmed[..taken].trim_end().len();
-        end += consumed_ws + taken_trimmed;
-        remaining = &input[end..];
+    if !patinae_select::starts_selection_continuation(rest) {
+        return Ok((rest, group));
+    }
+    // Whitespace can introduce a signed number or a named argument whose
+    // name is also an operator, e.g. "(all) -2" or "(all) in=2".
+    let next = rest.trim_start_matches([' ', '\t']);
+    if next.len() != rest.len() && (parse_number(next).is_ok() || parse_named_prefix(next).is_ok())
+    {
+        return Ok((rest, group));
     }
 
-    Ok((&input[end..], &input[..end]))
+    let end = pml_separator(rest, &[',', ';', '\n', '\r', '[', ']']).unwrap_or(rest.len());
+    let expr = input[..group.len() + end].trim_end();
+    Ok((&input[expr.len()..], expr))
 }
 
-/// Take content with balanced parentheses
-fn take_balanced_parens(input: &str) -> IResult<&str, &str> {
-    let mut depth = 1;
-    let mut end = 0;
-    let mut in_string = false;
-    let mut string_char = '"';
-    let mut chars = input.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if in_string {
-            if c == '\\' {
-                chars.next();
-                end += 2;
-                continue;
-            } else if c == string_char {
-                in_string = false;
-            }
-            end += c.len_utf8();
-        } else {
-            match c {
-                '"' | '\'' => {
-                    in_string = true;
-                    string_char = c;
-                    end += 1;
-                }
-                '(' => {
-                    depth += 1;
-                    end += 1;
-                }
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok((&input[end..], &input[..end]));
-                    }
-                    end += 1;
-                }
-                _ => end += c.len_utf8(),
-            }
-        }
+#[test]
+fn parenthesized_selection_stays_one_argument() {
+    for expr in [
+        "(resi 1) within 3 of (resi 2)",
+        "(all) BE. 5 of (chain A)",
+        "(all) near_to 2 of (name CA)",
+        "(a) AND\t(b) or (c)",
+        "(a)&(b)",
+        "(a) within 3 of",
+        r#"(a) and (name "C,A" or (chain "x\"),y"))"#,
+    ] {
+        let args = format!("hit, {expr}, quiet=1");
+        let cmd = parse_command(&format!("select {args}")).unwrap();
+        assert_eq!(cmd.arg_count(), 3, "{expr}");
+        assert_eq!(cmd.get_str(1), Some(expr));
+        assert_eq!(cmd.get_named_int("quiet"), Some(1));
+        assert_eq!(cmd.raw_args(), Some(args.as_str()));
     }
+}
 
-    // Unbalanced - return all
-    Ok(("", input))
+#[test]
+fn parenthesized_selection_respects_pml_boundaries() {
+    let expr = "(all) w. 5 of (chain 'A,B;C'\n or (resi 2))";
+    let input = format!("select hit, selection={expr}; zoom (hit) -2\nraw (a) within 3 of (b); c");
+    let steps = parse_steps(&input, |name| match name {
+        "raw" => crate::ArgumentSyntax::Verbatim,
+        _ => crate::ArgumentSyntax::Pml,
+    })
+    .unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[0].1.arg_count(), 2);
+    assert_eq!(steps[0].1.get_named_str("selection"), Some(expr));
+    assert_eq!(steps[1].1.get_int(1), Some(-2));
+    assert_eq!(steps[2].1.get_str(0), Some("(a) within 3 of (b); c"));
+
+    for second in ["(resi 2)", "within_group", "resi 2"] {
+        let cmd = parse_command(&format!("rmsd (resi 1) {second}")).unwrap();
+        assert_eq!(cmd.get_str(1), Some(second));
+    }
+    let cmd = parse_command("rmsd (resi 1), within 3 of (resi 2)").unwrap();
+    assert_eq!(cmd.get_str(1), Some("within 3 of (resi 2)"));
+    let cmd = parse_command("command (a) in=2").unwrap();
+    assert_eq!(cmd.get_named_int("in"), Some(2));
+    let cmd = parse_command("set_view (1, 2, 3), [1, 2]").unwrap();
+    assert_eq!(cmd.get_str(0), Some("(1, 2, 3)"));
+    assert!(matches!(cmd.get_arg(1), Some(ArgValue::List(items)) if items.len() == 2));
 }
 
 /// Parse a bracketed list

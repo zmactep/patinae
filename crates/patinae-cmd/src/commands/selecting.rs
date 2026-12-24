@@ -914,6 +914,11 @@ fn accumulation_session(ignore_case_chain: bool) -> patinae_scene::Session {
 
 #[cfg(test)]
 fn run_command(session: &mut patinae_scene::Session, command: &str) {
+    try_run_command(session, command).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+#[cfg(test)]
+fn try_run_command(session: &mut patinae_scene::Session, command: &str) -> CmdResult {
     let mut redraw = false;
     let mut adapter = patinae_scene::SessionAdapter {
         session,
@@ -921,11 +926,63 @@ fn run_command(session: &mut patinae_scene::Session, command: &str) {
         default_size: (64, 64),
         needs_redraw: &mut redraw,
     };
-    let mut executor = crate::CommandExecutor::new();
-    let execution = executor.execute_captured(&mut adapter, command, true, None);
-    execution
+    crate::CommandExecutor::new()
+        .execute_captured(&mut adapter, command, true, None)
         .result
-        .unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+#[test]
+fn parenthesized_selection_evaluates_and_stores_the_entire_expression() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{AtomBuilder, AtomIndex, MoleculeBuilder};
+
+    let mut pair = MoleculeBuilder::new("pair");
+    for (resi, x) in [(1, 0.0), (2, 4.0)] {
+        let atom = AtomBuilder::new()
+            .name("CA")
+            .element_symbol("C")
+            .resv(resi)
+            .build();
+        pair = pair.add_atom(atom, Vec3::new(x, 0.0, 0.0));
+    }
+    let mut session = patinae_scene::Session::new();
+    session
+        .registry
+        .add(patinae_scene::MoleculeObject::with_name(
+            pair.build(),
+            "pair",
+        ));
+    for (expr, expected) in [
+        ("(resi 1) within 5 of (resi 2)", 0usize),
+        ("(resi 1) AND none or (resi 2)", 1),
+        ("(all) beyond 3 of (resi 2)", 0),
+    ] {
+        run_command(&mut session, &format!("select hit, {expr}"));
+        let hit = session.selections.get("hit").unwrap();
+        assert_eq!(hit.expression, expr);
+        let atoms = &hit.cached_results["pair"];
+        assert_eq!(atoms.count(), 1);
+        assert!(atoms.contains(AtomIndex::from(expected)));
+    }
+    run_command(
+        &mut session,
+        "select hit, selection=(resi 1) within 3 of (resi 2)",
+    );
+    assert!(!session.selections.contains("hit"));
+}
+
+#[test]
+fn parenthesized_selection_with_invalid_tail_preserves_previous_selection() {
+    let mut session = accumulation_session(false);
+    run_command(&mut session, "select hit, name CA");
+    let generation = session.selections.generation();
+    for suffix in ["within 3 of", "and", "not (name CA)", "! (name CA)"] {
+        let cmd = format!("select hit, (name N) {suffix}");
+        let error = try_run_command(&mut session, &cmd).unwrap_err();
+        assert_eq!(error.argument_name(), Some("selection"));
+        assert_eq!(session.selections.generation(), generation);
+        assert_eq!(session.selections.get_expression("hit"), Some("name CA"));
+    }
 }
 
 /// Keep copy identity when comparing a stored expression with its expanded form.

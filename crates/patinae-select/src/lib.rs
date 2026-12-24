@@ -51,6 +51,7 @@ mod rewrite;
 pub use ast::{CompareOp, MacroSpec, SelectionExpr};
 pub use context::{EvalContext, SelectionOptions};
 pub use error::{EvalError, ParseError, SelectError, SelectResult};
+pub use parser::starts_selection_continuation;
 pub use pattern::{IntSpec, Pattern, ResiItem, ResiSpec};
 pub use result::SelectionResult;
 pub use rewrite::{redefine_selection, replace_selection_references};

@@ -114,29 +114,87 @@ enum BinOp {
     In,
     Like,
     AndNot,
+    Distance(Keyword),
 }
 
 impl BinOp {
+    fn from_token(token: &Token) -> Option<Self> {
+        match token {
+            Token::Ident(word) => match lookup(word)? {
+                Keyword::And => Some(Self::And),
+                Keyword::Or => Some(Self::Or),
+                Keyword::In => Some(Self::In),
+                Keyword::Like => Some(Self::Like),
+                kw if kw.keyword_type() == KeywordType::Op22 => Some(Self::Distance(kw)),
+                _ => None,
+            },
+            Token::Ampersand => Some(Self::And),
+            Token::Pipe | Token::Plus => Some(Self::Or),
+            Token::Minus => Some(Self::AndNot),
+            _ => None,
+        }
+    }
+
     fn precedence(self) -> u8 {
         match self {
             BinOp::And | BinOp::AndNot => Keyword::And.precedence(),
             BinOp::Or => Keyword::Or.precedence(),
             BinOp::In => Keyword::In.precedence(),
             BinOp::Like => Keyword::Like.precedence(),
+            BinOp::Distance(kw) => kw.precedence(),
         }
     }
+}
 
-    fn build(self, left: SelectionExpr, right: SelectionExpr) -> SelectionExpr {
-        match self {
-            BinOp::And => SelectionExpr::And(Box::new(left), Box::new(right)),
-            BinOp::Or => SelectionExpr::Or(Box::new(left), Box::new(right)),
-            BinOp::In => SelectionExpr::In(Box::new(left), Box::new(right)),
-            BinOp::Like => SelectionExpr::Like(Box::new(left), Box::new(right)),
-            BinOp::AndNot => SelectionExpr::And(
-                Box::new(left),
-                Box::new(SelectionExpr::Not(Box::new(right))),
-            ),
-        }
+/// Check the first token following a grouped selection, without parsing its operand.
+/// Keep misplaced negation in the expression so the parser can diagnose it.
+#[must_use]
+pub fn starts_selection_continuation(input: &str) -> bool {
+    let Ok((_, token)) = crate::lexer::token(input) else {
+        return false;
+    };
+    BinOp::from_token(&token).is_some()
+        || matches!(token, Token::Exclamation)
+        || matches!(&token, Token::Ident(word) if lookup(word) == Some(Keyword::Not))
+}
+
+#[test]
+fn selection_continuation_uses_the_same_operators_as_parse_expr() {
+    for tail in [
+        "AND (b)",
+        "or\t(b)",
+        "In (b)",
+        "like (b)",
+        "l. (b)",
+        "&(b)",
+        "|(b)",
+        "+(b)",
+        "-(b)",
+        "within 3 of (b)",
+        "W. 3 of (b)",
+        "beyond 4 of (b)",
+        "be. 4 of (b)",
+        "near_to 5 of (b)",
+        "NTO. 5 of (b)",
+    ] {
+        assert!(starts_selection_continuation(tail), "{tail}");
+        parse_selection(&format!("(a){tail}")).unwrap();
+    }
+    for tail in ["within", "and", "not (b)", "!(b)"] {
+        assert!(starts_selection_continuation(tail), "{tail}");
+        assert!(parse_selection(&format!("(a){tail}")).is_err());
+    }
+    for tail in [
+        "",
+        ",",
+        "(b)",
+        "within_group",
+        "w.extra",
+        "orange",
+        "index 1",
+        "5",
+    ] {
+        assert!(!starts_selection_continuation(tail), "{tail}");
     }
 }
 
@@ -144,60 +202,23 @@ impl BinOp {
 fn parse_expr(stream: &mut TokenStream, min_prec: u8) -> Result<SelectionExpr, ParseError> {
     let mut left = parse_unary(stream)?;
 
-    while let Some(tok) = stream.peek().cloned() {
-        // Check for distance-binary infix operators (within, beyond, near_to)
-        if let Token::Ident(s) = &tok {
-            if let Some(kw @ (Keyword::Within | Keyword::Beyond | Keyword::NearTo)) = lookup(s) {
-                let prec = kw.precedence();
-                if prec < min_prec {
-                    break;
-                }
-                stream.next(); // consume keyword
-                let dist = parse_number(stream)?;
-                match stream.peek() {
-                    Some(Token::Of) => {
-                        stream.next();
-                    }
-                    _ => {
-                        return Err(ParseError::Expected {
-                            expected: "of".to_string(),
-                            found: format!("{:?}", stream.peek()),
-                        });
-                    }
-                }
-                let right = parse_expr(stream, prec + 1)?;
-                left = match kw {
-                    Keyword::Within => SelectionExpr::Within(dist, Box::new(left), Box::new(right)),
-                    Keyword::Beyond => SelectionExpr::Beyond(dist, Box::new(left), Box::new(right)),
-                    Keyword::NearTo => SelectionExpr::NearTo(dist, Box::new(left), Box::new(right)),
-                    _ => unreachable!(),
-                };
-                continue;
-            }
-        }
-
-        let op = match &tok {
-            Token::Ident(s) => match lookup(s) {
-                Some(Keyword::And) => BinOp::And,
-                Some(Keyword::Or) => BinOp::Or,
-                Some(Keyword::In) => BinOp::In,
-                Some(Keyword::Like) => BinOp::Like,
-                _ => break,
-            },
-            Token::Ampersand => BinOp::And,
-            Token::Pipe => BinOp::Or,
-            Token::Plus => BinOp::Or,
-            Token::Minus => BinOp::AndNot,
-            _ => break,
-        };
-
-        if op.precedence() < min_prec {
+    while let Some(op) = stream.peek().and_then(BinOp::from_token) {
+        let prec = op.precedence();
+        if prec < min_prec {
             break;
         }
 
         stream.next();
-        let right = parse_expr(stream, op.precedence() + 1)?;
-        left = op.build(left, right);
+        let lhs = Box::new(left);
+        let mut rhs = || parse_expr(stream, prec + 1).map(Box::new);
+        left = match op {
+            BinOp::And => SelectionExpr::And(lhs, rhs()?),
+            BinOp::Or => SelectionExpr::Or(lhs, rhs()?),
+            BinOp::In => SelectionExpr::In(lhs, rhs()?),
+            BinOp::Like => SelectionExpr::Like(lhs, rhs()?),
+            BinOp::AndNot => SelectionExpr::And(lhs, Box::new(SelectionExpr::Not(rhs()?))),
+            BinOp::Distance(kw) => parse_distance_binary(stream, kw, Some(lhs))?,
+        };
     }
 
     Ok(left)
@@ -213,11 +234,8 @@ fn parse_unary(stream: &mut TokenStream) -> Result<SelectionExpr, ParseError> {
         Token::Ident(s) => {
             if let Some(kw) = lookup(s) {
                 match kw.keyword_type() {
-                    KeywordType::Opr1 => {
+                    KeywordType::Opr1 | KeywordType::Op22 => {
                         return parse_prefix_operator(stream, kw);
-                    }
-                    KeywordType::Op22 => {
-                        return parse_distance_binary(stream, kw);
                     }
                     _ => {}
                 }
@@ -242,6 +260,7 @@ fn parse_prefix_operator(
     stream.next(); // Consume the keyword
 
     match kw {
+        kw if kw.keyword_type() == KeywordType::Op22 => parse_distance_binary(stream, kw, None),
         Keyword::Not => {
             let inner = parse_unary(stream)?;
             Ok(SelectionExpr::Not(Box::new(inner)))
@@ -326,9 +345,8 @@ fn parse_prefix_operator(
 fn parse_distance_binary(
     stream: &mut TokenStream,
     kw: Keyword,
+    source: Option<Box<SelectionExpr>>,
 ) -> Result<SelectionExpr, ParseError> {
-    stream.next(); // Consume the keyword
-
     let dist = parse_number(stream)?;
 
     // Expect "of"
@@ -344,24 +362,15 @@ fn parse_distance_binary(
         }
     }
 
-    let inner = parse_unary(stream)?;
-
+    let (source, target) = match source {
+        Some(left) => (left, parse_expr(stream, kw.precedence() + 1)?),
+        None => (Box::new(SelectionExpr::All), parse_unary(stream)?),
+    };
+    let target = Box::new(target);
     match kw {
-        Keyword::Within => Ok(SelectionExpr::Within(
-            dist,
-            Box::new(SelectionExpr::All),
-            Box::new(inner),
-        )),
-        Keyword::Beyond => Ok(SelectionExpr::Beyond(
-            dist,
-            Box::new(SelectionExpr::All),
-            Box::new(inner),
-        )),
-        Keyword::NearTo => Ok(SelectionExpr::NearTo(
-            dist,
-            Box::new(SelectionExpr::All),
-            Box::new(inner),
-        )),
+        Keyword::Within => Ok(SelectionExpr::Within(dist, source, target)),
+        Keyword::Beyond => Ok(SelectionExpr::Beyond(dist, source, target)),
+        Keyword::NearTo => Ok(SelectionExpr::NearTo(dist, source, target)),
         _ => Err(ParseError::UnknownKeyword(format!("{:?}", kw))),
     }
 }
@@ -407,9 +416,9 @@ fn parse_primary(stream: &mut TokenStream) -> Result<SelectionExpr, ParseError> 
                     KeywordType::Sel1 => parse_sel1(stream, kw),
                     KeywordType::Sel2 => parse_sel2(stream, kw),
                     KeywordType::Sel3 => parse_sel3(stream, kw),
-                    KeywordType::Prp1 => parse_prefix_operator(stream, kw),
-                    KeywordType::Opr1 => parse_prefix_operator(stream, kw),
-                    KeywordType::Op22 => parse_distance_binary(stream, kw),
+                    KeywordType::Prp1 | KeywordType::Opr1 | KeywordType::Op22 => {
+                        parse_prefix_operator(stream, kw)
+                    }
                     KeywordType::Opr2 => {
                         // Binary operators shouldn't appear here
                         Err(ParseError::UnexpectedToken(s.clone()))
