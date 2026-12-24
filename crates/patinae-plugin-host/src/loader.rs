@@ -7168,26 +7168,6 @@ mod loader_tests {
             &mut self.session.scenes
         }
 
-        fn scene_store(&mut self, key: &str, storemask: u32) {
-            let mask = patinae_scene::SceneStoreMask::from_bits_truncate(storemask);
-            self.session
-                .scenes
-                .store(key, mask, &self.session.camera, &self.session.registry);
-        }
-
-        fn scene_recall(&mut self, key: &str, animate: bool, duration: f32) -> Result<(), String> {
-            self.session
-                .scenes
-                .recall(
-                    key,
-                    &mut self.session.camera,
-                    &mut self.session.registry,
-                    animate,
-                    duration,
-                )
-                .map_err(|error| error.to_string())
-        }
-
         fn views(&self) -> &patinae_scene::ViewManager {
             &self.session.views
         }

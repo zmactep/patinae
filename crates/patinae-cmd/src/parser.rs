@@ -511,8 +511,21 @@ fn parse_quoted_string(input: &str) -> IResult<&str, String> {
             delimited(tag("\"\"\""), take_till(|c| c == '"'), tag("\"\"\"")),
             |s: &str| s.to_string(),
         ),
+        // escaped() requires content. Match empty strings after the longer delimiters.
+        map(alt((tag("\"\""), tag("''"))), |_| String::new()),
     ))
     .parse(input)
+}
+
+#[test]
+fn empty_quoted_arguments_keep_their_positions() {
+    let args = parse_command(r#"scene s, store, "", 1, 0"#).unwrap();
+    assert_eq!(args.get_str(2), Some(""));
+    assert_eq!(args.get_int(4), Some(0));
+    let named = parse_command("scene s, store, message=''").unwrap();
+    assert_eq!(named.get_named_str("message"), Some(""));
+    let triple = parse_command(r#"scene s, store, """step, one""""#).unwrap();
+    assert_eq!(triple.get_str(2), Some("step, one"));
 }
 
 /// Characters that, when following a number, indicate the number is part of a

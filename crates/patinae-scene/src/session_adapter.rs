@@ -13,7 +13,7 @@ use crate::camera::Camera;
 use crate::movie::Movie;
 use crate::object::ObjectRegistry;
 use crate::render_target::CaptureRenderer;
-use crate::scene::{SceneManager, SceneStoreMask};
+use crate::scene::SceneManager;
 use crate::selection::SelectionManager;
 use crate::session::Session;
 use crate::view::ViewManager;
@@ -352,31 +352,6 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     // =========================================================================
     // Per-impl methods (borrow checker constraints)
     // =========================================================================
-
-    fn scene_store(&mut self, key: &str, storemask: u32) {
-        let mask = SceneStoreMask::from_bits_truncate(storemask);
-        self.session
-            .scenes
-            .store(key, mask, &self.session.camera, &self.session.registry);
-        self.session.record_untracked_access();
-        *self.needs_redraw = true;
-    }
-
-    fn scene_recall(&mut self, key: &str, animate: bool, duration: f32) -> Result<(), String> {
-        self.session
-            .scenes
-            .recall(
-                key,
-                &mut self.session.camera,
-                &mut self.session.registry,
-                animate,
-                duration,
-            )
-            .map_err(|e| e.to_string())?;
-        self.session.record_untracked_access();
-        *self.needs_redraw = true;
-        Ok(())
-    }
 
     fn view_recall(&mut self, key: &str, animate: f32) -> Result<(), String> {
         self.session

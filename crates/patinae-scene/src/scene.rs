@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::{Camera, SceneView};
 use crate::error::{SceneError, SceneResult};
-use crate::object::{DirtyFlags, ObjectRegistry, ObjectType};
+use crate::object::{DirtyFlags, MoleculeObject, ObjectRegistry};
 
 bitflags! {
     /// Flags indicating what to store in a scene
@@ -52,6 +52,16 @@ pub struct ScenePerAtomData {
     pub base_color_only: bool,
 }
 
+impl ScenePerAtomData {
+    fn restore_colors(&self, colors: &mut patinae_mol::AtomColors) {
+        if self.base_color_only {
+            colors.base = self.colors.base;
+        } else {
+            colors.clone_from(&self.colors);
+        }
+    }
+}
+
 /// Per-object stored properties in a scene
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneObjectData {
@@ -74,6 +84,32 @@ pub struct SceneObjectData {
     pub per_atom_data: Vec<ScenePerAtomData>,
 }
 
+impl SceneObjectData {
+    fn restore_atoms(&self, object: &mut MoleculeObject, dirty: DirtyFlags) {
+        if self.per_atom_data.is_empty()
+            || object.molecule().atom_count() != self.per_atom_data.len()
+        {
+            object.invalidate(dirty);
+            return;
+        }
+
+        let mol = object.molecule_mut_with_dirty(dirty);
+        if dirty == DirtyFlags::COLOR {
+            // Preserve structural caches when only recoloring.
+            for ((_, colors), stored) in mol.atom_colors_mut().zip(&self.per_atom_data) {
+                stored.restore_colors(colors);
+            }
+        } else {
+            for (atom, stored) in mol.atoms_mut().zip(&self.per_atom_data) {
+                if dirty.contains(DirtyFlags::COLOR) {
+                    stored.restore_colors(&mut atom.repr.colors);
+                }
+                atom.repr.visible_reps = stored.visible_reps;
+            }
+        }
+    }
+}
+
 /// A stored scene snapshot
 ///
 /// A scene captures the visualization state at a particular moment,
@@ -86,7 +122,7 @@ pub struct Scene {
     pub storemask: SceneStoreMask,
     /// Camera view state
     pub view: SceneView,
-    /// Global frame/state index
+    /// Zero-based movie position, independent of each object's display state.
     pub frame: usize,
     /// Message to display when scene is recalled
     pub message: String,
@@ -132,40 +168,52 @@ impl Scene {
                 | SceneStoreMask::REP
                 | SceneStoreMask::FRAME,
         ) {
+            let color = storemask.contains(SceneStoreMask::COLOR);
+            let rep = storemask.contains(SceneStoreMask::REP);
             for obj in registry.iter() {
                 let state = obj.state();
-
-                // Capture per-atom data for molecule objects
-                let per_atom_data = if storemask
-                    .intersects(SceneStoreMask::COLOR | SceneStoreMask::REP)
-                    && obj.object_type() == ObjectType::Molecule
-                {
-                    if let Some(mol_obj) = registry.get_molecule(obj.name()) {
-                        mol_obj
+                let mut obj_data = SceneObjectData {
+                    enabled: storemask.contains(SceneStoreMask::ACTIVE) && state.enabled,
+                    color: if color {
+                        state.color
+                    } else {
+                        ColorValue::INHERIT
+                    },
+                    visible_reps: if rep {
+                        state.visible_reps
+                    } else {
+                        RepMask::NONE
+                    },
+                    draw_reps: rep.then_some(state.draw_reps),
+                    draw_mask_restorable_reps: rep.then_some(state.draw_mask_restorable_reps),
+                    current_state: if storemask.contains(SceneStoreMask::FRAME) {
+                        obj.current_state()
+                    } else {
+                        0
+                    },
+                    per_atom_data: Vec::new(),
+                };
+                if color || rep {
+                    if let Some(mol) = obj.as_any().downcast_ref::<MoleculeObject>() {
+                        obj_data.per_atom_data = mol
                             .molecule()
                             .atoms()
                             .map(|atom| ScenePerAtomData {
-                                colors: atom.repr.colors.clone(),
-                                visible_reps: atom.repr.visible_reps,
+                                colors: if color {
+                                    atom.repr.colors.clone()
+                                } else {
+                                    Default::default()
+                                },
+                                visible_reps: if rep {
+                                    atom.repr.visible_reps
+                                } else {
+                                    RepMask::NONE
+                                },
                                 base_color_only: false,
                             })
-                            .collect()
-                    } else {
-                        Vec::new()
+                            .collect();
                     }
-                } else {
-                    Vec::new()
-                };
-
-                let obj_data = SceneObjectData {
-                    enabled: state.enabled,
-                    color: state.color,
-                    visible_reps: state.visible_reps,
-                    draw_reps: Some(state.draw_reps),
-                    draw_mask_restorable_reps: Some(state.draw_mask_restorable_reps),
-                    current_state: obj.current_state(),
-                    per_atom_data,
-                };
+                }
                 scene.object_data.insert(obj.name().to_string(), obj_data);
             }
         }
@@ -181,8 +229,21 @@ impl Scene {
         animate: bool,
         duration: f32,
     ) {
-        // Apply view
-        if self.storemask.contains(SceneStoreMask::VIEW) {
+        self.apply_masked(camera, registry, SceneStoreMask::ALL, animate, duration);
+    }
+
+    // Movie playback applies the snapshot without seeking. Explicit recalls
+    // also use the returned frame to restore the movie cursor.
+    fn apply_masked(
+        &self,
+        camera: &mut Camera,
+        registry: &mut ObjectRegistry,
+        requested: SceneStoreMask,
+        animate: bool,
+        duration: f32,
+    ) -> Option<usize> {
+        let mask = self.storemask & requested;
+        if mask.contains(SceneStoreMask::VIEW) {
             if animate && duration > 0.0 {
                 camera.animate_to(self.view.clone(), duration);
             } else {
@@ -190,66 +251,41 @@ impl Scene {
             }
         }
 
-        // Collect names first to avoid borrow conflicts
-        let names: Vec<_> = self.object_data.keys().cloned().collect();
-
-        // Apply object states
-        for name in &names {
-            let obj_data = &self.object_data[name];
-
-            // First, apply per-atom data if this is a molecule
-            if !obj_data.per_atom_data.is_empty() {
-                if let Some(mol_obj) = registry.get_molecule_mut(name) {
-                    let atoms = mol_obj.molecule_mut().atoms_slice_mut();
-                    let per_atom = &obj_data.per_atom_data;
-
-                    // Only apply if atom counts match (safety check)
-                    if atoms.len() == per_atom.len() {
-                        for (atom, stored) in atoms.iter_mut().zip(per_atom.iter()) {
-                            if self.storemask.contains(SceneStoreMask::COLOR) {
-                                if stored.base_color_only {
-                                    atom.repr.colors.base = stored.colors.base;
-                                } else {
-                                    atom.repr.colors = stored.colors.clone();
-                                }
-                            }
-                            if self.storemask.contains(SceneStoreMask::REP) {
-                                atom.repr.visible_reps = stored.visible_reps;
-                            }
-                        }
-                    }
-
-                    // Mark the molecule as dirty so it rebuilds representations
-                    mol_obj.invalidate(DirtyFlags::COLOR | DirtyFlags::REPS);
+        let color = mask.contains(SceneStoreMask::COLOR);
+        let rep = mask.contains(SceneStoreMask::REP);
+        let mut dirty = DirtyFlags::empty();
+        dirty.set(DirtyFlags::COLOR, color);
+        dirty.set(DirtyFlags::REPS, rep);
+        for (name, obj_data) in &self.object_data {
+            let Some(obj) = registry.get_mut(name) else {
+                continue;
+            };
+            if !dirty.is_empty() {
+                if let Some(mol) = obj.as_any_mut().downcast_mut::<MoleculeObject>() {
+                    obj_data.restore_atoms(mol, dirty);
                 }
             }
 
-            // Then apply object-level state
-            if let Some(obj) = registry.get_mut(name) {
-                let state = obj.state_mut();
-
-                if self.storemask.contains(SceneStoreMask::ACTIVE) {
-                    state.enabled = obj_data.enabled;
-                }
-
-                if self.storemask.contains(SceneStoreMask::COLOR) {
-                    state.color = obj_data.color;
-                }
-
-                if self.storemask.contains(SceneStoreMask::REP) {
-                    state.visible_reps = obj_data.visible_reps;
-                    state.draw_reps = obj_data.draw_reps.unwrap_or(obj_data.visible_reps);
-                    state.draw_mask_restorable_reps = obj_data
-                        .draw_mask_restorable_reps
-                        .unwrap_or(RepMask::NONE)
-                        .intersection(RepMask::DRAW_MASK_REPS);
-                }
-
-                if self.storemask.contains(SceneStoreMask::FRAME) {
-                    obj.set_current_state(obj_data.current_state);
-                }
+            let state = obj.state_mut();
+            if mask.contains(SceneStoreMask::ACTIVE) {
+                state.enabled = obj_data.enabled;
+            }
+            if color {
+                state.color = obj_data.color;
+            }
+            if rep {
+                state.visible_reps = obj_data.visible_reps;
+                state.draw_reps = obj_data.draw_reps.unwrap_or(obj_data.visible_reps);
+                state.draw_mask_restorable_reps = obj_data
+                    .draw_mask_restorable_reps
+                    .unwrap_or(RepMask::NONE)
+                    .intersection(RepMask::DRAW_MASK_REPS);
+            }
+            if mask.contains(SceneStoreMask::FRAME) {
+                obj.set_current_state(obj_data.current_state);
             }
         }
+        mask.contains(SceneStoreMask::FRAME).then_some(self.frame)
     }
 }
 
@@ -288,7 +324,23 @@ impl SceneManager {
         camera: &Camera,
         registry: &ObjectRegistry,
     ) {
-        let scene = Scene::capture(key, storemask, camera, registry);
+        self.store_with_message(key, storemask, camera, registry, 0, String::new());
+    }
+
+    pub(crate) fn store_with_message(
+        &mut self,
+        key: &str,
+        storemask: SceneStoreMask,
+        camera: &Camera,
+        registry: &ObjectRegistry,
+        frame: usize,
+        message: String,
+    ) {
+        let mut scene = Scene::capture(key, storemask, camera, registry);
+        if storemask.contains(SceneStoreMask::FRAME) {
+            scene.frame = frame;
+        }
+        scene.message = message;
 
         // Update order if new scene
         if !self.scenes.contains_key(key) {
@@ -311,15 +363,35 @@ impl SceneManager {
         animate: bool,
         duration: f32,
     ) -> SceneResult<()> {
-        let scene = self
-            .scenes
-            .get(key)
-            .ok_or_else(|| SceneError::scene_not_found(key))?;
-
-        scene.apply(camera, registry, animate, duration);
-        self.current = Some(key.to_string());
-
+        self.recall_masked(
+            key,
+            camera,
+            registry,
+            SceneStoreMask::ALL,
+            animate,
+            duration,
+        )?;
         Ok(())
+    }
+
+    pub(crate) fn recall_masked(
+        &mut self,
+        key: &str,
+        camera: &mut Camera,
+        registry: &mut ObjectRegistry,
+        mask: SceneStoreMask,
+        animate: bool,
+        duration: f32,
+    ) -> SceneResult<Option<usize>> {
+        let scene = self.require(key)?;
+        let frame = scene.apply_masked(camera, registry, mask, animate, duration);
+        self.current = Some(key.to_string());
+        Ok(frame)
+    }
+
+    pub(crate) fn require(&self, key: &str) -> SceneResult<&Scene> {
+        self.get(key)
+            .ok_or_else(|| SceneError::scene_not_found(key))
     }
 
     /// Get a scene by name
@@ -492,6 +564,51 @@ impl SceneManager {
 
         self.scene_order = new_order;
     }
+}
+
+#[test]
+fn masked_recall_keeps_atom_colors_and_draw_masks_independent() {
+    use crate::object::Object;
+
+    let mut mol = patinae_mol::ObjectMolecule::new("mol");
+    mol.add_atom(patinae_mol::Atom::default());
+    let mut object = MoleculeObject::new(mol);
+    object.show(RepMask::CARTOON);
+    object.hide(RepMask::CARTOON);
+    let mut registry = ObjectRegistry::new();
+    registry.add(object);
+    let mut camera = Camera::new();
+    let scene = Scene::capture("saved", SceneStoreMask::ALL, &camera, &registry);
+    let object = registry.get_molecule_mut("mol").unwrap();
+    object.show(RepMask::STICKS);
+    let blue = ColorValue::rgb(0, 0, 255);
+    object.molecule_mut().atoms_slice_mut()[0].repr.colors.stick = blue;
+    object.clear_dirty();
+
+    scene.apply_masked(&mut camera, &mut registry, SceneStoreMask::VIEW, false, 0.);
+    assert!(registry
+        .get_molecule("mol")
+        .unwrap()
+        .dirty_flags()
+        .is_empty());
+    scene.apply_masked(&mut camera, &mut registry, SceneStoreMask::REP, false, 0.);
+    let object = registry.get_molecule_mut("mol").unwrap();
+    let atom = &object.molecule().atoms_slice()[0];
+    assert_eq!(atom.repr.colors.stick, blue);
+    assert!(!atom.repr.visible_reps.is_visible(RepMask::STICKS));
+    assert!(object.state().can_restore_draw_mask(RepMask::CARTOON));
+    assert!(!object.draw_reps().is_visible(RepMask::CARTOON));
+    assert_eq!(object.dirty_flags(), DirtyFlags::REPS);
+
+    object.show(RepMask::STICKS);
+    object.clear_dirty();
+    scene.apply_masked(&mut camera, &mut registry, SceneStoreMask::COLOR, false, 0.);
+    let object = registry.get_molecule("mol").unwrap();
+    let atom = &object.molecule().atoms_slice()[0];
+    assert_ne!(atom.repr.colors.stick, blue);
+    assert!(atom.repr.visible_reps.is_visible(RepMask::STICKS));
+    assert!(object.draw_reps().is_visible(RepMask::STICKS));
+    assert_eq!(object.dirty_flags(), DirtyFlags::COLOR);
 }
 
 #[cfg(test)]

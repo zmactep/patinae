@@ -19,7 +19,7 @@ use crate::camera::Camera;
 use crate::error::SceneResult;
 use crate::movie::{LoopMode, Movie};
 use crate::object::{MeasurementResolveOptions, Object, ObjectRegistry};
-use crate::scene::SceneManager;
+use crate::scene::{SceneManager, SceneStoreMask};
 use crate::selection::SelectionManager;
 use crate::session::Session;
 use crate::view::ViewManager;
@@ -726,17 +726,69 @@ pub trait ViewerLike {
 
     // =========================================================================
     // Scene Management
-    //
-    // scene_store and scene_recall MUST be per-impl because they need
-    // simultaneous borrows on different parts of self (e.g. &mut scenes + &camera).
-    // The simpler methods have default implementations.
     // =========================================================================
 
     /// Store the current view as a named scene
-    fn scene_store(&mut self, _key: &str, _storemask: u32);
+    fn scene_store(&mut self, key: &str, storemask: u32) {
+        self.scene_store_with_message(
+            key,
+            SceneStoreMask::from_bits_truncate(storemask),
+            String::new(),
+        );
+    }
+
+    /// Capture the requested parts of the session and a message for explicit recall.
+    fn scene_store_with_message(&mut self, key: &str, mask: SceneStoreMask, message: String) {
+        let session = self.session_mut();
+        session.scenes.store_with_message(
+            key,
+            mask,
+            &session.camera,
+            &session.registry,
+            session.movie.current_frame(),
+            message,
+        );
+        self.request_redraw();
+    }
 
     /// Recall a named scene
-    fn scene_recall(&mut self, _key: &str, _animate: bool, _duration: f32) -> Result<(), String>;
+    fn scene_recall(&mut self, key: &str, animate: bool, duration: f32) -> Result<(), String> {
+        self.scene_recall_masked(key, SceneStoreMask::ALL, animate, duration)
+    }
+
+    /// Restore only the requested parts of a named scene.
+    ///
+    /// # Errors
+    /// Returns an error before requesting session write access if the scene is missing.
+    fn scene_recall_masked(
+        &mut self,
+        key: &str,
+        mask: SceneStoreMask,
+        animate: bool,
+        duration: f32,
+    ) -> Result<(), String> {
+        self.scenes().require(key).map_err(|e| e.to_string())?;
+        let session = self.session_mut();
+        let frame = session
+            .scenes
+            .recall_masked(
+                key,
+                &mut session.camera,
+                &mut session.registry,
+                mask,
+                animate,
+                duration,
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(frame) = frame {
+            // A full movie sync would replay the frame's scene, camera and state
+            // overrides, undoing the recalled snapshot and its exclusions.
+            session.movie.goto_frame(frame);
+            session.apply_movie_object_transforms();
+        }
+        self.request_redraw();
+        Ok(())
+    }
 
     /// Delete a named scene
     fn scene_delete(&mut self, key: &str) -> bool {
@@ -890,6 +942,7 @@ pub trait ViewerLike {
         let view = self
             .scenes()
             .get(scene_name)
+            .filter(|s| s.storemask.contains(SceneStoreMask::VIEW))
             .map(|s| s.view.clone())
             .unwrap_or_else(|| self.camera().current_view());
         self.movie_mut()

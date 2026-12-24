@@ -2043,31 +2043,6 @@ impl ViewerLike for RuntimeViewer {
         self.viewport_image_changed = true;
     }
 
-    fn scene_store(&mut self, key: &str, storemask: u32) {
-        self.session_write_requested = true;
-        let mask = patinae_scene::SceneStoreMask::from_bits_truncate(storemask);
-        self.session
-            .scenes
-            .store(key, mask, &self.session.camera, &self.session.registry);
-        self.redraw_requested = true;
-    }
-
-    fn scene_recall(&mut self, key: &str, animate: bool, duration: f32) -> Result<(), String> {
-        self.session_write_requested = true;
-        self.session
-            .scenes
-            .recall(
-                key,
-                &mut self.session.camera,
-                &mut self.session.registry,
-                animate,
-                duration,
-            )
-            .map_err(|error| error.to_string())?;
-        self.redraw_requested = true;
-        Ok(())
-    }
-
     fn view_recall(&mut self, key: &str, animate: f32) -> Result<(), String> {
         self.session_write_requested = true;
         self.session
