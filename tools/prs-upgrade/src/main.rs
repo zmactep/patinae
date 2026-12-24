@@ -1,12 +1,10 @@
 use std::env;
-use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use patinae_scene::Session;
-use patinae_session::{
-    load_prs_document, prs::write_prs, PRS_FORMAT_VERSION, PRS_PRODUCER_VERSION,
-};
+use patinae_session::prs::{create_verified_prs, PrsError};
+use patinae_session::{load_prs_document, PRS_FORMAT_VERSION, PRS_PRODUCER_VERSION};
 
 const HELP: &str = "\
 Upgrade legacy Patinae PRS sessions to the current format.
@@ -94,39 +92,20 @@ fn upgrade_path(input: &Path, output: &Path) -> Result<(u32, usize)> {
 }
 
 fn write_verified_session(session: &Session, output: &Path) -> Result<()> {
-    let claim = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .with_context(|| {
-            format!(
-                "output already exists or cannot be created: {}",
-                output.display()
-            )
-        })?;
-
-    let result = (|| -> Result<()> {
-        write_prs(session, claim)
-            .with_context(|| format!("failed to write upgraded PRS {}", output.display()))?;
-        let document = load_prs_document(output)
-            .with_context(|| format!("failed to verify upgraded PRS {}", output.display()))?;
-        ensure!(
-            document.prs_format_version == PRS_FORMAT_VERSION,
-            "verification returned PRS format v{}, expected v{}",
-            document.prs_format_version,
-            PRS_FORMAT_VERSION
-        );
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(output);
+    match create_verified_prs(session, output) {
+        Err(PrsError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("output already exists: {}", output.display())
+        }
+        result => {
+            result.with_context(|| format!("failed to create verified PRS {}", output.display()))
+        }
     }
-    result
 }
 
 #[test]
 fn existing_output_is_never_overwritten() {
+    use std::fs;
+
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("output.prs");
     fs::write(&output, b"keep me").unwrap();
@@ -134,6 +113,7 @@ fn existing_output_is_never_overwritten() {
     let error = write_verified_session(&Session::new(), &output).unwrap_err();
     assert!(error.to_string().contains("output already exists"));
     assert_eq!(fs::read(&output).unwrap(), b"keep me");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
 }
 
 #[test]

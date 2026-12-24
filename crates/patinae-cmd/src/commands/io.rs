@@ -1575,6 +1575,37 @@ impl Command for LoadTrajCommand {
 // save command
 // ============================================================================
 
+#[test]
+fn save_prs_replaces_only_the_named_file() {
+    use patinae_scene::{Session, SessionAdapter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scene.prs");
+    let alias = dir.path().join("previous.prs");
+    let mut scene = Session::new();
+    patinae_session::save_prs(&scene, &path).unwrap();
+    std::fs::hard_link(&path, &alias).unwrap();
+    let original = scene.clear_color;
+    scene.clear_color = [0.25, 0.5, 0.75];
+    let mut viewer = SessionAdapter {
+        session: &mut scene,
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut false,
+    };
+    crate::CommandExecutor::new()
+        .do_with_options(&mut viewer, &format!("save {}", path.display()), false)
+        .unwrap();
+    assert_eq!(
+        patinae_session::load_prs(&alias).unwrap().clear_color,
+        original
+    );
+    assert_eq!(
+        patinae_session::load_prs(&path).unwrap().clear_color,
+        scene.clear_color
+    );
+}
+
 /// Save a molecular structure to file
 #[derive(Default)]
 struct SaveCommand {
@@ -1708,10 +1739,13 @@ fn save_to(
     // Session formats — handled before anything else
     match ext.as_str() {
         "prs" => {
-            use patinae_session::prs::write_prs;
+            use patinae_session::prs::{save_prs, write_prs};
             let session = ctx.viewer.session();
-            write_prs(session, target.open(&path)?)
-                .map_err(|e| CmdError::file_format(e.to_string()))?;
+            match target {
+                SaveTarget::File => save_prs(session, &path),
+                SaveTarget::Buffer(buffer) => write_prs(session, buffer),
+            }
+            .map_err(|e| CmdError::file_format(e.to_string()))?;
             return Ok(format!(" Saved session to \"{}\"", filename));
         }
         "pse" => {

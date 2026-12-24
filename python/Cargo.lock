@@ -1585,6 +1585,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "serde",
+ "tempfile",
  "thiserror",
 ]
 

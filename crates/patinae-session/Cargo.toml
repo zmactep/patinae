@@ -22,5 +22,8 @@ serde = { workspace = true }
 rmp-serde.workspace = true
 rmpv.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = "3.10"
+
 [lints]
 workspace = true

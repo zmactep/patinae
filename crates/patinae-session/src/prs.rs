@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 mod early;
 mod legacy_colors;
 mod positional;
+#[cfg(not(target_arch = "wasm32"))]
+mod save;
 mod value_de;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use save::{create_verified_prs, save_prs};
 
 /// Current native PRS document format version.
 ///
@@ -101,9 +106,10 @@ pub enum PrsError {
     InvalidData(String),
 }
 
-/// Save a session to a `.prs` file (MessagePack + gzip).
-pub fn save_prs(session: &Session, path: &Path) -> Result<(), PrsError> {
-    write_prs(session, BufWriter::new(File::create(path)?))
+/// Browser hosts export through [`write_prs`] instead of a local file.
+#[cfg(target_arch = "wasm32")]
+pub fn save_prs(_session: &Session, _path: &Path) -> Result<(), PrsError> {
+    Err(PrsError::Io(std::io::ErrorKind::Unsupported.into()))
 }
 
 /// Write a compressed PRS session to a stream.

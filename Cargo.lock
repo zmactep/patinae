@@ -4173,6 +4173,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
