@@ -42,6 +42,7 @@ pub struct PrsDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_version: Option<String>,
     /// Scene session payload.
+    #[serde(serialize_with = "Session::serialize_document")]
     pub session: Session,
     #[serde(skip)]
     skipped_fields: bool,
@@ -80,6 +81,7 @@ struct PrsDocumentRef<'a> {
     prs_format_version: u32,
     producer: &'static str,
     producer_version: &'static str,
+    #[serde(serialize_with = "Session::serialize_document")]
     session: &'a Session,
 }
 
@@ -148,7 +150,8 @@ pub fn load_prs_document(path: &Path) -> Result<PrsDocument, PrsError> {
 /// [`PrsError::Deserialize`] when a validated payload cannot be decoded as a
 /// current PRS document or legacy raw session.
 pub fn decode_prs_document(bytes: impl AsRef<[u8]>) -> Result<PrsDocument, PrsError> {
-    let staged = stage_prs_payload(bytes.as_ref())?;
+    let mut staged = stage_prs_payload(bytes.as_ref())?;
+    staged.context.document = true;
     let reader = value_de::Deserializer::prs(&staged.root, &staged.context);
     let mut document = if staged.version.is_some() {
         PrsDocument::deserialize(reader)?
@@ -164,14 +167,139 @@ pub fn decode_prs_document(bytes: impl AsRef<[u8]>) -> Result<PrsDocument, PrsEr
 /// # Errors
 /// Returns an error for a PRS envelope or invalid session data.
 pub fn decode_session_snapshot(bytes: &[u8]) -> Result<Session, PrsError> {
+    let staged = stage_snapshot(bytes)?;
+    Session::deserialize(value_de::Deserializer::prs(&staged.root, &staged.context))
+        .map_err(Into::into)
+}
+
+fn stage_snapshot(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
     let staged = stage_prs_payload(bytes)?;
     if staged.version.is_some() {
         return Err(invalid("expected a raw session snapshot"));
     }
-    Ok(Session::deserialize(value_de::Deserializer::prs(
-        &staged.root,
-        &staged.context,
-    ))?)
+    Ok(staged)
+}
+
+/// Decode an edit made against an existing session. A complete replacement
+/// uses [`decode_session_snapshot`] instead and inherits nothing.
+///
+/// # Errors
+/// Returns an error for an invalid or positional edit.
+pub fn decode_session_edit(
+    bytes: &[u8],
+    current: &Session,
+    surviving_objects: &std::collections::BTreeMap<String, String>,
+) -> Result<Session, PrsError> {
+    let mut staged = stage_snapshot(bytes)?;
+    staged.context.named_only = true;
+    // Fill gaps before Serde supplies defaults or applies settings-dependent
+    // constraints (e.g. the limit on recent picks). Never re-encode the scene.
+    let Value::Map(root) = &mut staged.root else {
+        return Err(invalid("expected a named session edit"));
+    };
+    let (mut settings, mut registry) = (None, None);
+    for (key, value) in root {
+        match key.as_str() {
+            Some("settings") => settings = Some(value),
+            Some("registry") => registry = Some(value),
+            _ => {}
+        }
+    }
+    let settings = settings.ok_or_else(|| invalid("session edit omits settings"))?;
+    // Serde accepts historical names. Canonicalize first so filling a missing
+    // key cannot introduce a second spelling of an existing field.
+    normalize_setting_keys(settings, None);
+    if !surviving_objects.is_empty() {
+        let originals: ahash::AHashMap<_, _> = surviving_objects
+            .iter()
+            .filter_map(|(old, new)| Some((new.as_str(), current.registry.get(old)?.overrides()?)))
+            .collect();
+        let registry = registry.ok_or_else(|| invalid("session edit omits registry"))?;
+        for kind in ["molecules", "maps"] {
+            let Some(Value::Array(objects)) = named_field_mut(registry, kind) else {
+                continue;
+            };
+            for entry in objects {
+                let Value::Array(pair) = entry else { continue };
+                let [name, object] = pair.as_mut_slice() else {
+                    continue;
+                };
+                let Some(previous) = name.as_str().and_then(|n| originals.get(n)) else {
+                    continue;
+                };
+                let mut prior = settings_tree(previous)?;
+                let Some(overrides) = named_field_mut(object, "overrides") else {
+                    if let Value::Map(fields) = object {
+                        fields.push(("overrides".into(), prior));
+                    }
+                    continue;
+                };
+                if overrides.is_nil() {
+                    // Clearing the container only clears fields known to the
+                    // sender. The global groups declare those same keys.
+                    if keep_unknown_overrides(&mut prior, settings) {
+                        *overrides = prior;
+                    }
+                } else {
+                    inherit_missing_fields(overrides, prior);
+                }
+            }
+        }
+    }
+    inherit_missing_fields(settings, settings_tree(&current.settings)?);
+    Session::deserialize(value_de::Deserializer::prs(&staged.root, &staged.context))
+        .map_err(Into::into)
+}
+
+fn normalize_setting_keys(record: &mut Value, group: Option<&str>) {
+    let Value::Map(fields) = record else { return };
+    let aliases = patinae_settings::Settings::stored_aliases(group);
+    if group.is_some() && aliases.is_empty() {
+        return;
+    }
+    for (key, value) in fields {
+        if let Some((_, name)) = aliases.iter().find(|(old, _)| Some(*old) == key.as_str()) {
+            *key = Value::from(*name);
+        }
+        if group.is_none() {
+            if let Some(name) = key.as_str() {
+                normalize_setting_keys(value, Some(name));
+            }
+        }
+    }
+}
+
+fn settings_tree(settings: &impl Serialize) -> Result<Value, PrsError> {
+    let bytes = rmp_serde::to_vec_named(settings)?;
+    rmpv::decode::read_value(&mut bytes.as_slice()).map_err(|e| invalid(e.to_string()))
+}
+
+// Only missing keys inherit. An explicit default or nil is a real edit.
+fn inherit_missing_fields(edit: &mut Value, previous: Value) {
+    let (Value::Map(target), Value::Map(fields)) = (edit, previous) else {
+        return;
+    };
+    for (key, value) in fields {
+        match target.iter_mut().find(|(k, _)| k == &key) {
+            Some((_, child)) => inherit_missing_fields(child, value),
+            None => target.push((key, value)),
+        }
+    }
+}
+
+fn keep_unknown_overrides(previous: &mut Value, known: &Value) -> bool {
+    let Value::Map(fields) = previous else {
+        return false;
+    };
+    fields.retain_mut(|(key, value)| {
+        let supported = known.as_map().and_then(|map| map_value(map, key.as_str()?));
+        if value.is_map() {
+            keep_unknown_overrides(value, supported.unwrap_or(&Value::Nil))
+        } else {
+            supported.is_none() && !value.is_nil()
+        }
+    });
+    !fields.is_empty()
 }
 
 const REGISTRY_MOLECULES_INDEX: usize = 0;
@@ -779,12 +907,18 @@ fn optional_struct_field_mut<'a>(
 ) -> Option<&'a mut Value> {
     match value {
         Value::Array(fields) => fields.get_mut(index),
-        Value::Map(fields) => fields
-            .iter_mut()
-            .find(|(key, _)| key.as_str() == Some(name))
-            .map(|(_, value)| value),
-        _ => None,
+        _ => named_field_mut(value, name),
     }
+}
+
+fn named_field_mut<'a>(value: &'a mut Value, name: &str) -> Option<&'a mut Value> {
+    let Value::Map(fields) = value else {
+        return None;
+    };
+    fields
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some(name))
+        .map(|(_, value)| value)
 }
 
 fn value_array<'a>(value: &'a Value, label: &str) -> Result<&'a [Value], PrsError> {
@@ -909,6 +1043,37 @@ fn named_entries_at<'a>(mut value: &'a mut Value, path: &[&str]) -> &'a mut Vec<
         panic!("expected named record at {path:?}")
     };
     entries
+}
+
+#[test]
+fn viewer_preferences_are_excluded_only_from_documents() {
+    use patinae_settings::ThemeMode;
+    let mut scene = Session::new();
+    scene.settings.ui.performance_hud = true;
+    scene.settings.ui.theme = ThemeMode::Dark;
+    scene.settings.ui.transparent_panels = true;
+    let mut tree = saved_tree(&scene);
+    let ui = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+    assert!(!ui
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), Some("theme" | "performance_hud"))));
+
+    ui.push(("theme".into(), "Light".into()));
+    ui.push(("performance_hud".into(), true.into()));
+    let document = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert!(document.warning_messages().is_empty());
+    assert_eq!(document.session.settings.ui.theme, ThemeMode::System);
+    assert!(!document.session.settings.ui.performance_hud);
+    assert!(document.session.settings.ui.transparent_panels);
+
+    // A raw snapshot can be either a legacy file or an SDK message.
+    let bytes = rmp_serde::to_vec_named(&scene).unwrap();
+    let file = decode_prs_document(&bytes).unwrap();
+    assert_eq!(file.session.settings.ui.theme, ThemeMode::System);
+    assert!(!file.session.settings.ui.performance_hud);
+    let snapshot = decode_session_snapshot(&bytes).unwrap();
+    assert_eq!(snapshot.settings.ui.theme, ThemeMode::Dark);
+    assert!(snapshot.settings.ui.performance_hud);
 }
 
 #[test]
@@ -1103,6 +1268,10 @@ fn v9_reports_malformed_known_records_and_rejects_positional_ui() {
     assert!(err.contains("ui") && err.contains("named record"), "{err}");
     *tests::test_map_field_mut(&mut tree, "prs_format_version") = 8.into();
     let legacy = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert_eq!(
+        legacy.session.settings.ui.theme,
+        patinae_settings::ThemeMode::System
+    );
     assert!(legacy.session.settings.ui.transparent_panels);
     assert!(!legacy.session.settings.ui.opaque_background);
     assert!(!legacy.session.settings.ui.orthoscopic);
@@ -1152,7 +1321,7 @@ mod tests {
         MeasurementEntry, MeasurementKind, MeasurementObject, MoleculeObject, Object, SceneManager,
         SelectionManager, ViewManager,
     };
-    use patinae_settings::groups::RecentPickLimit;
+    use patinae_settings::groups::{RecentPickLimit, UiSettings};
     use patinae_settings::{ObjectOverrides, Settings};
     use serde::Serialize;
     use std::fs;
@@ -2404,6 +2573,8 @@ mod tests {
     fn historical_positional_v2_settings_insert_measurement_defaults() {
         let mut session = Session::new();
         session.settings.cartoon.power = 4.25;
+        session.settings.ui.selection_width = 2.5;
+        session.settings.ui.orthoscopic = true;
         let mut value = positional_test_document(&session);
         let document = value.as_array_mut_for_test();
         document[0] = Value::from(2_u64);
@@ -2422,6 +2593,8 @@ mod tests {
 
         assert_eq!(decoded.prs_format_version, 2);
         assert_eq!(decoded.session.settings.cartoon.power, 4.25);
+        assert_eq!(decoded.session.settings.ui.selection_width, 2.5);
+        assert!(decoded.session.settings.ui.orthoscopic);
         assert_eq!(decoded.session.settings.measurement.dash_length, 0.15);
         assert_eq!(decoded.session.settings.measurement.label_size, 14.0);
     }
@@ -2513,24 +2686,30 @@ mod tests {
     }
 
     fn positional_test_document(session: &Session) -> Value {
-        let bytes = rmp_serde::to_vec(&PrsDocumentRef {
-            prs_format_version: 8,
-            producer: PRS_PRODUCER,
-            producer_version: PRS_PRODUCER_VERSION,
-            session,
-        })
-        .unwrap();
-        let mut cursor = Cursor::new(bytes);
-        let mut document = rmpv::decode::read_value(&mut cursor).unwrap();
-        insert_v8_ui_slot(&mut document);
-        document
+        positional_fixture(
+            &(8u32, PRS_PRODUCER, PRS_PRODUCER_VERSION, session),
+            &session.settings.ui,
+        )
     }
 
-    fn insert_v8_ui_slot(document: &mut Value) {
-        let session = session_value_mut(document).unwrap().as_array_mut_for_test();
-        session[6].as_array_mut_for_test()[1]
-            .as_array_mut_for_test()
-            .insert(3, Value::from(4));
+    fn positional_fixture(document: &impl Serialize, ui: &UiSettings) -> Value {
+        let bytes = rmp_serde::to_vec(document).unwrap();
+        let mut document = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let session = session_value_mut(&mut document).unwrap();
+        let settings = optional_struct_field_mut(session, "settings", 6).unwrap();
+        // The old UI record stored antialias before selection_width and had no HUD.
+        *optional_struct_field_mut(settings, "ui", 1).unwrap() = settings_tree(&(
+            ui.theme,
+            ui.mouse_selection_mode,
+            ui.mouse_wheel_scale,
+            4, // antialias
+            ui.selection_width,
+            ui.transparent_panels,
+            ui.opaque_background,
+            ui.orthoscopic,
+        ))
+        .unwrap();
+        document
     }
 
     pub(super) fn encode_test_value(value: &Value) -> Vec<u8> {
@@ -2843,10 +3022,7 @@ mod tests {
             producer_version: PRS_PRODUCER_VERSION,
             session: legacy_session,
         };
-        let data = rmp_serde::to_vec(&document).unwrap();
-
-        let mut value = rmpv::decode::read_value(&mut &data[..]).unwrap();
-        insert_v8_ui_slot(&mut value);
+        let value = positional_fixture(&document, &base.settings.ui);
         let decoded = decode_prs_document(encode_test_value(&value)).unwrap();
 
         assert_eq!(decoded.prs_format_version, 2);

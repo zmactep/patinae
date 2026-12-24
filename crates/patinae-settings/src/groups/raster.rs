@@ -55,11 +55,11 @@ fn read_mode<'de, D: Deserializer<'de>>(reader: D) -> Result<RasterAntialias, D:
 
 define_settings_group! {
     /// Raster postprocessing settings. The reader name selects the frozen positional PRS schema.
-    #[serde(rename(deserialize = "FxaaSettings"))]
-    group_global RasterSettings {
-        #[serde(alias = "enabled", deserialize_with = "read_mode")]
+    group_global RasterSettings as "FxaaSettings" {
+        #[serde(deserialize_with = "read_mode")]
         antialias: RasterAntialias = RasterAntialias::default(),
-            name = RASTER_ANTIALIAS, min = 0.0, max = 2.0, hints = RasterAntialias,
+            name = RASTER_ANTIALIAS, stored_alias = "enabled",
+            min = 0.0, max = 2.0, hints = RasterAntialias,
             side_effects = [SceneInvalidate];
     }
 }

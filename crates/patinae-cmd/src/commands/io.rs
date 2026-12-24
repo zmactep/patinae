@@ -33,6 +33,52 @@ fn prs_warnings(
     warnings
 }
 
+/// File loads retain local preferences. Explicit resets use ordinary replacement.
+fn restore_loaded_session(viewer: &mut dyn ViewerLike, mut session: patinae_scene::Session) {
+    session.settings.preserve_viewer_settings(viewer.settings());
+    viewer.replace_session(session);
+    viewer.update_movie_state_count();
+}
+
+#[test]
+fn viewer_preferences_survive_file_loads_but_reset_explicitly() {
+    use patinae_scene::{Session, SessionAdapter};
+    use patinae_settings::ThemeMode;
+
+    let mut viewer = SessionAdapter {
+        session: &mut Session::new(),
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    let mut bytes = Vec::new();
+    let mut scene = Session::new();
+    scene.settings.ui.transparent_panels = true;
+    scene.clear_color = [0.2, 0.3, 0.4];
+    scene.clear_color_set = true;
+    patinae_session::prs::write_prs(&scene, &mut bytes).unwrap();
+    viewer.session.sync_theme(false);
+    for reset in [
+        "unset theme\nunset performance_hud",
+        "reinitialize settings",
+        "reinitialize everything",
+    ] {
+        executor
+            .do_multi(&mut viewer, "set theme, dark\nset performance_hud, 1")
+            .unwrap();
+        let options = viewer.settings().into();
+        apply_loaded_data(&mut viewer, &bytes, "scene", "prs", options, None).unwrap();
+        assert_eq!(viewer.settings().ui.theme, ThemeMode::Dark);
+        assert!(viewer.settings().ui.performance_hud);
+        assert!(viewer.settings().ui.transparent_panels);
+        assert_eq!(viewer.session.clear_color, scene.clear_color);
+        executor.do_multi(&mut viewer, reset).unwrap();
+        assert_eq!(viewer.settings().ui.theme, ThemeMode::System);
+        assert!(!viewer.settings().ui.performance_hud);
+    }
+}
+
 /// Decode downloaded or supplied bytes and apply them through the common viewer.
 ///
 /// Parsing finishes before scene mutation. Returned warnings belong to the
@@ -70,8 +116,7 @@ pub fn apply_loaded_data(
         let document = patinae_session::decode_prs_document(data)
             .map_err(|error| CmdError::file_format(error.to_string()))?;
         let warnings = prs_warnings(&document, registry);
-        viewer.replace_session(document.session);
-        viewer.update_movie_state_count();
+        restore_loaded_session(viewer, document.session);
         viewer.request_redraw();
         return Ok(warnings);
     }
@@ -355,14 +400,13 @@ impl Command for LoadCommand {
                 let session =
                     pse_to_session(&pse).map_err(|e| CmdError::file_format(e.to_string()))?;
                 let n_objs = session.registry.len();
-                ctx.viewer.replace_session(session);
+                restore_loaded_session(ctx.viewer, session);
                 if !quiet {
                     ctx.print(&format!(
                         " Loaded PSE session \"{}\" ({} objects)",
                         filename, n_objs
                     ));
                 }
-                ctx.viewer.update_movie_state_count();
                 record_loaded_file(ctx, &path);
                 return Ok(());
             }
@@ -373,9 +417,7 @@ impl Command for LoadCommand {
                 for warning in prs_warnings(&document, ctx.dynamic_settings()) {
                     ctx.print_warning(&warning);
                 }
-                let session = document.session;
-                ctx.viewer.replace_session(session);
-                ctx.viewer.update_movie_state_count();
+                restore_loaded_session(ctx.viewer, document.session);
                 if !quiet {
                     ctx.print(&format!(" Loaded PRS session \"{}\"", filename));
                 }

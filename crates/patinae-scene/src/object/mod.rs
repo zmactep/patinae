@@ -836,6 +836,13 @@ impl ObjectRegistry {
 
     /// Track object identities needed to reconcile a detached command result.
     pub fn track_setting_objects(&mut self) {
+        for (name, object) in &self.objects {
+            if object.overrides().is_some() {
+                self.tracked_origins
+                    .entry(name.clone())
+                    .or_insert_with(|| name.clone());
+            }
+        }
         for (_, _, object, _) in self.dynamic_settings.iter() {
             if let Some(name) = object.filter(|name| self.objects.contains_key(*name)) {
                 self.tracked_origins
@@ -2414,4 +2421,30 @@ mod tests {
             "dihedral02"
         );
     }
+}
+
+#[test]
+fn tracked_overrides_follow_renames_but_not_object_replacement() {
+    let mut registry = ObjectRegistry::new();
+    let mut mol = MoleculeObject::new(patinae_mol::ObjectMolecule::new("mol"));
+    // An older SDK may see only an empty record after skipping unknown fields.
+    mol.get_or_create_overrides();
+    registry.add(mol);
+    let mut map = MapObject::empty("map");
+    map.set_overrides(ObjectOverrides::default());
+    registry.add(map);
+    registry.track_setting_objects();
+    assert_eq!(registry.tracked_names().count(), 2);
+
+    registry.rename("mol", "renamed").unwrap();
+    registry.remove("map");
+    registry.add(MapObject::empty("map"));
+    assert_eq!(
+        registry.tracked_names().collect::<Vec<_>>(),
+        [("mol", "renamed")]
+    );
+    registry.add(MoleculeObject::new(patinae_mol::ObjectMolecule::new(
+        "renamed",
+    )));
+    assert_eq!(registry.tracked_names().count(), 0);
 }

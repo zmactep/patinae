@@ -139,7 +139,7 @@ export component Hud inherits Rectangle {
             }
         }
 
-        // `PATINAE_PERF=1` → tail-latency rows, memory panel, per-pass GPU times.
+        // Extended frame statistics, memory usage and per-pass GPU times.
         if ViewportState.perf-visible: HudRule {}
         if ViewportState.perf-visible: StatRow {
             stat-label: "avg";

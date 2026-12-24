@@ -315,6 +315,7 @@ mod tests {
                 output: Vec::new(),
                 actions: Vec::new(),
                 session: Vec::new(),
+                session_replaced: false,
                 viewport_image: None,
                 viewport_image_changed: false,
             })

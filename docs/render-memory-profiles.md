@@ -233,11 +233,18 @@ A smaller viewport can also reduce the memory used by screen-sized textures.
 
 ## Checking the active profile
 
-Start the desktop app with its performance overlay enabled:
+In the desktop console, enable the performance overlay with this command.
 
-```bash
-PATINAE_PERF=1 patinae protein.pdb
+```pml
+set performance_hud, 1
 ```
+
+Use `get performance_hud` to check its state. Both `set performance_hud, 0` and
+`unset performance_hud` hide the overlay and leave the FPS counter visible.
+The overlay is off by default. PRS files omit both `performance_hud` and
+`theme`. Opening a PRS or PSE file keeps the current viewer's overlay and
+theme, even if an older PRS file specifies a theme. An explicit scene
+background still loads from the file.
 
 The overlay shows `PERF`, `BAL`, `LITE`, or `MAN` for the effective profile,
 including a temporary recovery fallback. Its memory figures are estimates of

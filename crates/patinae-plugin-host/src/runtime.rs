@@ -1505,6 +1505,7 @@ mod command_results {
             output: vec![OutputMessage::info("must not apply")],
             actions: vec![patinae_cmd::CommandAction::Quit],
             session: Vec::new(),
+            session_replaced: false,
             viewport_image: None,
             viewport_image_changed: false,
         };

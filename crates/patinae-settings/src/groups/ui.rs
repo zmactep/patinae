@@ -8,6 +8,7 @@ define_settings_group! {
     group_global UiSettings {
         theme: crate::enums::ThemeMode = crate::enums::ThemeMode::System,
             name = "theme",
+            session = false,
             hints = crate::enums::ThemeMode,
             side_effects = [ColorRebuild, SceneInvalidate];
         mouse_selection_mode: MouseSelectionMode = MouseSelectionMode::Residues,
@@ -27,6 +28,10 @@ define_settings_group! {
         transparent_panels: bool = false,
             name = "transparent_panels",
             side_effects = [OrthoDirty];
+        /// Performance diagnostics belong to the running viewer.
+        performance_hud: bool = false,
+            name = "performance_hud",
+            session = false;
         opaque_background: bool = false,
             name = "opaque_background",
             side_effects = [SceneInvalidate];

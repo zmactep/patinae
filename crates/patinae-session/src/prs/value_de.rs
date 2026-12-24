@@ -16,6 +16,7 @@ pub(super) struct Deserializer<'de>(&'de Value, Option<&'de ReadContext>);
 
 #[derive(Default)]
 pub(super) struct ReadContext {
+    pub(super) document: bool,
     pub(super) named_only: bool,
     pub(super) epoch: Option<super::early::Epoch>,
     pub(super) skipped: Cell<bool>,
@@ -84,6 +85,11 @@ impl<'de> Deserializer<'de> {
             fields,
             name,
             context,
+            viewer_fields: if context.document {
+                patinae_settings::Settings::viewer_fields(name)
+            } else {
+                &[]
+            },
             pending: None,
             index: 0,
         };
@@ -389,6 +395,7 @@ struct RecordAccess<'de> {
     index: usize,
     fields: &'static [&'static str],
     context: &'de ReadContext,
+    viewer_fields: &'static [&'static str],
     pending: Option<(&'de str, &'de Value)>,
 }
 
@@ -411,6 +418,9 @@ impl<'de> de::MapAccess<'de> for RecordAccess<'de> {
             };
             let index = self.index;
             self.index += 1;
+            if self.viewer_fields.contains(&key) {
+                continue;
+            }
             if self.fields.get(index) == Some(&key) || self.fields.contains(&key) {
                 self.pending = Some((key, value));
                 return seed

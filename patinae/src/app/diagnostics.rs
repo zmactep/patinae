@@ -3,23 +3,31 @@
 use super::*;
 
 impl App {
-    /// Refresh the `PATINAE_PERF=1` HUD overlay. Throttled to ~12 Hz so
-    /// the Slint property writes don't fight render-loop priority.
-    pub(super) fn update_perf_hud(
-        &self,
+    /// Apply visibility changes immediately and throttle subsequent metric updates.
+    pub(super) fn update_performance_hud(
+        &mut self,
         vp: &ViewportState,
         gpu_stats: Option<&patinae_render::FrameStats>,
     ) {
         const REFRESH_EVERY: u32 = 10;
-        let n = self.diagnostics.perf_update_counter.get().wrapping_add(1);
-        self.diagnostics.perf_update_counter.set(n);
-        if !n.is_multiple_of(REFRESH_EVERY) {
+        if !self.kernel.session.settings.ui.performance_hud {
+            if vp.get_perf_visible() {
+                vp.set_perf_visible(false);
+                vp.set_perf_gpu_text(Default::default());
+            }
             return;
+        }
+        if vp.get_perf_visible() {
+            self.diagnostics.perf_update_counter += 1;
+            if self.diagnostics.perf_update_counter < REFRESH_EVERY {
+                return;
+            }
         }
         let history = self.diagnostics.perf_history.borrow();
         if history.is_empty() {
             return;
         }
+        self.diagnostics.perf_update_counter = 0;
         let avg_ms = history.avg_ms();
         let low_1 = history.low_1pct_ms();
         let low_01 = history.low_0_1pct_ms();
@@ -69,6 +77,39 @@ impl App {
     }
 }
 
+#[test]
+fn performance_hud_follows_commands_on_the_next_frame() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = AppWindow::new().unwrap();
+    let vp = window.global::<ViewportState>();
+    let mut app = App::new();
+    app.diagnostics.perf_history.borrow_mut().push(8.0);
+
+    for (command, visible) in [
+        ("get performance_hud", false),
+        ("set performance_hud, 1", true),
+        ("get performance_hud", true),
+        ("set performance_hud, 0", false),
+        ("set performance_hud, 1", true),
+        ("unset performance_hud", false),
+    ] {
+        let output = app
+            .kernel
+            .execute_command(command, false, None, (800, 600))
+            .unwrap();
+        app.update_performance_hud(&vp, None);
+        assert_eq!(vp.get_perf_visible(), visible, "{command}");
+        if visible {
+            assert_eq!(vp.get_perf_avg_text(), "8.00 ms");
+        }
+        if command == "get performance_hud" {
+            let value = if visible { "on" } else { "off" };
+            let expected = format!("performance_hud (bool) = {value}");
+            assert!(output.messages.iter().any(|m| m.text.trim() == expected));
+        }
+    }
+}
+
 pub(super) fn format_mib(bytes: u64) -> String {
     format!("{:.2} MiB", bytes_to_mib(bytes))
 }
@@ -111,8 +152,7 @@ pub(super) fn memory_budget_fill(total_bytes: u64, budget_bytes: Option<u64>) ->
 
 /// Owns diagnostics state.
 pub(super) struct Diagnostics {
-    pub(super) perf_enabled: bool,
     pub(super) last_frame_instant: Cell<Option<Instant>>,
     pub(super) perf_history: RefCell<FrameStatsHistory>,
-    pub(super) perf_update_counter: Cell<u32>,
+    pub(super) perf_update_counter: u32,
 }

@@ -25,7 +25,7 @@ macro_rules! runtime_wire_version {
             concat!(env!("CARGO_PKG_VERSION"), "/wire-", stringify!($version));
     };
 }
-runtime_wire_version!(24);
+runtime_wire_version!(25);
 
 /// Largest string copied from plugin-owned memory.
 pub const MAX_ABI_STRING_LEN: usize = 64 * 1024;

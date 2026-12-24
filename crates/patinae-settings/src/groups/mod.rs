@@ -45,11 +45,54 @@ pub use stick::{StickOverrides, StickSettings};
 pub use surface::{SurfaceOverrides, SurfaceSettings};
 pub use ui::UiSettings;
 
-use crate::macros::{FieldDescriptor, SettingDescriptor};
+use crate::macros::{FieldDescriptor, SettingDescriptor, SettingsRecord};
+
+struct Named<'a, T>(&'a T, bool);
+
+impl<T: SettingsRecord> serde::Serialize for Named<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_record(serializer, self.1)
+    }
+}
+
+// Compose nested groups without assuming that Rust field names match command names.
+macro_rules! session_groups {
+    ($root:ty, { $( $group:ident : $ty:ty ),* }, { $( $plain:ident ),* }) => {
+        impl SettingsRecord for $root {
+            fn preserve_local(&mut self, current: &Self) {
+                $(self.$group.preserve_local(&current.$group);)*
+            }
+
+            fn local_fields(record: &str) -> &'static [&'static str] {
+                $(let fields = <$ty>::local_fields(record);
+                if !fields.is_empty() { return fields; })*
+                &[]
+            }
+
+            fn serialize_record<S: serde::Serializer>(&self, serializer: S, document: bool)
+                -> Result<S::Ok, S::Error>
+            {
+                use serde::ser::SerializeMap;
+                let len = [$(stringify!($group),)* $(stringify!($plain),)*].len();
+                let mut map = serializer.serialize_map(Some(len))?;
+                $(map.serialize_entry(stringify!($plain), &self.$plain)?;)*
+                $(map.serialize_entry(stringify!($group), &Named(&self.$group, document))?;)*
+                map.end()
+            }
+        }
+    };
+}
+
+session_groups!(ShadingSettings, {
+    common: CommonShadingSettings,
+    classic: ClassicShadingSettings,
+    skripkin: SkripkinShadingSettings,
+    full: FullShadingSettings
+}, { mode });
 
 macro_rules! define_settings_from_manifest {
     (
-        global { $( $(#[$global_meta:meta])* $global_field:ident : $global_ty:ty, )* }
+        global { $( $(#[serde(alias = $alias:literal)])? $global_field:ident : $global_ty:ty, )* }
         object { $( $object_field:ident : $object_ty:ty => $object_overrides_ty:ty, )* }
     ) => {
         /// Top-level settings container — holds all typed groups.
@@ -58,8 +101,22 @@ macro_rules! define_settings_from_manifest {
         /// groups also live here as the global defaults.
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
         pub struct Settings {
-            $( $(#[$global_meta])* #[serde(default)] pub $global_field: $global_ty, )*
+            $( $(#[serde(alias = $alias)])? #[serde(default)] pub $global_field: $global_ty, )*
             $( #[serde(default)] pub $object_field: $object_ty, )*
+        }
+
+        session_groups!(Settings, { $($global_field: $global_ty,)* $($object_field: $object_ty),* }, {});
+
+        impl Settings {
+            /// Historical group or field names accepted by the snapshot reader.
+            /// Resolve them before filling absent keys from the receiving viewer.
+            pub fn stored_aliases(group: Option<&str>) -> &'static [(&'static str, &'static str)] {
+                match group {
+                    None => &[$($(($alias, stringify!($global_field)),)?)*],
+                    $(Some(stringify!($global_field)) => <$global_ty>::ALIASES,)*
+                    _ => &[],
+                }
+            }
         }
 
         /// Build runtime descriptors from the root settings manifest and each
@@ -90,6 +147,31 @@ macro_rules! define_settings_from_manifest {
 }
 
 crate::__patinae_settings_root_manifest!(define_settings_from_manifest);
+
+impl Settings {
+    /// Retain the receiving viewer's preferences when loading a file.
+    pub fn preserve_viewer_settings(&mut self, current: &Self) {
+        self.preserve_local(current);
+    }
+
+    /// Known local fields to ignore in older scene documents.
+    pub fn viewer_fields(record: &str) -> &'static [&'static str] {
+        Self::local_fields(record)
+    }
+
+    /// Borrow only the settings that belong in a scene document.
+    pub fn session_fields(&self) -> impl serde::Serialize + '_ {
+        Named(self, true)
+    }
+
+    /// Serialize every group as a named map, including viewer preferences.
+    ///
+    /// # Errors
+    /// Returns the serializer's error if a field cannot be written.
+    pub fn serialize_named<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_record(serializer, false)
+    }
+}
 
 fn append_global_group<G: 'static>(
     out: &mut Vec<SettingDescriptor>,

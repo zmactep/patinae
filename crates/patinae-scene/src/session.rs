@@ -185,6 +185,27 @@ struct SessionProxy {
 
 impl Serialize for Session {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields(serializer, &self.settings)
+    }
+}
+
+impl Session {
+    /// Serialize a scene document without the viewer's local preferences.
+    ///
+    /// # Errors
+    /// Returns the serializer's error if a field cannot be written.
+    pub fn serialize_document<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        self.serialize_fields(serializer, &self.settings.session_fields())
+    }
+
+    fn serialize_fields<S: serde::Serializer>(
+        &self,
+        serializer: S,
+        settings: &impl Serialize,
+    ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let has_dynamic_settings = !self.registry.dynamic_settings.is_empty();
         let mut s =
@@ -195,7 +216,7 @@ impl Serialize for Session {
         s.serialize_field("scenes", &self.scenes)?;
         s.serialize_field("views", &self.views)?;
         s.serialize_field("movie", &self.movie)?;
-        s.serialize_field("settings", &self.settings)?;
+        s.serialize_field("settings", settings)?;
         s.serialize_field("named_palette", &self.named_palette)?;
         s.serialize_field("palette", &self.palette)?;
         s.serialize_field("clear_color", &self.clear_color)?;

@@ -527,6 +527,22 @@ pub trait Merge: Clone {
 // Core macro: define_settings_group!
 // =============================================================================
 
+/// Named records are shared by document writers and runtime messages, even
+/// when the surrounding serializer normally emits positional structs.
+#[doc(hidden)]
+pub trait SettingsRecord {
+    const ALIASES: &'static [(&'static str, &'static str)] = &[];
+    fn serialize_record<S: serde::Serializer>(
+        &self,
+        serializer: S,
+        document: bool,
+    ) -> Result<S::Ok, S::Error>;
+    fn preserve_local(&mut self, _current: &Self) {}
+    fn local_fields(_record: &str) -> &'static [&'static str] {
+        &[]
+    }
+}
+
 /// Define a typed settings group.
 ///
 /// # Forms
@@ -545,6 +561,8 @@ pub trait Merge: Clone {
 /// ```
 ///
 /// **`group_global` — global-only** (generates struct only, no Overrides):
+/// Use `session = false` for viewer preferences that stay local when opening
+/// a document. They still participate in ordinary snapshots and explicit resets.
 /// ```ignore
 /// define_settings_group! {
 ///     group_global RayTraceSettings {
@@ -605,6 +623,8 @@ macro_rules! define_settings_group {
             )*
         }
 
+        $crate::define_settings_group!(@record $Name { $($field,)* $($($global_field,)*)? });
+
         impl $crate::macros::Merge for $Name {
             type Overrides = $Overrides;
 
@@ -651,11 +671,13 @@ macro_rules! define_settings_group {
     // =========================================================================
     (
         $(#[$meta:meta])*
-        group_global $Name:ident {
+        group_global $Name:ident $(as $reader:literal)? {
             $(
                 $(#[$field_meta:meta])*
                 $field:ident : $ty:ty = $default:expr,
                     name = $sname:expr
+                    $(, stored_alias = $alias:literal)?
+                    $(, session = $session:tt)?
                     $(, min = $min:expr, max = $max:expr)?
                     $(, hints = $hints_ty:ty)?
                     $(, side_effects = [$($se:ident),* $(,)?])?
@@ -666,9 +688,11 @@ macro_rules! define_settings_group {
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
         $(#[$meta])*
         #[serde(default)]
+        $(#[serde(rename(deserialize = $reader))])?
         pub struct $Name {
             $(
                 $(#[$field_meta])*
+                $(#[serde(alias = $alias)])?
                 pub $field: $ty,
             )*
         }
@@ -680,6 +704,10 @@ macro_rules! define_settings_group {
                 }
             }
         }
+
+        $crate::define_settings_group!(@record $Name $(as $reader)? {
+            $($field $(as $alias)? $(= $session)?,)*
+        });
 
         impl $Name {
             /// Return descriptor entries for all fields in this group.
@@ -702,6 +730,40 @@ macro_rules! define_settings_group {
             }
         }
     };
+
+    (@record $Name:ident $(as $reader:literal)? { $($field:ident $(as $alias:literal)? $(= $session:tt)?,)* }) => {
+        impl $crate::macros::SettingsRecord for $Name {
+            const ALIASES: &'static [(&'static str, &'static str)] =
+                &[$($(($alias, stringify!($field)),)?)*];
+
+            fn local_fields(record: &str) -> &'static [&'static str] {
+                if record == stringify!($Name) $(|| record == $reader)? {
+                    &[$($($crate::define_settings_group!(@local $session $field),)?)*]
+                } else {
+                    &[]
+                }
+            }
+
+            fn preserve_local(&mut self, _current: &Self) {
+                $($(if !$session { self.$field.clone_from(&_current.$field); })?)*
+            }
+
+            fn serialize_record<S: serde::Serializer>(&self, serializer: S, document: bool)
+                -> Result<S::Ok, S::Error>
+            {
+                use serde::ser::SerializeMap;
+                let local = if document { Self::local_fields(stringify!($Name)) } else { &[] };
+                let len = [$(stringify!($field)),*].len() - local.len();
+                let mut map = serializer.serialize_map(Some(len))?;
+                $(if !local.contains(&stringify!($field)) {
+                    map.serialize_entry(stringify!($field), &self.$field)?;
+                })*
+                map.end()
+            }
+        }
+    };
+    (@local false $field:ident) => { stringify!($field) };
+    (@local $other:tt $field:ident) => { compile_error!("use session = false for local preferences or omit the marker") };
 
     // =========================================================================
     // Internal helpers

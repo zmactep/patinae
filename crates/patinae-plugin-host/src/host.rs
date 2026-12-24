@@ -519,6 +519,7 @@ pub(crate) mod tests {
             output: Vec::new(),
             actions: Vec::new(),
             session: wire::encode_session(&replacement).unwrap(),
+            session_replaced: false,
             viewport_image: None,
             viewport_image_changed: false,
         };
@@ -582,6 +583,7 @@ pub(crate) mod tests {
             output: Vec::new(),
             actions: Vec::new(),
             session: wire::encode_session(&Session::new()).unwrap(),
+            session_replaced: false,
             viewport_image: None,
             viewport_image_changed: false,
         };
@@ -619,6 +621,7 @@ pub(crate) mod tests {
             output: Vec::new(),
             actions: Vec::new(),
             session: wire::encode_session(&Session::new()).unwrap(),
+            session_replaced: false,
             viewport_image: None,
             viewport_image_changed: true,
         };
@@ -1089,6 +1092,7 @@ pub(crate) mod tests {
             output: vec![OutputMessage::info("fixture command executed")],
             actions: Vec::new(),
             session: input.session,
+            session_replaced: false,
             viewport_image: input.viewport_image,
             viewport_image_changed: false,
         };

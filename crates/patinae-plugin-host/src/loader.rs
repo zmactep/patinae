@@ -5947,7 +5947,16 @@ pub(crate) fn apply_command_output<V: ViewerLike + ?Sized>(
         && output.result.is_ok()
         && !output.session.is_empty()
     {
-        let mut session = wire::decode_session(&output.session).map_err(CmdError::execution)?;
+        let mut session = if output.session_replaced {
+            wire::decode_session(&output.session)
+        } else {
+            wire::decode_session_edit(
+                &output.session,
+                ctx.viewer.session(),
+                &output.setting_objects,
+            )
+        }
+        .map_err(CmdError::execution)?;
         preserve_other_setting_owners(
             ctx.viewer.session(),
             &mut session,
@@ -5966,6 +5975,93 @@ pub(crate) fn apply_command_output<V: ViewerLike + ?Sized>(
         apply_command_action(ctx, action);
     }
     output.result.map_err(CmdError::execution)
+}
+
+#[test]
+fn older_command_snapshot_preserves_only_missing_settings_on_edit() {
+    use patinae_scene::{MoleculeObject, SessionAdapter};
+
+    let mut host = Session::new();
+    host.settings.ui.transparent_panels = true;
+    host.settings.ui.selection_width = 4.0;
+    host.settings.shading.classic.ambient = 0.6;
+    let mut molecule = MoleculeObject::new(ObjectMolecule::new("before"));
+    let overrides = molecule.get_or_create_overrides();
+    overrides.cartoon.power = Some(3.0);
+    overrides.cartoon.power_b = Some(1.0);
+    host.registry.add(molecule);
+
+    // Simulate an SDK that predates two global fields and one override.
+    let mut edit = Session::new();
+    let mut renamed = MoleculeObject::new(ObjectMolecule::new("after"));
+    renamed.get_or_create_overrides().cartoon.sampling = Some(5);
+    edit.registry.add(renamed);
+    let mut tree = serde_json::to_value(&edit).unwrap();
+    let fields = &mut tree["settings"];
+    fields.as_object_mut().unwrap().remove("raster");
+    fields["fxaa"] = serde_json::json!({"enabled": true});
+    fields["ui"]
+        .as_object_mut()
+        .unwrap()
+        .remove("selection_width");
+    fields["shading"]["classic"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ambient");
+    fields["cartoon"].as_object_mut().unwrap().remove("power");
+    let cartoon = &mut tree["registry"]["molecules"][0][1]["overrides"]["cartoon"];
+    cartoon.as_object_mut().unwrap().remove("power");
+    for (session_replaced, clear_overrides) in [(false, false), (false, true), (true, true)] {
+        if clear_overrides {
+            tree["registry"]["molecules"][0][1]["overrides"] = serde_json::Value::Null;
+        }
+        let output = WireCommandOutput {
+            session_replaced,
+            setting_objects: [("before".to_owned(), "after".to_owned())].into(),
+            task_requests: Vec::new(),
+            wire_version: RUNTIME_WIRE_VERSION,
+            result: Ok(()),
+            output: Vec::new(),
+            actions: Vec::new(),
+            session: rmp_serde::to_vec_named(&tree).unwrap(),
+            viewport_image: None,
+            viewport_image_changed: false,
+        };
+        let mut viewer = SessionAdapter {
+            session: &mut host,
+            render_context: None,
+            default_size: (64, 64),
+            needs_redraw: &mut false,
+        };
+        apply_command_output(
+            &mut CommandContext::new(&mut viewer),
+            output,
+            CommandRuntimeRequirements::FULL_SESSION,
+            "fixture",
+        )
+        .unwrap();
+        assert!(!host.settings.ui.transparent_panels);
+        assert_eq!(
+            host.settings.raster.antialias,
+            patinae_settings::RasterAntialias::Fxaa
+        );
+        let overrides = host.registry.get("after").unwrap().overrides();
+        if session_replaced {
+            assert_eq!(
+                host.settings.ui.selection_width,
+                edit.settings.ui.selection_width
+            );
+            assert!(overrides.is_none());
+        } else {
+            let overrides = overrides.unwrap();
+            assert_eq!(overrides.cartoon.sampling, (!clear_overrides).then_some(5));
+            assert_eq!(overrides.cartoon.power_b, None);
+            assert_eq!(host.settings.ui.selection_width, 4.0);
+            assert_eq!(host.settings.shading.classic.ambient, 0.6);
+            assert_eq!(overrides.cartoon.power, Some(3.0));
+            host.registry.rename("after", "before").unwrap();
+        }
+    }
 }
 
 /// Detached commands can replace their own settings. Keep the host's values for
@@ -6968,6 +7064,7 @@ mod loader_tests {
                         output: vec![patinae_cmd::OutputMessage::info("diagnostic")],
                         actions: Vec::new(),
                         session,
+                        session_replaced: false,
                         viewport_image: None,
                         viewport_image_changed: false,
                     };

@@ -121,10 +121,6 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let perf_enabled = std::env::var("PATINAE_PERF")
-            .ok()
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false);
         let kernel = patinae_native::native_kernel();
         let plugins = PluginHost::new();
         let command_names_cache = kernel
@@ -174,10 +170,9 @@ impl App {
                 last_plugin_sync_key: None,
             },
             diagnostics: diagnostics::Diagnostics {
-                perf_enabled,
                 last_frame_instant: Cell::new(None),
                 perf_history: RefCell::new(FrameStatsHistory::with_default_capacity()),
-                perf_update_counter: Cell::new(0),
+                perf_update_counter: 0,
             },
             file_actions: files::FileActions {
                 recent_files: RecentFilesBridge::new(

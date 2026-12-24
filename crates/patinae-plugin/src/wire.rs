@@ -155,7 +155,8 @@ pub struct WirePollSharedInput {
     pub camera: Camera,
     /// Current movie state.
     pub movie: MovieStateSnapshot,
-    /// Current global settings.
+    /// Current global settings, keyed by group and field name.
+    #[serde(serialize_with = "patinae_settings::Settings::serialize_named")]
     pub settings: patinae_settings::Settings,
     /// Current background color.
     pub clear_color: [f32; 3],
@@ -921,6 +922,8 @@ pub struct WireCommandOutput {
     /// Applied only for successful commands requesting a full session. Encoding an
     /// empty `Session` still requests replacement; an empty byte vector does not.
     pub session: Vec<u8>,
+    /// Whether the command explicitly replaced the whole session.
+    pub session_replaced: bool,
     /// Viewport image set by the plugin, if any.
     pub viewport_image: Option<ViewportImage>,
     /// Whether `viewport_image` should be applied to the host CPU viewport slot.
@@ -1217,11 +1220,32 @@ pub fn decode_session(bytes: &[u8]) -> Result<Session, String> {
     patinae_session::prs::decode_session_snapshot(bytes).map_err(|error| error.to_string())
 }
 
+/// Decode a command's session edit, retaining settings absent from its schema.
+///
+/// # Errors
+/// Returns an error if the payload exceeds the wire limit or is malformed.
+pub fn decode_session_edit(
+    bytes: &[u8],
+    current: &Session,
+    surviving_objects: &std::collections::BTreeMap<String, String>,
+) -> Result<Session, String> {
+    if bytes.len() > MAX_WIRE_PAYLOAD_LEN {
+        return Err("wire payload exceeds ABI limit".into());
+    }
+    patinae_session::prs::decode_session_edit(bytes, current, surviving_objects)
+        .map_err(|error| error.to_string())
+}
+
 /// Build a dynamic setting registry from wire entries.
+///
+/// The peer may use another settings revision. A legacy alias is skipped when
+/// its target is unknown here, or when its old name is still a built-in
+/// setting here. Other registration conflicts remain errors.
 ///
 /// # Errors
 ///
-/// Returns a string if a descriptor collides with an existing setting.
+/// Returns a string if a descriptor collides with an existing setting, or a
+/// legacy alias for a known target conflicts with another registration.
 pub fn dynamic_registry_from_wire(
     snapshot: &WireDynamicSettings,
 ) -> Result<DynamicSettingRegistry, String> {
@@ -1230,10 +1254,107 @@ pub fn dynamic_registry_from_wire(
         let descriptor: DynamicSettingDescriptor = entry.descriptor.clone().into();
         registry.register(&entry.owner, descriptor)?;
     }
+    let builtin = |name: &str| patinae_settings::registry::lookup_by_name(name).is_some();
     for (legacy, canonical) in &snapshot.legacy_aliases {
+        let target_known = builtin(canonical) || registry.lookup(canonical).is_some();
+        if !target_known || builtin(legacy) {
+            continue;
+        }
         registry.register_legacy_alias(legacy, canonical)?;
     }
     Ok(registry)
+}
+
+#[test]
+fn imported_aliases_skip_builtins_from_another_settings_revision() {
+    let aliases = |pairs: &[(&str, &str)]| WireDynamicSettings {
+        entries: Vec::new(),
+        legacy_aliases: pairs
+            .iter()
+            .map(|(legacy, canonical)| ((*legacy).to_owned(), (*canonical).to_owned()))
+            .collect(),
+    };
+    let restored = dynamic_registry_from_wire(&aliases(&[
+        ("old_ambient", "ambient"),
+        ("retired_name", "setting_added_by_a_newer_host"),
+        ("orthoscopic", "setting_that_replaced_a_builtin"),
+        ("ambient", "mouse_wheel_scale"),
+    ]))
+    .unwrap();
+    assert_eq!(restored.legacy_aliases().len(), 1);
+    assert_eq!(restored.legacy_aliases()["old_ambient"], "ambient");
+
+    assert!(dynamic_registry_from_wire(&aliases(&[("", "ambient")])).is_err());
+    assert!(
+        dynamic_registry_from_wire(&aliases(&[("first", "ambient"), ("second", "ambient")]))
+            .is_err()
+    );
+}
+
+#[test]
+fn poll_settings_are_named_inside_the_positional_message() {
+    let mut settings = patinae_settings::Settings::default();
+    settings.ui.theme = patinae_settings::ThemeMode::Light;
+    settings.ui.performance_hud = true;
+    settings.behavior.max_recent_picks = 3;
+    let input = WirePollSharedInput {
+        wire_version: RUNTIME_WIRE_VERSION,
+        dynamic_values: DynamicSettingValues::default(),
+        scene_generation: 7,
+        object_names: vec!["obj".into()],
+        selection_names: Vec::new(),
+        pick_paths: Vec::new(),
+        camera: Camera::default(),
+        movie: MovieStateSnapshot {
+            frame_count: 1,
+            current_frame: 0,
+            is_playing: false,
+            rock_enabled: false,
+        },
+        settings,
+        clear_color: [0.25, 0.5, 0.75],
+        viewport_image: None,
+        command_names: vec!["get".into()],
+        setting_names: vec!["theme".into()],
+        dynamic_settings: WireDynamicSettings::from_registry(None),
+    };
+    let bytes = encode(&input).unwrap();
+    // The full map must match the ordinary named snapshot, including nested groups.
+    let named = rmp_serde::to_vec_named(&input.settings).unwrap();
+    assert!(bytes.windows(named.len()).any(|window| window == named));
+    let decoded: WirePollSharedInput = decode(&bytes).unwrap();
+    assert_eq!(decoded.clear_color, input.clear_color);
+    assert!(decoded.settings.ui.performance_hud);
+    assert_eq!(decoded.settings.behavior.max_recent_picks, 3);
+
+    #[derive(Deserialize)]
+    struct OlderUi {
+        theme: String,
+    }
+    #[derive(Deserialize)]
+    struct OlderPeer {
+        ui: OlderUi,
+    }
+    assert_eq!(decode::<OlderPeer>(&named).unwrap().ui.theme, "Light");
+
+    // Another SDK has an extra setting before theme and lacks performance_hud.
+    #[derive(Serialize)]
+    struct OtherUi {
+        extra: bool,
+        theme: &'static str,
+    }
+    let peer = std::collections::BTreeMap::from([(
+        "ui",
+        OtherUi {
+            extra: true,
+            theme: "Dark",
+        },
+    )]);
+    let other = rmp_serde::to_vec_named(&peer).unwrap();
+    let settings = decode::<patinae_settings::Settings>(&other).unwrap();
+    assert_eq!(settings.ui.theme, patinae_settings::ThemeMode::Dark);
+    assert!(!settings.ui.performance_hud);
+    assert_eq!(settings.ui.mouse_wheel_scale, 0.5);
 }
 
 #[test]
@@ -1371,7 +1492,7 @@ mod tests {
             decoded.recent_atoms.paths().collect::<Vec<_>>(),
             paths.iter().map(String::as_str).collect::<Vec<_>>()
         );
-        assert_eq!(RUNTIME_WIRE_VERSION, 24);
+        assert_eq!(RUNTIME_WIRE_VERSION, 25);
     }
 
     #[test]

@@ -30,7 +30,7 @@ impl App {
         // invocations. Captures Slint idle + present wait + GPU stall —
         // the wall-clock signal a user actually perceives. Fed
         // unconditionally into `perf_history` so the HUD has data the
-        // moment `PATINAE_PERF=1` is toggled.
+        // moment the overlay is enabled.
         let now = Instant::now();
         if let Some(prev) = self.diagnostics.last_frame_instant.get() {
             let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
@@ -162,7 +162,7 @@ impl App {
         }
 
         // Drain GPU stats once per frame; both PATINAE_TIMING (log) and
-        // PATINAE_PERF (HUD) consume the same snapshot.
+        // the performance HUD consume the same snapshot.
         let gpu_stats = self
             .rendering
             .renderer
@@ -232,9 +232,7 @@ impl App {
             }
         }
 
-        if self.diagnostics.perf_enabled {
-            self.update_perf_hud(&vp, gpu_stats.as_ref());
-        }
+        self.update_performance_hud(&vp, gpu_stats.as_ref());
 
         self.capture_pending_recent_thumbnail(app);
     }

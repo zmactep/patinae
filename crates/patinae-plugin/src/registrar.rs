@@ -954,6 +954,7 @@ unsafe extern "C" fn plugin_command_execute(
                 .map(|(original, current)| (original.to_owned(), current.to_owned()))
                 .collect()
         };
+        let session_replaced = !session.is_empty() && viewer.session_replaced;
         let output = WireCommandOutput {
             setting_objects,
             task_requests,
@@ -962,6 +963,7 @@ unsafe extern "C" fn plugin_command_execute(
             output,
             actions,
             session,
+            session_replaced,
             viewport_image: viewer.viewport_image_ref().cloned(),
             viewport_image_changed: viewer.viewport_image_changed,
         };
@@ -1960,6 +1962,7 @@ struct RuntimeViewer {
     session: patinae_scene::Session,
     // Mutable access conservatively requests writeback, even if the value is unchanged.
     session_write_requested: bool,
+    session_replaced: bool,
     viewport_size: (u32, u32),
     displayed_geometry: Option<crate::wire::WireDisplayedGeometry>,
     displayed_geometry_spool: Option<crate::wire::WireDisplayedGeometrySpool>,
@@ -1983,6 +1986,7 @@ impl RuntimeViewer {
         Ok(Self {
             session: wire::decode_session(bytes)?,
             session_write_requested: false,
+            session_replaced: false,
             viewport_size: (width, height),
             displayed_geometry,
             displayed_geometry_spool,
@@ -2033,6 +2037,7 @@ impl ViewerLike for RuntimeViewer {
 
     fn replace_session(&mut self, session: patinae_scene::Session) {
         self.session_write_requested = true;
+        self.session_replaced = true;
         self.session = session;
         self.redraw_requested = true;
         self.viewport_image_changed = true;
@@ -2475,6 +2480,7 @@ impl RuntimeShared {
             viewer: RuntimeViewer {
                 session,
                 session_write_requested: false,
+                session_replaced: false,
                 viewport_size: (0, 0),
                 displayed_geometry: None,
                 displayed_geometry_spool: None,
@@ -2732,4 +2738,19 @@ mod tests {
         assert!(viewer.viewport_image_ref().is_none());
         assert!(!viewer.session_write_requested);
     }
+}
+
+#[test]
+fn runtime_viewer_tracks_explicit_session_replacement_separately() {
+    let bytes = wire::encode_session(&patinae_scene::Session::new()).unwrap();
+    let mut viewer = RuntimeViewer::from_session_bytes(&bytes, 64, 64, None, None, None).unwrap();
+    assert!(!viewer.session_replaced);
+
+    viewer.settings_mut().ui.transparent_panels = true;
+    assert!(viewer.session_write_requested);
+    assert!(!viewer.session_replaced);
+
+    viewer.replace_session(patinae_scene::Session::new());
+    assert!(viewer.session_write_requested);
+    assert!(viewer.session_replaced);
 }
