@@ -583,7 +583,7 @@ pub(super) fn render_input<'a>(
             reps: &[],
         },
         atom_markers: &[],
-        recent_atom_markers: None,
+        copy_markers: None,
         marker_updates: &[],
         has_markers: false,
         lod: SceneLod::Auto,

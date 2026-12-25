@@ -1601,7 +1601,14 @@ mod tests {
     #[test]
     fn reinitialize_objects_clears_named_selections() {
         let mut kernel = AppKernel::new();
-        kernel.session.selections.define("sele", "all");
+        let mut molecule = patinae_mol::ObjectMolecule::new("mol");
+        molecule.add_atom(patinae_mol::Atom::new("CA", patinae_mol::Element::Carbon));
+        kernel
+            .session
+            .registry
+            .add(patinae_scene::MoleculeObject::with_name(molecule, "mol"));
+        kernel.session.store_selection("sele", "all", None).unwrap();
+        assert!(kernel.session.selections.contains("sele"));
 
         kernel
             .execute_command("reinitialize objects", true, None, (800, 600))

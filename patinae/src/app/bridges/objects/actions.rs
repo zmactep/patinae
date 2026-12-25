@@ -276,7 +276,7 @@ pub(super) fn set_active_reps_for_selection(
 
     let mut summary = RepSummary::new();
 
-    for (obj_name, sel_result) in &entry.cached_results {
+    for (obj_name, sel_result) in entry.projections() {
         let Some(mol_obj) = registry.get_molecule(obj_name) else {
             continue;
         };
@@ -336,10 +336,10 @@ pub(super) fn set_active_reps_for_multi(
         }
     }
 
-    // Selections → cached results
+    // Selections → fixed source atoms
     for sel_name in &objects.named_selection.selected_selections {
         if let Some(entry) = kernel.session.selections.get(sel_name) {
-            for (obj_name, sel_result) in &entry.cached_results {
+            for (obj_name, sel_result) in entry.projections() {
                 if let Some(mol_obj) = kernel.session.registry.get_molecule(obj_name) {
                     for (i, atom) in mol_obj.molecule().atoms().enumerate() {
                         if !sel_result.contains_index(i) {

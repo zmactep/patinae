@@ -189,8 +189,7 @@ impl ObjectsBridge {
 
             let atom_count = if let Some(entry) = entry {
                 entry
-                    .cached_results
-                    .iter()
+                    .projections()
                     .filter_map(|(obj_name, result)| {
                         let mol = kernel.session.registry.get_molecule(obj_name)?;
                         (result.atom_count() == mol.molecule().atom_count()).then(|| result.count())

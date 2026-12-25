@@ -318,23 +318,13 @@ pub trait ViewerLike {
         self.selections().get_expression(name)
     }
 
-    /// Define (store) a named selection expression.
-    /// Cache will be lazily populated on the next render.
+    /// Freeze a named selection against the current scene; an empty result
+    /// removes the name.
     fn define_selection(&mut self, name: &str, selection: &str) {
-        self.selections_mut().define(name, selection);
-        self.request_redraw();
-    }
-
-    /// Define a named selection with pre-computed evaluation results.
-    fn define_selection_with_results(
-        &mut self,
-        name: &str,
-        selection: &str,
-        results: Vec<(String, SelectionResult)>,
-    ) {
-        self.selections_mut()
-            .define_with_results(name, selection, results);
-        self.request_redraw();
+        match self.session_mut().store_selection(name, selection, None) {
+            Ok(_) => self.request_redraw(),
+            Err(error) => log::warn!("Cannot define selection '{name}': {error}"),
+        }
     }
 
     /// Remove a named selection, returns true if it existed
@@ -373,8 +363,7 @@ pub trait ViewerLike {
 
     /// Set the indicated selection (shows pink indicators in the 3D view)
     fn indicate_selection(&mut self, selection: &str) {
-        self.selections_mut().indicate(selection);
-        self.request_redraw();
+        self.define_selection("indicate", selection);
     }
 
     /// Clear the indicated selection (hides all selection indicators)

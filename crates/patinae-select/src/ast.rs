@@ -430,109 +430,49 @@ impl SelectionExpr {
 
     /// Returns whether evaluation needs semantic atom-label text.
     pub fn uses_atom_labels(&self) -> bool {
-        match self {
-            SelectionExpr::Label(_) => true,
-            SelectionExpr::And(left, right)
-            | SelectionExpr::Or(left, right)
-            | SelectionExpr::Like(left, right)
-            | SelectionExpr::In(left, right)
-            | SelectionExpr::Within(_, left, right)
-            | SelectionExpr::Beyond(_, left, right)
-            | SelectionExpr::NearTo(_, left, right) => {
-                left.uses_atom_labels() || right.uses_atom_labels()
-            }
-            SelectionExpr::Not(inner)
-            | SelectionExpr::ByRes(inner)
-            | SelectionExpr::ByChain(inner)
-            | SelectionExpr::ByObject(inner)
-            | SelectionExpr::ByMolecule(inner)
-            | SelectionExpr::BySegment(inner)
-            | SelectionExpr::ByFragment(inner)
-            | SelectionExpr::ByCAlpha(inner)
-            | SelectionExpr::ByRing(inner)
-            | SelectionExpr::ByCell(inner)
-            | SelectionExpr::Neighbor(inner)
-            | SelectionExpr::BoundTo(inner)
-            | SelectionExpr::First(inner)
-            | SelectionExpr::Last(inner)
-            | SelectionExpr::Around(_, inner)
-            | SelectionExpr::Expand(_, inner)
-            | SelectionExpr::Extend(_, inner)
-            | SelectionExpr::Gap(_, inner) => inner.uses_atom_labels(),
-            _ => false,
-        }
+        matches!(self, SelectionExpr::Label(_)) || self.children().any(Self::uses_atom_labels)
     }
 
-    /// Returns whether this expression directly contains an assembly copy predicate.
-    pub fn uses_instances(&self) -> bool {
-        match self {
-            SelectionExpr::Instance(_) => true,
-            SelectionExpr::And(left, right)
-            | SelectionExpr::Or(left, right)
-            | SelectionExpr::Like(left, right)
-            | SelectionExpr::In(left, right)
-            | SelectionExpr::Within(_, left, right)
-            | SelectionExpr::Beyond(_, left, right)
-            | SelectionExpr::NearTo(_, left, right) => {
-                left.uses_instances() || right.uses_instances()
-            }
-            SelectionExpr::Not(inner)
-            | SelectionExpr::ByRes(inner)
-            | SelectionExpr::ByChain(inner)
-            | SelectionExpr::ByObject(inner)
-            | SelectionExpr::ByMolecule(inner)
-            | SelectionExpr::BySegment(inner)
-            | SelectionExpr::ByFragment(inner)
-            | SelectionExpr::ByCAlpha(inner)
-            | SelectionExpr::ByRing(inner)
-            | SelectionExpr::ByCell(inner)
-            | SelectionExpr::Neighbor(inner)
-            | SelectionExpr::BoundTo(inner)
-            | SelectionExpr::First(inner)
-            | SelectionExpr::Last(inner)
-            | SelectionExpr::Around(_, inner)
-            | SelectionExpr::Expand(_, inner)
-            | SelectionExpr::Extend(_, inner)
-            | SelectionExpr::Gap(_, inner) => inner.uses_instances(),
-            _ => false,
-        }
+    /// Direct subexpressions, left operand first.
+    pub(crate) fn children(&self) -> impl Iterator<Item = &SelectionExpr> {
+        use SelectionExpr as E;
+        let (left, right): (Option<&SelectionExpr>, Option<&SelectionExpr>) = match self {
+            E::And(left, right)
+            | E::Or(left, right)
+            | E::Like(left, right)
+            | E::In(left, right)
+            | E::Within(_, left, right)
+            | E::Beyond(_, left, right)
+            | E::NearTo(_, left, right) => (Some(left), Some(right)),
+            E::Not(inner)
+            | E::ByRes(inner)
+            | E::ByChain(inner)
+            | E::ByObject(inner)
+            | E::ByMolecule(inner)
+            | E::BySegment(inner)
+            | E::ByFragment(inner)
+            | E::ByCAlpha(inner)
+            | E::ByRing(inner)
+            | E::ByCell(inner)
+            | E::Neighbor(inner)
+            | E::BoundTo(inner)
+            | E::First(inner)
+            | E::Last(inner)
+            | E::Around(_, inner)
+            | E::Expand(_, inner)
+            | E::Extend(_, inner)
+            | E::Gap(_, inner) => (Some(inner), None),
+            _ => (None, None),
+        };
+        left.into_iter().chain(right)
     }
 
     fn collect_selection_refs<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            SelectionExpr::Selection(name) => out.push(name),
-            SelectionExpr::And(l, r)
-            | SelectionExpr::Or(l, r)
-            | SelectionExpr::Like(l, r)
-            | SelectionExpr::In(l, r)
-            | SelectionExpr::Within(_, l, r)
-            | SelectionExpr::Beyond(_, l, r)
-            | SelectionExpr::NearTo(_, l, r) => {
-                l.collect_selection_refs(out);
-                r.collect_selection_refs(out);
-            }
-            SelectionExpr::Not(inner)
-            | SelectionExpr::ByRes(inner)
-            | SelectionExpr::ByChain(inner)
-            | SelectionExpr::ByObject(inner)
-            | SelectionExpr::ByMolecule(inner)
-            | SelectionExpr::BySegment(inner)
-            | SelectionExpr::ByFragment(inner)
-            | SelectionExpr::ByCAlpha(inner)
-            | SelectionExpr::ByRing(inner)
-            | SelectionExpr::ByCell(inner)
-            | SelectionExpr::Neighbor(inner)
-            | SelectionExpr::BoundTo(inner)
-            | SelectionExpr::First(inner)
-            | SelectionExpr::Last(inner)
-            | SelectionExpr::Around(_, inner)
-            | SelectionExpr::Expand(_, inner)
-            | SelectionExpr::Extend(_, inner)
-            | SelectionExpr::Gap(_, inner) => {
-                inner.collect_selection_refs(out);
-            }
-            // All other variants (keywords, properties, etc.) have no sub-expressions
-            _ => {}
+        if let SelectionExpr::Selection(name) = self {
+            out.push(name);
+        }
+        for child in self.children() {
+            child.collect_selection_refs(out);
         }
     }
 

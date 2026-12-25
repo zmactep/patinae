@@ -553,24 +553,22 @@ mod tests {
     fn selection_geometry_resolves_named_boolean_expressions_before_source_projection() {
         let mut session = session_with_transformed_subset_copies();
         let expression = "(instance 1 and name O) or (instance 2 and name N)";
-        // The cached mask has lost copy identity. Geometry and Boolean algebra
-        // must resolve the expression per copy instead of reusing this union.
-        session.selections.define_with_results(
-            "chosen",
-            expression,
-            vec![(
-                "obj".to_string(),
-                SelectionResult::from_indices(3, [AtomIndex(1), AtomIndex(2)].into_iter()),
-            )],
-        );
-        session.selections.define("second", "chosen and instance 2");
         let mut needs_redraw = false;
-        let adapter = SessionAdapter {
+        let mut adapter = SessionAdapter {
             session: &mut session,
             render_context: None,
             default_size: (800, 600),
             needs_redraw: &mut needs_redraw,
         };
+        // Store through the real command. Its source union [1, 2] would select
+        // an extra atom in copy 2 if used in place of the physical rows.
+        let mut commands = crate::CommandExecutor::new();
+        commands
+            .do_(&mut adapter, &format!("select chosen, {expression}"))
+            .unwrap();
+        commands
+            .do_(&mut adapter, "select second, chosen and instance 2")
+            .unwrap();
         assert_selection_geometry(
             &adapter,
             expression,

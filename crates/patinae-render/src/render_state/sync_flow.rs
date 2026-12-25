@@ -275,7 +275,21 @@ impl RenderState {
         self.flush_scene_store(scene_store_compaction, &mut timings, &mut now_ms)?;
 
         let t0 = sync_now(&mut now_ms);
-        self.sync_atom_markers(input, &effective_dirty_by_object);
+        let selection_changed = object_offsets_changed
+            || self.screen.atom_markers_rebuild_all
+            || marker_dirty
+                && effective_dirty_by_object
+                    .values()
+                    .any(|flags| flags.intersects(DirtyFlags::TOPOLOGY | DirtyFlags::SELECTION));
+        if selection_changed {
+            if let Some(marking) = &mut self.screen.marking {
+                if marking.sync_copy_selections(&self.ctx, input.objects)? {
+                    self.screen.marking_bindings_dirty = true;
+                    self.screen.marking_offsets_dirty = true;
+                }
+            }
+        }
+        self.sync_atom_markers(input, &effective_dirty_by_object)?;
         self.refresh_marking_resources();
         timings.marking_resources_ms = sync_elapsed(&mut now_ms, t0);
 
@@ -1385,7 +1399,7 @@ pub(super) fn instance_test_object<'a>(
             reps: &[],
         },
         atom_markers: &[],
-        recent_atom_markers: None,
+        copy_markers: None,
         marker_updates: &[],
         has_markers: false,
         lod: SceneLod::Auto,
@@ -1676,21 +1690,64 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
         let frame = renderer
             .uniforms
             .with_test_camera(100.0, 10.0, false, (0.0, 1000.0));
-        for x_shift in [0.0, 1.0] {
+        for (selection, x_shift) in [(false, 0.0), (false, 1.0), (true, 0.0), (true, 1.0)] {
+            let mut molecule = molecule.clone();
+            if selection && !matches!(memory.profile, crate::RenderMemoryProfile::Lite) {
+                molecule
+                    .get_atom_mut(AtomIndex(0))
+                    .unwrap()
+                    .repr
+                    .visible_reps = RepMask::SPHERES;
+            }
+
             let mut capture = |frame: &FrameUniforms, recent: &[RecentAtomMarker], dirty| {
+                let ranges: Vec<_> = recent
+                    .iter()
+                    .map(|marker| crate::CopyAtomRange {
+                        copy: marker.instance.unwrap(),
+                        start: 0,
+                        end: 1,
+                    })
+                    .collect();
                 let mut input_object =
                     instance_test_object(&molecule, &colors, RepMask::SPHERES, 1, Some(&table));
                 input_object.transform[3][0] = x_shift;
-                input_object.atom_markers = &[crate::scene_store::marker::MARKER_RECENT];
-                input_object.recent_atom_markers = Some(recent);
-                input_object.dirty = dirty;
+                if selection {
+                    input_object.has_markers = !recent.is_empty();
+                    input_object.atom_markers = if recent.is_empty() {
+                        &[0]
+                    } else {
+                        &[crate::scene_store::marker::MARKER_SELECTED]
+                    };
+                    input_object.copy_markers = Some(crate::CopyMarkers {
+                        selection: if recent.len() == 1 {
+                            crate::CopySelection {
+                                atoms: &[0],
+                                copies: &ranges,
+                                partial_mask: &[1],
+                            }
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    input_object.dirty = dirty | DirtyFlags::SELECTION;
+                } else {
+                    input_object.atom_markers = &[crate::scene_store::marker::MARKER_RECENT];
+                    input_object.copy_markers = Some(crate::CopyMarkers {
+                        recent,
+                        ..Default::default()
+                    });
+                    input_object.dirty = dirty;
+                }
+                let objects = [input_object];
                 capture_rgba(
                     &mut renderer,
                     256,
                     256,
                     frame,
                     &RenderInput {
-                        objects: &[input_object],
+                        objects: &objects,
                         maps: &[],
                         strokes: &[],
                         settings: &settings,
@@ -1707,7 +1764,7 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                 (vec![marker(1)], [false, true]),
                 (vec![], [false, false]),
             ] {
-                // Copy switches deliberately leave the source bit and dirty flags unchanged.
+                // Switch copies while the source marker stays set.
                 let pixels = capture(&frame, &recent, DirtyFlags::empty());
                 let mut changed = [0usize; 2];
                 for (index, (actual, base)) in pixels
@@ -1725,17 +1782,17 @@ fn gpu_recent_atom_markers_render_only_on_picked_copies() {
                     if expected[side] {
                         assert!(
                             changed[side] > 20,
-                            "missing marker: {memory:?}/{x_shift}/{recent:?}: {changed:?}"
+                            "missing marker: {memory:?}/{x_shift}/{selection}/{recent:?}: {changed:?}"
                         );
                     } else {
                         assert_eq!(
                             changed[side], 0,
-                            "marker leaked to another copy: {memory:?}/{x_shift}/{recent:?}"
+                            "marker leaked to another copy: {memory:?}/{x_shift}/{selection}/{recent:?}"
                         );
                     }
                 }
             }
-            if x_shift == 0.0 {
+            if !selection && x_shift == 0.0 {
                 let both = [marker(0), marker(1)];
                 let near = capture(&frame, &both, DirtyFlags::empty());
                 let distant = frame.with_test_camera(4096.0, 10.0, false, (0.01, 8192.0));

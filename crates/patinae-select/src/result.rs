@@ -5,6 +5,63 @@
 
 use bitvec::prelude::*;
 use patinae_mol::AtomIndex;
+use std::sync::Arc;
+
+type Bits = BitVec<usize, Lsb0>;
+
+/// Enumerate set bits in ascending order, ignoring padding in the last word.
+fn set_indices(words: impl Iterator<Item = usize>, len: usize) -> impl Iterator<Item = usize> {
+    words.enumerate().flat_map(move |(word, mut bits)| {
+        let base = word * usize::BITS as usize;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let index = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            (index < len).then_some(index)
+        })
+    })
+}
+
+// Builders set one bit at a time. Keep that path free of atomic reference
+// counts and share storage only when publishing an immutable result.
+#[derive(Debug, Clone)]
+enum Storage {
+    Owned(Bits),
+    Shared(Arc<Bits>),
+}
+
+impl std::ops::Deref for Storage {
+    type Target = Bits;
+
+    fn deref(&self) -> &Bits {
+        match self {
+            Self::Owned(bits) => bits,
+            Self::Shared(bits) => bits,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Storage {
+    fn deref_mut(&mut self) -> &mut Bits {
+        if let Self::Shared(bits) = self {
+            *self = Self::Owned((**bits).clone());
+        }
+        match self {
+            Self::Owned(bits) => bits,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+impl PartialEq for Storage {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other) || **self == **other
+    }
+}
+
+impl Eq for Storage {}
 
 /// A selection result representing which atoms are selected
 ///
@@ -13,22 +70,46 @@ use patinae_mol::AtomIndex;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionResult {
     /// Bitset where bit i is set if atom i is selected
-    bits: BitVec<usize, Lsb0>,
+    bits: Storage,
 }
 
 impl SelectionResult {
     /// Create a new empty selection (no atoms selected)
     pub fn new(atom_count: usize) -> Self {
         SelectionResult {
-            bits: bitvec![usize, Lsb0; 0; atom_count],
+            bits: Storage::Owned(bitvec![usize, Lsb0; 0; atom_count]),
         }
+    }
+
+    /// Build a mask in word-sized batches with one lookup of the writable storage.
+    pub(crate) fn from_predicate(count: usize, mut selected: impl FnMut(usize) -> bool) -> Self {
+        let mut result = Self::new(count);
+        let width = usize::BITS as usize;
+        for (i, word) in result.bits.as_raw_mut_slice().iter_mut().enumerate() {
+            let start = i * width;
+            let mut value = 0;
+            for bit in 0..width.min(count - start) {
+                value |= usize::from(selected(start + bit)) << bit;
+            }
+            *word = value;
+        }
+        result
     }
 
     /// Create a selection with all atoms selected
     pub fn all(atom_count: usize) -> Self {
         SelectionResult {
-            bits: bitvec![usize, Lsb0; 1; atom_count],
+            bits: Storage::Owned(bitvec![usize, Lsb0; 1; atom_count]),
         }
+    }
+
+    /// Share a completed mask between assembly copies or named selections.
+    /// Clones refer to the same bits until one of them is modified.
+    pub fn into_shared(mut self) -> Self {
+        if let Storage::Owned(bits) = self.bits {
+            self.bits = Storage::Shared(Arc::new(bits));
+        }
+        self
     }
 
     /// Create an alias for `new` for clarity
@@ -85,7 +166,16 @@ impl SelectionResult {
         let len = self.bits.len();
         let start = range.start.min(len);
         let end = range.end.min(len);
-        if start < end {
+        if start >= end {
+            return;
+        }
+        // Most residue runs fit in a single word.
+        let width = usize::BITS as usize;
+        if start / width == (end - 1) / width {
+            let from = usize::MAX << (start % width);
+            let to = usize::MAX >> (width - 1 - (end - 1) % width);
+            self.bits.as_raw_mut_slice()[start / width] |= from & to;
+        } else {
             self.bits[start..end].fill(true);
         }
     }
@@ -126,6 +216,13 @@ impl SelectionResult {
         self.bits.any()
     }
 
+    /// Returns whether any atom in the half-open raw index range is selected.
+    pub(crate) fn any_in(&self, range: std::ops::Range<usize>) -> bool {
+        let len = self.bits.len();
+        let (start, end) = (range.start.min(len), range.end.min(len));
+        start < end && self.bits[start..end].any()
+    }
+
     /// Check if no atoms are selected
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -143,12 +240,31 @@ impl SelectionResult {
 
     /// Iterate over indices of selected atoms
     pub fn indices(&self) -> impl Iterator<Item = AtomIndex> + '_ {
-        self.bits.iter_ones().map(|i| AtomIndex(i as u32))
+        self.raw_indices().map(|i| AtomIndex(i as u32))
     }
 
     /// Iterate over raw indices of selected atoms
     pub fn raw_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.bits.iter_ones()
+        set_indices(self.bits.as_raw_slice().iter().copied(), self.atom_count())
+    }
+
+    /// Iterate over atoms in both selections without allocating an intersection mask.
+    pub(crate) fn intersection_indices<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = usize> + 'a {
+        assert_eq!(
+            self.atom_count(),
+            other.atom_count(),
+            "Selection sizes must match"
+        );
+        let words = self
+            .bits
+            .as_raw_slice()
+            .iter()
+            .zip(other.bits.as_raw_slice())
+            .map(|(&left, &right)| left & right);
+        set_indices(words, self.atom_count())
     }
 
     /// Get the first selected atom index
@@ -175,7 +291,7 @@ impl SelectionResult {
             "Selection sizes must match"
         );
         let mut result = self.clone();
-        result.bits |= &other.bits;
+        result.union_with(other);
         result
     }
 
@@ -189,7 +305,7 @@ impl SelectionResult {
             "Selection sizes must match"
         );
         let mut result = self.clone();
-        result.bits &= &other.bits;
+        result.intersect_with(other);
         result
     }
 
@@ -203,9 +319,7 @@ impl SelectionResult {
             "Selection sizes must match"
         );
         let mut result = self.clone();
-        for i in other.bits.iter_ones() {
-            result.bits.set(i, false);
-        }
+        result.subtract(other);
         result
     }
 
@@ -219,7 +333,7 @@ impl SelectionResult {
             "Selection sizes must match"
         );
         let mut result = self.clone();
-        result.bits ^= &other.bits;
+        *result.bits ^= &*other.bits;
         result
     }
 
@@ -227,9 +341,9 @@ impl SelectionResult {
     ///
     /// Returns atoms not in this selection.
     pub fn complement(&self) -> Self {
-        let mut result = self.clone();
-        result.bits = !result.bits;
-        result
+        Self {
+            bits: Storage::Owned(!(*self.bits).clone()),
+        }
     }
 
     // =========================================================================
@@ -243,7 +357,9 @@ impl SelectionResult {
             other.bits.len(),
             "Selection sizes must match"
         );
-        self.bits |= &other.bits;
+        if !std::ptr::eq(&*self.bits, &*other.bits) {
+            *self.bits |= &*other.bits;
+        }
     }
 
     /// In-place intersection
@@ -253,7 +369,9 @@ impl SelectionResult {
             other.bits.len(),
             "Selection sizes must match"
         );
-        self.bits &= &other.bits;
+        if !std::ptr::eq(&*self.bits, &*other.bits) {
+            *self.bits &= &*other.bits;
+        }
     }
 
     /// In-place difference
@@ -263,14 +381,16 @@ impl SelectionResult {
             other.bits.len(),
             "Selection sizes must match"
         );
-        for i in other.bits.iter_ones() {
-            self.bits.set(i, false);
+        // Clearing bits only; padding in the tail word stays unused either way.
+        let other = other.bits.as_raw_slice();
+        for (word, &remove) in self.bits.as_raw_mut_slice().iter_mut().zip(other) {
+            *word &= !remove;
         }
     }
 
     /// In-place complement (invert)
     pub fn invert(&mut self) {
-        self.bits = !self.bits.clone();
+        *self = self.complement();
     }
 
     /// Clear all selections
@@ -470,4 +590,36 @@ mod tests {
 
         assert_eq!(format!("{}", sel), "SelectionResult(2 of 100 atoms)");
     }
+}
+
+#[test]
+fn raw_and_intersection_indices_ignore_set_padding() {
+    let width = usize::BITS as usize;
+    let len = width + 3;
+    let mut left = SelectionResult::none(len);
+    left.bits.as_raw_mut_slice().fill(usize::MAX);
+    let mut right = left.clone();
+    left.unset_index(width - 1);
+    right.unset_index(width);
+
+    assert!(left.raw_indices().eq((0..len).filter(|&i| i != width - 1)));
+    assert!(left
+        .intersection_indices(&right)
+        .eq((0..width - 1).chain(width + 1..len)));
+    assert!(left
+        .intersection_indices(&SelectionResult::none(len))
+        .next()
+        .is_none());
+}
+
+#[test]
+fn shared_copies_detach_only_when_edited() {
+    let source = SelectionResult::all(101).into_shared();
+    let mut copy = source.clone();
+    copy.union_with(&source);
+    assert!(std::ptr::eq(&*source.bits, &*copy.bits));
+    copy.unset_index(100);
+    assert!(!copy.contains_index(100));
+    assert_eq!(source, SelectionResult::all(101));
+    assert_eq!(copy.count(), 100);
 }

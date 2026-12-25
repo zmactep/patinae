@@ -5,13 +5,14 @@ use crate::passes::selection_dots::{object_marker_bits, should_rebuild_marker_in
 use crate::render_input::RenderInput;
 #[cfg(feature = "stats")]
 use crate::stats::Pass as StatsPass;
+use crate::BufferSizeError;
 
 impl RenderState {
     pub(super) fn sync_atom_markers(
         &mut self,
         input: &RenderInput<'_>,
         effective_dirty_by_object: &HashMap<u32, patinae_mol::DirtyFlags>,
-    ) {
+    ) -> Result<(), BufferSizeError> {
         let rebuild_all = self.screen.atom_markers_rebuild_all;
         let atom_markers = &mut self.screen.atom_markers;
 
@@ -41,21 +42,23 @@ impl RenderState {
                     object.marker_updates,
                     self.screen.selection_dots_enabled,
                 );
-            if let Some(recent) = object.recent_atom_markers {
-                // Copy-only pick changes leave the source marker LUT unchanged.
-                // Compare the sparse marker records even when no atom is dirty.
+            if let Some(copies) = object.copy_markers {
+                // Copy-only changes leave the source marker LUT unchanged. Recent
+                // picks are compared every frame; selected copy ranges only after
+                // the host reports a selection change.
                 let Some(slot) = self.scene.scene_store.slot(object.object_id).copied() else {
                     continue;
                 };
-                atom_markers.sync_object_recent_copies(
+                atom_markers.sync_object_copies(
                     &self.ctx,
                     object.object_id.0,
                     rebuild
                         .then(|| object_marker_bits(self.scene.scene_store.marker_lut.cpu(), slot)),
                     self.screen.selection_dots_enabled,
                     recent_radius_scale,
-                    recent,
-                );
+                    copies,
+                    dirty.contains(patinae_mol::DirtyFlags::SELECTION),
+                )?;
                 continue;
             }
             if !rebuild {
@@ -72,7 +75,7 @@ impl RenderState {
                     object.marker_updates,
                     self.screen.selection_dots_enabled,
                     recent_radius_scale,
-                );
+                )?;
                 continue;
             }
             let Some(slot) = self.scene.scene_store.slot(object.object_id).copied() else {
@@ -86,9 +89,10 @@ impl RenderState {
                 marker_bits,
                 self.screen.selection_dots_enabled,
                 recent_radius_scale,
-            );
+            )?;
         }
         self.screen.atom_markers_rebuild_all = false;
+        Ok(())
     }
 
     pub(super) fn refresh_marking_resources(&mut self) {

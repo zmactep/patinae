@@ -25,9 +25,6 @@ use super::{
 #[derive(Default)]
 pub struct CachedRenderScene {
     markers: ResolvedSceneMarkers,
-    recent_atom_targets: Vec<(String, patinae_mol::AtomIndex)>,
-    recent_atom_markers: std::collections::HashMap<String, Vec<patinae_render::RecentAtomMarker>>,
-    recent_atom_target_key: Option<(u64, u64, u64)>,
     annotation_strokes: ResolvedSceneStrokes,
     object_names: Vec<Option<String>>,
     prepared_registry: Option<(u64, u64)>,
@@ -36,39 +33,7 @@ pub struct CachedRenderScene {
 impl CachedRenderScene {
     /// Builds a frame with deferred colors and cached marker buffers.
     pub fn prepare<'a>(&'a mut self, session: &'a mut Session) -> CachedRenderFrame<'a> {
-        let recent_observation = (
-            session.recent_atoms.incarnation(),
-            session.recent_atoms.generation(),
-        );
-        let recent_target_key = (
-            session.registry.generation(),
-            recent_observation.0,
-            recent_observation.1,
-        );
-        if self.recent_atom_target_key != Some(recent_target_key) {
-            self.recent_atom_targets.clear();
-            self.recent_atom_markers.clear();
-            for anchor in session.resolved_recent_atom_anchors() {
-                self.recent_atom_markers
-                    .entry(anchor.object_name.clone())
-                    .or_default()
-                    .push(patinae_render::RecentAtomMarker {
-                        atom_index: anchor.atom_index.as_u32(),
-                        instance: anchor.instance,
-                    });
-                self.recent_atom_targets
-                    .push((anchor.object_name, anchor.atom_index));
-            }
-            self.recent_atom_target_key = Some(recent_target_key);
-        }
-        self.markers.rebuild_with_recent(
-            &mut session.selections,
-            &session.registry,
-            &session.named_palette,
-            &self.recent_atom_targets,
-            recent_observation,
-            session.hover_target.as_ref(),
-        );
+        self.markers.prepare(session);
         if self.annotation_strokes.needs_rebuild(
             &session.registry,
             &session.settings,
@@ -93,12 +58,7 @@ impl CachedRenderScene {
                 &session.named_palette,
                 &session.palette,
                 &self.markers,
-                &mut |name, mut obj| {
-                    obj.recent_atom_markers = Some(
-                        self.recent_atom_markers
-                            .get(name)
-                            .map_or(&[], Vec::as_slice),
-                    );
+                &mut |name, obj| {
                     record_object_name(&mut names.borrow_mut(), obj.object_id.0, name);
                     frame.objects.push(obj);
                 },
@@ -322,6 +282,129 @@ fn export_input_preserves_strokes_and_dirty_objects_until_success() {
     }
 }
 
+#[test]
+fn selection_markers_follow_selected_copies_with_shared_atom_ids() {
+    use crate::object::Object;
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{
+        Atom, AtomIndex, DirtyFlags, Element, InstanceGroup, InstanceTable, ObjectInstance,
+    };
+    use patinae_render::{CopyAtomRange, IDENTITY_TRANSFORM};
+    use patinae_select::SelectionResult;
+
+    let molecule = patinae_mol::MoleculeBuilder::new("capsid")
+        .add_atom(Atom::new("CA", Element::Carbon), Vec3::new(0.0, 0.0, 0.0))
+        .add_atom(Atom::new("CB", Element::Carbon), Vec3::new(1.0, 0.0, 0.0))
+        .build();
+    let mut object = crate::MoleculeObject::with_name(molecule, "capsid");
+    object.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup { indices: vec![] }],
+        copies: (0..2)
+            .map(|_| ObjectInstance {
+                group: 0,
+                transform: IDENTITY_TRANSFORM,
+            })
+            .collect(),
+    });
+    let mut session = Session::new();
+    session.registry.add(object);
+    let mask =
+        |atoms: &[u32]| SelectionResult::from_indices(2, atoms.iter().map(|&atom| AtomIndex(atom)));
+    let range = |copy, start, end| CopyAtomRange { copy, start, end };
+    let mut cache = CachedRenderScene::default();
+    let mut check = |rows: Vec<(Option<u32>, &[u32])>,
+                     atoms: &[u32],
+                     copies: &[CopyAtomRange],
+                     partial_mask: &[u32]| {
+        let rows = rows
+            .into_iter()
+            .map(|(copy, atoms)| ("capsid", copy, mask(atoms)))
+            .collect();
+        session.selections.define_snapshot("sel", "probe", rows);
+        let frame = cache.prepare(&mut session);
+        let object = &frame.render_input().objects[0];
+        let check_markers = |markers: patinae_render::CopyMarkers<'_>| {
+            assert!(markers.recent.is_empty());
+            assert_eq!(
+                (
+                    markers.selection.atoms,
+                    markers.selection.copies,
+                    markers.selection.partial_mask
+                ),
+                (atoms, copies, partial_mask)
+            );
+        };
+        check_markers(object.copy_markers.unwrap());
+        assert!(object.dirty.contains(DirtyFlags::SELECTION));
+        let source = object.atom_markers.to_vec();
+        drop(frame);
+        let mut direct = ResolvedSceneMarkers::default();
+        direct.rebuild(&session.selections, &session.registry, None);
+        let colors = super::ResolvedSceneColors::build(
+            &session.registry,
+            &session.settings,
+            &session.named_palette,
+            &session.palette,
+        );
+        let mut visited = None;
+        super::visit_render_objects(
+            &session.registry,
+            &session.settings,
+            &colors,
+            &direct,
+            &mut |_, object| {
+                assert_eq!(object.atom_markers, source);
+                visited = object.copy_markers;
+            },
+        );
+
+        check_markers(visited.expect("direct render should carry the same copy selection"));
+        session.registry.clear_all_dirty_objects();
+        let frame = cache.prepare(&mut session);
+        assert!(!frame.render_input().objects[0]
+            .dirty
+            .contains(DirtyFlags::SELECTION));
+        source
+    };
+
+    let first = check(vec![(Some(0), &[0])], &[0], &[range(0, 0, 1)], &[1]);
+    assert_eq!(first, [super::markers::MARKER_SELECTED, 0]);
+    // Same source atom in another copy: unchanged marker bits, new copy range.
+    let switched = check(vec![(Some(1), &[0])], &[0], &[range(1, 0, 1)], &[1]);
+    assert_eq!(switched, first);
+    // Atoms selected in every copy need no copy records.
+    check(vec![(Some(0), &[0]), (Some(1), &[0])], &[], &[], &[]);
+    let partial = check(
+        vec![(Some(0), &[0]), (Some(1), &[0, 1])],
+        &[1],
+        &[range(1, 0, 1)],
+        &[1 << 1],
+    );
+    assert_eq!(partial, [super::markers::MARKER_SELECTED; 2]);
+
+    // Deserialized picks start at generation zero. Switching paths must clear
+    // both the source bit and the copy record, then resolve the pick again.
+    let mol = session.registry.get_molecule("capsid").unwrap().molecule();
+    let path = crate::canonical_atom_path_for_atom("capsid", mol, AtomIndex(0)).unwrap();
+    session.recent_atoms =
+        serde_json::from_value(serde_json::json!([format!("instance 1 and {path}")])).unwrap();
+    let mut markers = ResolvedSceneMarkers::default();
+    for prepared in [true, false, true] {
+        if prepared {
+            markers.prepare(&session);
+        } else {
+            markers.rebuild(&session.selections, &session.registry, None);
+        }
+        let copies = markers.copy_markers("capsid");
+        assert_eq!(copies.selection.copies, &[range(1, 0, 1)]);
+        assert_eq!(copies.recent.len(), usize::from(prepared));
+        assert_eq!(
+            markers.get("capsid").unwrap()[0] & super::markers::MARKER_RECENT != 0,
+            prepared
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::bridge::ResolvedSceneColors;
@@ -376,7 +459,9 @@ mod tests {
         {
             let frame = cache.prepare(&mut session);
             assert_eq!(
-                frame.render_input().objects[0].recent_atom_markers,
+                frame.render_input().objects[0]
+                    .copy_markers
+                    .map(|m| m.recent),
                 Some([marker(0)].as_slice())
             );
         }
@@ -390,7 +475,7 @@ mod tests {
             let input = frame.render_input();
             assert_eq!(input.objects[0].atom_markers, [super::super::MARKER_RECENT]);
             assert_eq!(
-                input.objects[0].recent_atom_markers,
+                input.objects[0].copy_markers.map(|m| m.recent),
                 Some([marker(1)].as_slice())
             );
         }
@@ -400,7 +485,9 @@ mod tests {
         {
             let frame = cache.prepare(&mut session);
             assert_eq!(
-                frame.render_input().objects[0].recent_atom_markers,
+                frame.render_input().objects[0]
+                    .copy_markers
+                    .map(|m| m.recent),
                 Some([marker(1), marker(0)].as_slice())
             );
         }
@@ -409,7 +496,9 @@ mod tests {
         {
             let frame = cache.prepare(&mut session);
             assert_eq!(
-                frame.render_input().objects[0].recent_atom_markers,
+                frame.render_input().objects[0]
+                    .copy_markers
+                    .map(|m| m.recent),
                 Some(
                     [RecentAtomMarker {
                         atom_index: 1,
@@ -423,7 +512,9 @@ mod tests {
         session.recent_atoms.remove_path(&remaining);
         let frame = cache.prepare(&mut session);
         assert_eq!(
-            frame.render_input().objects[0].recent_atom_markers,
+            frame.render_input().objects[0]
+                .copy_markers
+                .map(|m| m.recent),
             Some([].as_slice())
         );
     }

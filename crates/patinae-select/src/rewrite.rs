@@ -58,24 +58,33 @@ fn substitute(
     output
 }
 
-/// Expand references to the previous definition before storing a named selection.
+/// Parse an update once for evaluating the original query against the previous
+/// membership, and expand references to the previous definition in its
+/// printable form.
 ///
 /// Updates `name or (picks)` and `name and not (picks)` with exact pick
 /// selectors are stored in a normal form instead of nesting the whole
 /// previous text: an optional base expression followed by alternating unions
 /// that are added or removed, each exact selector appearing at most once.
 /// Repeating or reverting a pick therefore never grows the stored text.
+/// An unparseable previous definition is never inserted; the reference is kept.
 ///
 /// # Errors
 /// Returns the parse error for an invalid new expression.
-pub fn redefine_selection(name: &str, previous: &str, input: &str) -> Result<String, ParseError> {
+pub fn parse_redefinition(
+    name: &str,
+    previous: &str,
+    input: &str,
+) -> Result<(SelectionExpr, String), ParseError> {
     let (expr, references) = parser::parse_with_references(input)?;
-    if let Some(compact) = compact_update(name, previous, &expr) {
-        return Ok(compact);
-    }
-    Ok(substitute(input, references, |reference| {
-        (reference == name).then(|| previous.to_owned())
-    }))
+    let display = compact_update(name, previous, &expr).unwrap_or_else(|| {
+        let mut valid = None;
+        substitute(input, references, |reference| {
+            (reference == name && *valid.get_or_insert_with(|| parse(previous).is_ok()))
+                .then(|| previous.to_owned())
+        })
+    });
+    Ok((expr, display))
 }
 
 /// A selection scoped to one model and optionally one assembly copy.
@@ -534,7 +543,9 @@ fn accumulate(start: &str, clicks: &[(bool, &str)]) -> Vec<String> {
     let mut history = Vec::new();
     for (remove, pick) in clicks {
         let operator = if *remove { "and not" } else { "or" };
-        stored = redefine_selection("sele", &stored, &format!("sele {operator} ({pick})")).unwrap();
+        stored = parse_redefinition("sele", &stored, &format!("sele {operator} ({pick})"))
+            .unwrap()
+            .1;
         history.push(stored.clone());
     }
     history
@@ -588,9 +599,10 @@ fn self_reference_expands_only_complete_selection_names() {
         ("chain A or resi 24", "chain B", "chain A or resi 24"),
         ("selected or resi 24", "chain A", "selected or resi 24"),
         ("resi 24 or sele", "chain A", "resi 24 or (chain A)"),
+        ("sele or resi 24", "(((", "sele or resi 24"),
     ] {
         assert_eq!(
-            redefine_selection("sele", previous, input).unwrap(),
+            parse_redefinition("sele", previous, input).unwrap().1,
             expected,
             "{input}"
         );

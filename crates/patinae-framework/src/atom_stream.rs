@@ -6,7 +6,6 @@
 
 use patinae_mol::{Atom, AtomIndex, SecondaryStructure};
 use patinae_scene::{MoleculeObject, ObjectRegistry};
-use patinae_select::{self, SelectionOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::component::SharedContext;
@@ -513,33 +512,23 @@ fn selection_plans(
     ctx: &SharedContext<'_>,
     selection: &str,
 ) -> Result<Vec<AtomStreamObjectPlan>, String> {
-    let expr = patinae_select::parse(selection).map_err(|error| error.to_string())?;
-    let object_names: Vec<String> = ctx.registry.names().map(str::to_string).collect();
+    let query = patinae_scene::SelectionQuery::new(
+        ctx.registry,
+        ctx.selections,
+        ctx.recent_atoms,
+        ctx.settings,
+        ctx.named_palette,
+    );
     let mut objects = Vec::new();
-
-    for name in &object_names {
-        let Some(molecule) = ctx.registry.get_molecule(name) else {
-            continue;
-        };
-        let mol = molecule.molecule();
-        let eval = ctx.selections.build_eval_context(
-            mol,
-            molecule.display_state(),
-            name,
-            &object_names,
-            SelectionOptions::default(),
-            ctx.named_palette,
-        );
-        let selection =
-            patinae_select::evaluate(&expr, &eval).map_err(|error| error.to_string())?;
+    for (name, selection) in query.evaluate(selection, None)?.project() {
         let indices: Vec<u32> = selection
             .raw_indices()
             .filter_map(|index| u32::try_from(index).ok())
             .collect();
         if !indices.is_empty() {
             objects.push(AtomStreamObjectPlan {
-                object: name.clone(),
-                atom_count: mol.atom_count(),
+                object: name,
+                atom_count: selection.atom_count(),
                 indices: AtomStreamIndices::Selected(indices),
             });
         }
@@ -789,4 +778,37 @@ mod tests {
 
         assert!(err.contains("stale"));
     }
+}
+
+#[test]
+fn selection_stream_resolves_contacts_across_objects_with_session_settings() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{AtomBuilder, MoleculeBuilder};
+    use patinae_scene::{MoleculeObject, Session};
+    let mut session = Session::new();
+    session.settings.behavior.ignore_case_chain = true;
+    for (name, chain, x) in [("heavy", "H", 0.), ("light", "L", 3.)] {
+        let atom = AtomBuilder::new()
+            .name("CA")
+            .chain(chain)
+            .element_symbol("C")
+            .build();
+        let mol = MoleculeBuilder::new(name)
+            .add_atom(atom, Vec3::new(x, 0., 0.))
+            .build();
+        session.registry.add(MoleculeObject::new(mol));
+    }
+    let executor = patinae_cmd::CommandExecutor::new();
+    let tasks = crate::tasks::native_task_runner();
+    let ctx = SharedContext::from_session(&session, &executor, &tasks, None, &[], &[]);
+    let request = AtomStreamRequest {
+        scope: AtomStreamScope::Selection("chain h within 3 of chain l".into()),
+        mode: AtomStreamMode::Read,
+        columns: vec![AtomColumn::Name],
+        chunk_size: 16,
+    };
+    let plan = AtomStreamPlan::open(&ctx, &request).unwrap();
+    let chunk = plan.chunk(&ctx, 0, 16).unwrap();
+    assert_eq!(chunk.rows.len(), 1);
+    assert_eq!(chunk.rows[0].key.object, "heavy");
 }

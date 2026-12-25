@@ -325,6 +325,42 @@ pub struct RecentAtomMarker {
     pub instance: Option<u32>,
 }
 
+/// Source atoms selected only in some copies, as a range of [`CopySelection::atoms`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyAtomRange {
+    /// Zero-based copy index.
+    pub copy: u32,
+    /// First entry of the copy's atoms.
+    pub start: u32,
+    /// End of the copy's atoms, exclusive.
+    pub end: u32,
+}
+
+/// Copy-exact markers of one drawable object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyMarkers<'a> {
+    /// Recent picks; an empty slice clears them. Explicit atoms use `instance: None`.
+    pub recent: &'a [RecentAtomMarker],
+    /// Selection restricted to specific copies, independent of recent picks.
+    pub selection: CopySelection<'a>,
+}
+
+/// Borrowed ranges and packed mask for atoms selected in only some copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopySelection<'a> {
+    /// Source atoms selected only in some copies, once per distinct membership.
+    ///
+    /// Selected marker bits of atoms absent here apply to every copy.
+    pub atoms: &'a [u32],
+    /// Copy ranges into `atoms`, sorted by copy. Copies with equal
+    /// membership share one range.
+    pub copies: &'a [CopyAtomRange],
+    /// Packed bitset (`1 << (atom & 31)` at `atom >> 5`) of source atoms selected
+    /// only in some copies. Must cover every atom in `atoms`; empty when
+    /// no atom is partially selected.
+    pub partial_mask: &'a [u32],
+}
+
 /// One drawable object — atomic data + per-object overrides.
 ///
 /// `object_id` is opaque to the renderer: the host picks a stable render id
@@ -364,9 +400,8 @@ pub struct RenderObjectInput<'a> {
     /// can pass `&[]`, in which case the renderer treats every atom as
     /// unmarked (slice shorter than `atom_count` ⇒ tail interpreted as 0).
     pub atom_markers: &'a [u32],
-    /// Exact recent picks, including zero-based copy identity; `None` uses legacy marker bits.
-    /// An empty slice explicitly clears all recent picks. Explicit atoms use `instance: None`.
-    pub recent_atom_markers: Option<&'a [RecentAtomMarker]>,
+    /// Copy-exact recent picks and selected atoms; `None` applies marker bits to every copy.
+    pub copy_markers: Option<CopyMarkers<'a>>,
     /// Sparse marker changes since the previous frame. Hosts use this for
     /// hover-only updates so large assemblies do not upload an object's
     /// whole marker LUT when only one atom changed.
@@ -451,7 +486,7 @@ impl<'a> RenderObjectInput<'a> {
             object_settings: self.object_settings.clone(),
             colors: RenderAtomColors::Source(Box::new(BorrowedColors(&self.colors))),
             atom_markers: self.atom_markers,
-            recent_atom_markers: self.recent_atom_markers,
+            copy_markers: self.copy_markers,
             marker_updates: self.marker_updates,
             has_markers: self.has_markers,
             lod: self.lod,

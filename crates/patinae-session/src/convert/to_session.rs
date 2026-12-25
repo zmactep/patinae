@@ -123,12 +123,10 @@ pub fn pse_to_session(pse: &PseSession) -> Result<Session, SessionError> {
     }
 
     // --- Selections (after all objects are registered) ---
-    for entry in &pse.names {
-        if let Some(PseNameEntry::Selection(sel)) = entry {
-            convert_selection(sel, &object_names, &mut session);
-        }
-    }
-
+    session.import_selections(pse.names.iter().filter_map(|entry| match entry {
+        Some(PseNameEntry::Selection(sel)) => Some(convert_selection(sel, &object_names)),
+        _ => None,
+    }));
     Ok(session)
 }
 
@@ -508,10 +506,14 @@ fn convert_symmetry(pse: &PseSymmetry) -> Symmetry {
 // Selections
 // =============================================================================
 
-fn convert_selection(sel: &PseSelection, object_names: &[Option<String>], session: &mut Session) {
+/// Returns `(name, expression, visible)` for [`Session::import_selections`].
+fn convert_selection(
+    sel: &PseSelection,
+    object_names: &[Option<String>],
+) -> (String, String, bool) {
     // Build a union expression from referenced object names.
-    // This is approximate — PSE selections store per-atom membership,
-    // but SelectionManager uses text expressions.
+    // This is approximate: PSE selections store per-atom membership, but the
+    // import resolves this expression against the converted objects instead.
     let obj_refs: Vec<&str> = sel
         .members
         .iter()
@@ -524,8 +526,7 @@ fn convert_selection(sel: &PseSelection, object_names: &[Option<String>], sessio
         obj_refs.join(" or ")
     };
 
-    session.selections.define(&sel.name, &expression);
-    session.selections.set_visible(&sel.name, sel.visible);
+    (sel.name.clone(), expression, sel.visible)
 }
 
 // =============================================================================

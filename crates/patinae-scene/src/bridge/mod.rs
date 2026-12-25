@@ -135,15 +135,15 @@ mod tests {
         let mut selections = SelectionManager::new();
         let mut markers = ResolvedSceneMarkers::default();
 
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
         assert!(markers.is_dirty("obj"));
 
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
         assert!(!markers.is_dirty("obj"));
 
         let selected = SelectionResult::from_indices(2, std::iter::once(AtomIndex(1)));
-        selections.define_with_results("sel", "name B", vec![("obj".to_string(), selected)]);
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        selections.define_snapshot("sel", "name B", vec![("obj", None, selected)]);
+        markers.rebuild(&selections, &registry, None);
 
         assert!(markers.is_dirty("obj"));
         assert!(markers.dirty_flags("obj").contains(DirtyFlags::SELECTION));
@@ -164,23 +164,15 @@ mod tests {
     #[test]
     fn recent_atom_changes_emit_sparse_marker_updates() {
         let registry = registry_with_two_atoms();
-        let mut selections = SelectionManager::new();
+        let selections = SelectionManager::new();
         let mut markers = ResolvedSceneMarkers::default();
 
+        markers.rebuild_with_recent(&selections, &registry, &[], Some((0, 0)), None);
         markers.rebuild_with_recent(
-            &mut selections,
+            &selections,
             &registry,
-            &NamedPalette::default(),
-            &[],
-            (0, 0),
-            None,
-        );
-        markers.rebuild_with_recent(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
             &[("obj".to_string(), AtomIndex(1))],
-            (0, 1),
+            Some((0, 1)),
             None,
         );
 
@@ -199,14 +191,13 @@ mod tests {
         );
 
         markers.rebuild_with_recent(
-            &mut selections,
+            &selections,
             &registry,
-            &NamedPalette::default(),
             &[
                 ("obj".to_string(), AtomIndex(1)),
                 ("obj".to_string(), AtomIndex(0)),
             ],
-            (0, 2),
+            Some((0, 2)),
             None,
         );
         assert_eq!(markers.get("obj"), Some([MARKER_RECENT; 2].as_slice()));
@@ -221,14 +212,7 @@ mod tests {
             )
         );
 
-        markers.rebuild_with_recent(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
-            &[],
-            (0, 3),
-            None,
-        );
+        markers.rebuild_with_recent(&selections, &registry, &[], Some((0, 3)), None);
         assert_eq!(markers.get("obj"), Some([0, 0].as_slice()));
         assert_eq!(
             markers.updates("obj"),
@@ -256,27 +240,19 @@ mod tests {
         let registry = registry_with_two_atoms();
         let mut selections = SelectionManager::new();
         let selected = SelectionResult::from_indices(2, std::iter::once(AtomIndex(1)));
-        selections.define_with_results("sel", "name B", vec![("obj".to_string(), selected)]);
+        selections.define_snapshot("sel", "name B", vec![("obj", None, selected)]);
         let hover = HoverTarget {
             object: "obj".to_string(),
             selection: SelectionResult::from_indices(2, std::iter::once(AtomIndex(1))),
         };
         let mut markers = ResolvedSceneMarkers::default();
 
+        markers.rebuild_with_recent(&selections, &registry, &[], Some((0, 0)), Some(&hover));
         markers.rebuild_with_recent(
-            &mut selections,
+            &selections,
             &registry,
-            &NamedPalette::default(),
-            &[],
-            (0, 0),
-            Some(&hover),
-        );
-        markers.rebuild_with_recent(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
             &[("obj".to_string(), AtomIndex(1))],
-            (0, 1),
+            Some((0, 1)),
             Some(&hover),
         );
         assert_eq!(
@@ -290,14 +266,7 @@ mod tests {
             )
         );
 
-        markers.rebuild_with_recent(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
-            &[],
-            (0, 2),
-            Some(&hover),
-        );
+        markers.rebuild_with_recent(&selections, &registry, &[], Some((0, 2)), Some(&hover));
         assert_eq!(
             markers.updates("obj"),
             Some(
@@ -317,11 +286,11 @@ mod tests {
         let mut selections = SelectionManager::new();
         let mut markers = ResolvedSceneMarkers::default();
 
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
 
         let selected_b = SelectionResult::from_indices(2, std::iter::once(AtomIndex(1)));
-        selections.define_with_results("sel", "name B", vec![("obj".to_string(), selected_b)]);
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        selections.define_snapshot("sel", "name B", vec![("obj", None, selected_b)]);
+        markers.rebuild(&selections, &registry, None);
         assert_eq!(markers.get("obj"), Some([0, 1].as_slice()));
         assert_eq!(
             markers.updates("obj"),
@@ -335,8 +304,8 @@ mod tests {
         );
 
         let selected_a = SelectionResult::from_indices(2, std::iter::once(AtomIndex(0)));
-        selections.define_with_results("sel", "name A", vec![("obj".to_string(), selected_a)]);
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        selections.define_snapshot("sel", "name A", vec![("obj", None, selected_a)]);
+        markers.rebuild(&selections, &registry, None);
         assert_eq!(markers.get("obj"), Some([1, 0].as_slice()));
         assert_eq!(
             markers.updates("obj"),
@@ -356,7 +325,7 @@ mod tests {
         );
 
         assert!(selections.remove("sel"));
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
         assert_eq!(markers.get("obj"), Some([0, 0].as_slice()));
         assert_eq!(
             markers.updates("obj"),
@@ -374,22 +343,17 @@ mod tests {
     #[test]
     fn hover_only_rebuild_emits_sparse_marker_updates() {
         let registry = registry_with_two_atoms();
-        let mut selections = SelectionManager::new();
+        let selections = SelectionManager::new();
         let mut markers = ResolvedSceneMarkers::default();
 
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
         assert!(markers.updates("obj").is_none());
 
         let hover_a = HoverTarget {
             object: "obj".to_string(),
             selection: SelectionResult::from_indices(2, std::iter::once(AtomIndex(0))),
         };
-        markers.rebuild(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
-            Some(&hover_a),
-        );
+        markers.rebuild(&selections, &registry, Some(&hover_a));
         assert!(markers.dirty_flags("obj").contains(DirtyFlags::HOVER));
         assert!(!markers.dirty_flags("obj").contains(DirtyFlags::SELECTION));
         assert_eq!(markers.get("obj"), Some([2, 0].as_slice()));
@@ -409,12 +373,7 @@ mod tests {
             object: "obj".to_string(),
             selection: SelectionResult::from_indices(2, std::iter::once(AtomIndex(1))),
         };
-        markers.rebuild(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
-            Some(&hover_b),
-        );
+        markers.rebuild(&selections, &registry, Some(&hover_b));
         assert_eq!(markers.get("obj"), Some([0, 2].as_slice()));
         assert_eq!(
             markers.updates("obj"),
@@ -448,11 +407,11 @@ mod tests {
         );
         let mut selections = SelectionManager::new();
         let mut markers = ResolvedSceneMarkers::default();
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        markers.rebuild(&selections, &registry, None);
 
         let selected = SelectionResult::from_indices(2, std::iter::once(AtomIndex(0)));
-        selections.define_with_results("sel", "name A", vec![("obj".to_string(), selected)]);
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
+        selections.define_snapshot("sel", "name A", vec![("obj", None, selected)]);
+        markers.rebuild(&selections, &registry, None);
 
         let mut dirty = DirtyFlags::empty();
         visit_render_objects(
@@ -482,19 +441,14 @@ mod tests {
             &NamedPalette::new(),
             &ThemedPalette::dark(),
         );
-        let mut selections = SelectionManager::new();
+        let selections = SelectionManager::new();
         let hover = HoverTarget {
             object: "obj".to_string(),
             selection: SelectionResult::from_indices(2, std::iter::once(AtomIndex(0))),
         };
         let mut markers = ResolvedSceneMarkers::default();
-        markers.rebuild(&mut selections, &registry, &NamedPalette::default(), None);
-        markers.rebuild(
-            &mut selections,
-            &registry,
-            &NamedPalette::default(),
-            Some(&hover),
-        );
+        markers.rebuild(&selections, &registry, None);
+        markers.rebuild(&selections, &registry, Some(&hover));
 
         let mut dirty = DirtyFlags::empty();
         visit_render_objects(

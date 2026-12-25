@@ -215,7 +215,7 @@ mod tests {
                     reps: &[],
                 },
                 atom_markers: &markers,
-                recent_atom_markers: None,
+                copy_markers: None,
                 marker_updates: &[],
                 has_markers: marker != 0,
                 lod: SceneLod::Auto,

@@ -196,48 +196,82 @@ impl InstanceTable {
         })
     }
 
+    /// Source subset of one copy: `None` for an invalid copy, empty for the entire source.
+    pub fn copy_indices(&self, copy: u32) -> Option<&[u32]> {
+        let group = self.copies.get(copy as usize)?.group;
+        self.groups
+            .get(group as usize)
+            .map(|group| group.indices.as_slice())
+    }
+
     /// Tests membership of a source element in a copy.
     pub fn contains(&self, copy: u32, index: u32, source_count: usize) -> bool {
         (index as usize) < source_count
             && self
-                .copies
-                .get(copy as usize)
-                .and_then(|copy| self.groups.get(copy.group as usize))
-                .is_some_and(|group| {
-                    group.indices.is_empty() || group.indices.binary_search(&index).is_ok()
-                })
+                .copy_indices(copy)
+                .is_some_and(|indices| indices.is_empty() || indices.binary_search(&index).is_ok())
+    }
+
+    /// Placement of each copy in the expanded explicit atoms, in copy order.
+    ///
+    /// Collect once to map many atoms; stops at the first invalid group or offset overflow.
+    pub fn materialized_copies(
+        &self,
+        source_count: usize,
+    ) -> impl Iterator<Item = MaterializedCopy<'_>> + '_ {
+        let mut offset = Some(0usize);
+        (0u32..).zip(&self.copies).map_while(move |(copy, _)| {
+            let indices = self.copy_indices(copy)?;
+            let start = offset?;
+            let len = if indices.is_empty() {
+                source_count
+            } else {
+                indices.len()
+            };
+            offset = start.checked_add(len);
+            Some(MaterializedCopy {
+                offset: start,
+                indices,
+                source_count,
+            })
+        })
     }
 
     /// Maps a source atom and copy to its eventual explicit atom index.
+    ///
+    /// Linear in the copy number; map many atoms through [`Self::materialized_copies`].
     pub fn materialized_index(
         &self,
         copy: u32,
         atom: AtomIndex,
         source_count: usize,
     ) -> Option<AtomIndex> {
-        if !self.contains(copy, atom.0, source_count) {
-            return None;
-        }
-        let mut offset = 0usize;
-        for (i, instance) in self.copies.iter().enumerate() {
-            let indices = &self.groups.get(instance.group as usize)?.indices;
-            if i == copy as usize {
-                let local = if indices.is_empty() {
-                    atom.as_usize()
-                } else {
-                    indices.binary_search(&atom.0).ok()?
-                };
-                return u32::try_from(offset.checked_add(local)?)
-                    .ok()
-                    .map(AtomIndex);
-            }
-            offset = offset.checked_add(if indices.is_empty() {
-                source_count
-            } else {
-                indices.len()
-            })?;
-        }
-        None
+        self.materialized_copies(source_count)
+            .nth(copy as usize)?
+            .index(atom)
+    }
+}
+
+/// One copy's contiguous block in the expanded explicit atoms.
+#[derive(Debug, Clone, Copy)]
+pub struct MaterializedCopy<'a> {
+    offset: usize,
+    /// Sorted source subset; empty for the entire source.
+    indices: &'a [u32],
+    source_count: usize,
+}
+
+impl MaterializedCopy<'_> {
+    /// Expanded index of a source atom, or `None` when the copy omits it.
+    pub fn index(&self, atom: AtomIndex) -> Option<AtomIndex> {
+        let local = if self.indices.is_empty() {
+            Some(atom.as_usize()).filter(|&local| local < self.source_count)
+        } else {
+            self.indices.binary_search(&atom.0).ok()
+        }?;
+        u32::try_from(self.offset.checked_add(local)?)
+            .ok()
+            .map(AtomIndex)
     }
 }
 
@@ -462,6 +496,57 @@ fn rotate_anisou(u: [f32; 6], m: &InstanceTransform) -> [f32; 6] {
     ]
 }
 
+#[test]
+fn materialized_copies_lay_out_mixed_groups_in_copy_order() {
+    let table = InstanceTable {
+        groups: vec![
+            InstanceGroup::default(),
+            InstanceGroup {
+                indices: vec![1, 3],
+            },
+        ],
+        copies: [1, 0, 1]
+            .map(|group| ObjectInstance {
+                group,
+                transform: IDENTITY_INSTANCE,
+            })
+            .to_vec(),
+    };
+    let layout: Vec<_> = table.materialized_copies(4).collect();
+    // For each source atom, its expanded index in copies 0, 1 and 2.
+    let expanded: Vec<_> = (0..4)
+        .flat_map(|atom| layout.iter().map(move |copy| copy.index(AtomIndex(atom))))
+        .map(|index| index.map(|index| index.0))
+        .collect();
+    let n = None;
+    assert_eq!(
+        expanded,
+        [
+            n,
+            Some(2),
+            n,
+            Some(0),
+            Some(3),
+            Some(6),
+            n,
+            Some(4),
+            n,
+            Some(1),
+            Some(5),
+            Some(7)
+        ]
+    );
+    assert_eq!(layout.len(), 3);
+    assert_eq!(layout[2].index(AtomIndex(3)), Some(AtomIndex(7)));
+    assert_eq!(layout[2].index(AtomIndex(2)), None);
+    assert_eq!(layout[1].index(AtomIndex(4)), None);
+    assert_eq!(
+        table.materialized_index(1, AtomIndex(2), 4),
+        Some(AtomIndex(4))
+    );
+    assert_eq!(table.materialized_index(3, AtomIndex(1), 4), None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +666,8 @@ mod tests {
         table.groups[0].indices = vec![1];
         assert!(table.validate(2).is_ok());
         assert!(!table.contains(0, 0, 2));
+        assert_eq!(table.copy_indices(0), Some(&[1][..]));
+        assert_eq!(table.copy_indices(1), None);
         assert_eq!(
             table.materialized_index(0, AtomIndex(1), 2),
             Some(AtomIndex(0))

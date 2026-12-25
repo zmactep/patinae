@@ -359,14 +359,14 @@ impl SequenceBridge {
         let mut new_highlights = std::collections::HashSet::new();
 
         if let Some(entry) = kernel.session.selections.get("sele") {
-            for (obj_name, result) in &entry.cached_results {
+            for (obj_name, result) in entry.projections() {
                 if let Some(mol_obj) = kernel.session.registry.get_molecule(obj_name) {
                     let mol = mol_obj.molecule();
                     let atoms = mol.atoms_slice();
                     for raw_idx in result.raw_indices() {
                         if let Some(atom) = atoms.get(raw_idx) {
                             new_highlights.insert(ResidueRef {
-                                object_name: obj_name.clone(),
+                                object_name: obj_name.to_string(),
                                 chain_id: atom.residue.chain.clone(),
                                 resv: atom.residue.resv,
                             });

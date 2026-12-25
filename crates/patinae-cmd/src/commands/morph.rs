@@ -290,7 +290,7 @@ mod tests {
     use patinae_mol::{Atom, AtomIndex, BondOrder, CoordSet, Element, ObjectMolecule};
     use patinae_scene::{MoleculeObject, Object, Session, SessionAdapter};
 
-    fn run(s: &mut Session, line: &str) -> CmdResult {
+    pub(super) fn run(s: &mut Session, line: &str) -> CmdResult {
         let mut viewer = SessionAdapter {
             session: s,
             render_context: None,
@@ -300,7 +300,7 @@ mod tests {
         CommandExecutor::new().do_(&mut viewer, line)
     }
 
-    fn ligand(name: &str, names: [&str; 2]) -> MoleculeObject {
+    pub(super) fn ligand(name: &str, names: [&str; 2]) -> MoleculeObject {
         let mut mol = ObjectMolecule::new(name);
         let [a, b] = names.map(|n| mol.add_atom(Atom::new(n, Element::Carbon)));
         mol.add_bond(a, b, BondOrder::Single).unwrap();
@@ -319,7 +319,7 @@ mod tests {
         run(&mut s, "label mol, name").unwrap();
         run(&mut s, "select chosen, (label C1 and x > 4)").unwrap();
         run(&mut s, "select nested, chosen").unwrap();
-        s.selections.define("unrelated", "missing_object");
+        s.import_selections([("unrelated".into(), "missing_object".into(), true)]);
         s.registry
             .get_molecule_mut("mol")
             .unwrap()
@@ -377,4 +377,79 @@ mod tests {
         assert_eq!(out.bond_count(), 1);
         assert_eq!(out.get_coord(AtomIndex(0), 2), Some(Vec3::new(1., 0., 0.)));
     }
+}
+
+#[test]
+fn explicit_state_keeps_named_source_and_target_frozen_unlike_raw_x() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::AtomIndex;
+    use patinae_scene::Session;
+
+    let mut s = Session::new();
+    // State 1: C1@8, C2@1. State 2: C1@0, C2@9.
+    s.registry.add(tests::ligand("mol", ["C1", "C2"]));
+    tests::run(&mut s, "select chosen, (mol and x > 4)").unwrap();
+    tests::run(&mut s, "select nested, chosen").unwrap();
+    tests::run(&mut s, "state 2, mol").unwrap();
+
+    // Named source/target and nested refs stay frozen on C1 under explicit state=2
+    // (matching implicit state=2), while raw x > 4 evaluates in the requested state.
+    let (raw, s2t2, s2t1, s1t2) = (
+        "(mol and x > 4)",
+        "source_state=2, target_state=2, ",
+        "source_state=2, target_state=1, ",
+        "source_state=1, target_state=2, ",
+    );
+    for (name, src, tgt, states, atom, xs) in [
+        ("src_impl", "nested", raw, "", "C1", [0., 4.5, 9.]),
+        ("src_expl", "nested", raw, s2t2, "C1", [0., 4.5, 9.]),
+        ("src_raw1", "chosen", raw, s2t1, "C1", [0., 4., 8.]),
+        ("tgt_impl", raw, "nested", "", "C2", [9., 4.5, 0.]),
+        ("tgt_expl", raw, "nested", s2t2, "C2", [9., 4.5, 0.]),
+        ("tgt_raw1", raw, "chosen", s1t2, "C1", [8., 4., 0.]),
+    ] {
+        let cmd = format!("morph {name}, {src}, {tgt}, {states}steps=1, pairs=1:1");
+        tests::run(&mut s, &cmd).unwrap();
+        let out = s.registry.get_molecule(name).unwrap();
+        assert_eq!(out.molecule().atom_count(), 1, "{name}");
+        assert_eq!(
+            out.molecule().atoms_slice()[0].name.as_ref(),
+            atom,
+            "{name}"
+        );
+        for (frame, x) in xs.into_iter().enumerate() {
+            assert_eq!(
+                out.instance_world_coord_at(AtomIndex(0), None, frame),
+                Some(Vec3::new(x, 0., 0.)),
+                "{name} frame {frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_state_reads_static_neighbors_but_endpoints_stay_strict() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+    use patinae_scene::{MoleculeObject, Session};
+
+    let mut s = Session::new();
+    // State 2 of `traj`: C1@0, C2@9. The static `lig` has one state at x=1.
+    s.registry.add(tests::ligand("traj", ["C1", "C2"]));
+    let mut lig = ObjectMolecule::new("lig");
+    lig.add_atom(Atom::new("C9", Element::Carbon));
+    lig.add_coord_set(CoordSet::from_vec3(&[Vec3::new(1., 0., 0.)]));
+    s.registry.add(MoleculeObject::new(lig));
+
+    let near = "(traj within 3 of lig)";
+    tests::run(
+        &mut s,
+        &format!("morph m, {near}, {near}, source_state=2, target_state=2, steps=1"),
+    )
+    .unwrap();
+    let out = s.registry.get_molecule("m").unwrap().molecule();
+    assert_eq!(out.atoms_slice()[0].name.as_ref(), "C1");
+
+    let error = tests::run(&mut s, "morph n, lig, lig, source_state=2, steps=1").unwrap_err();
+    assert!(error.to_string().contains("no state 2"), "{error}");
 }

@@ -79,6 +79,10 @@ pub enum EvalError {
     #[error("type mismatch: expected {expected}, got {got}")]
     TypeMismatch { expected: String, got: String },
 
+    /// Distance operand is negative or not finite
+    #[error("invalid distance: {0}")]
+    InvalidDistance(f32),
+
     /// No coordinates available for distance calculation
     #[error("no coordinates available for state {0}")]
     NoCoordinates(usize),

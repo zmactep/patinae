@@ -73,10 +73,10 @@ pub use render_artifacts::{
     RENDER_ARTIFACT_LAYOUT_VERSION,
 };
 pub use render_input::{
-    pack_rep_rgb8, AtomColorSource, ColorLutEntry, MarkerUpdate, RecentAtomMarker,
-    RenderAtomColors, RenderInput, RenderMapInput, RenderMapMode, RenderObjectInput,
-    RenderStrokeInput, RepColorLutEntry, SceneLod, StrokeSegment, IDENTITY_TRANSFORM,
-    REP_COLOR_INHERIT,
+    pack_rep_rgb8, AtomColorSource, ColorLutEntry, CopyAtomRange, CopyMarkers, CopySelection,
+    MarkerUpdate, RecentAtomMarker, RenderAtomColors, RenderInput, RenderMapInput, RenderMapMode,
+    RenderObjectInput, RenderStrokeInput, RepColorLutEntry, SceneLod, StrokeSegment,
+    IDENTITY_TRANSFORM, REP_COLOR_INHERIT,
 };
 pub use render_state::{PreparedRenderState, RenderState, RenderSyncTimings};
 pub use representations::sphere::SphereLodDiagnostics;

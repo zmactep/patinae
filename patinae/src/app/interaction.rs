@@ -451,7 +451,10 @@ fn modified_miss_is_no_op_and_ordinary_click_semantics_remain() {
         ["select sele, model mol and chain \"\" and resi 0"]
     );
 
-    app.kernel.session.selections.define("sele", "model mol");
+    app.kernel
+        .session
+        .store_selection("sele", "model mol", None)
+        .unwrap();
     app.apply_pick_result(None, false);
     assert_eq!(drain_commands(&mut app), ["deselect sele"]);
 }

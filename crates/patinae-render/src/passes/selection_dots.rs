@@ -11,10 +11,12 @@ use crate::frame::DEPTH_FORMAT;
 use crate::memory::{buffer_usage, GpuMemoryUsage};
 use crate::memory::{RenderMemoryPolicy, RenderMemoryProfile};
 use crate::picking::ObjectId;
-use crate::render_input::{MarkerUpdate, RecentAtomMarker};
+use crate::render_input::{
+    CopyAtomRange, CopyMarkers, CopySelection, MarkerUpdate, RecentAtomMarker,
+};
 use crate::scene_store::marker::{MARKER_RECENT, MARKER_SELECTED};
 use crate::scene_store::{ObjectSlot, SceneStore, SceneStoreLayout};
-use crate::shader_source;
+use crate::{shader_source, BufferSizeError};
 
 const MARKER_INSTANCE_MIN_CAPACITY: usize = 16;
 const DOT_RADIUS_BASE_PX: f32 = 7.0;
@@ -30,6 +32,9 @@ const MARKER_KIND_SELECTED: u32 = 0;
 const MARKER_KIND_RECENT: u32 = 1;
 // Legacy source masks and selection dots apply to every displayed copy.
 const ALL_COPIES: u32 = u32::MAX;
+// Instance tables and packed picking IDs support at most 65,535 copies.
+const MAX_COPIES: u32 = 65_535;
+const MARKER_INSTANCES_LABEL: &str = "patinae.atom_markers.instances";
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -45,18 +50,170 @@ impl AtomMarkerParams {
 }
 
 struct AtomMarkerObject {
-    selected_indices: Vec<u32>,
-    recent_indices: Vec<u32>,
-    instances: Vec<MarkerInstance>,
+    state: MarkerState,
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     capacity: usize,
 }
 
-impl AtomMarkerObject {
-    fn marker_count(&self) -> u32 {
-        self.instances.len() as u32
+/// CPU mirror of one object's marker instances.
+///
+/// Instances `..shared` are drawn for every copy. Each `CopyDraw` range is
+/// drawn only with the scene table row of its copy, so copy-limited markers
+/// cost one instance per distinct membership rather than per displayed copy.
+#[derive(Debug, Default, PartialEq)]
+struct MarkerState {
+    /// Source atoms selected in at least one copy, sorted.
+    selected_indices: Vec<u32>,
+    /// Source atoms with the recent marker bit, sorted.
+    recent_indices: Vec<u32>,
+    instances: Vec<MarkerInstance>,
+    shared: u32,
+    /// Instances of atoms selected only in some copies.
+    copy_selected: std::ops::Range<u32>,
+    /// Copy-limited instance ranges, sorted by copy.
+    draws: Vec<CopyDraw>,
+    /// Host copy ranges of `copy_selected`, compared on selection changes.
+    selected_copies: Vec<CopyAtomRange>,
+    /// Exact recent picks, compared every frame.
+    recent: Vec<RecentAtomMarker>,
+    recent_radius_scale: f32,
+}
+
+impl MarkerState {
+    fn legacy(
+        selected_indices: Vec<u32>,
+        recent_indices: Vec<u32>,
+        recent_radius_scale: f32,
+    ) -> Self {
+        let instances = marker_instances(&selected_indices, &recent_indices, recent_radius_scale);
+        Self {
+            selected_indices,
+            recent_indices,
+            shared: instances.len() as u32,
+            instances,
+            recent_radius_scale,
+            ..Self::default()
+        }
     }
+
+    /// Lays out selection dots and recent spheres with exact copy identity.
+    fn with_copies(
+        selected_indices: Vec<u32>,
+        recent_indices: Vec<u32>,
+        markers: CopyMarkers<'_>,
+        include_selection: bool,
+        recent_radius_scale: f32,
+    ) -> Self {
+        let CopySelection {
+            atoms,
+            copies,
+            partial_mask,
+        } = if include_selection {
+            markers.selection
+        } else {
+            CopySelection::default()
+        };
+        let mut instances =
+            Vec::with_capacity(selected_indices.len() + atoms.len() + markers.recent.len());
+        instances.extend(
+            selected_indices
+                .iter()
+                .copied()
+                .filter(|&atom| !is_partial_atom(partial_mask, atom))
+                .map(|atom_index| MarkerInstance {
+                    atom_index,
+                    kind: MARKER_KIND_SELECTED,
+                    radius_scale: 1.0,
+                    copy_id: ALL_COPIES,
+                }),
+        );
+        instances.extend(recent_marker_instances(
+            markers
+                .recent
+                .iter()
+                .filter(|marker| marker.instance.is_none()),
+            recent_radius_scale,
+        ));
+        let shared = instances.len() as u32;
+        // Membership is restricted by the draw range, not by instance copy IDs.
+        instances.extend(atoms.iter().map(|&atom_index| MarkerInstance {
+            atom_index,
+            kind: MARKER_KIND_SELECTED,
+            radius_scale: 1.0,
+            copy_id: ALL_COPIES,
+        }));
+        let copy_selected = shared..instances.len() as u32;
+        let mut draws = copies
+            .iter()
+            .filter(|range| {
+                range.copy < MAX_COPIES
+                    && range.start < range.end
+                    && range.end as usize <= atoms.len()
+            })
+            .map(|range| CopyDraw {
+                copy: range.copy,
+                start: shared + range.start,
+                end: shared + range.end,
+            })
+            .collect::<Vec<_>>();
+        let mut picks = markers
+            .recent
+            .iter()
+            .filter(|marker| marker.instance.is_some_and(|copy| copy < MAX_COPIES))
+            .collect::<Vec<_>>();
+        picks.sort_by_key(|marker| marker.instance);
+        for group in picks.chunk_by(|a, b| a.instance == b.instance) {
+            let start = instances.len() as u32;
+            instances.extend(recent_marker_instances(
+                group.iter().copied(),
+                recent_radius_scale,
+            ));
+            draws.push(CopyDraw {
+                copy: group[0].instance.unwrap_or_default(),
+                start,
+                end: instances.len() as u32,
+            });
+        }
+        draws.sort_by_key(|draw| draw.copy);
+        Self {
+            selected_indices,
+            recent_indices,
+            instances,
+            shared,
+            copy_selected,
+            draws,
+            selected_copies: copies.to_vec(),
+            recent: markers.recent.to_vec(),
+            recent_radius_scale,
+        }
+    }
+
+    /// Whether copy markers are unchanged; selected ranges are compared only after selection edits.
+    fn matches_copies(
+        &self,
+        markers: CopyMarkers<'_>,
+        recent_radius_scale: f32,
+        selection_changed: bool,
+    ) -> bool {
+        self.recent == markers.recent
+            && self.recent_radius_scale == recent_radius_scale
+            && (!selection_changed
+                || (self.selected_copies == markers.selection.copies
+                    && self.instances
+                        [self.copy_selected.start as usize..self.copy_selected.end as usize]
+                        .iter()
+                        .map(|instance| instance.atom_index)
+                        .eq(markers.selection.atoms.iter().copied())))
+    }
+}
+
+/// Instance range drawn only for one copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyDraw {
+    copy: u32,
+    start: u32,
+    end: u32,
 }
 
 #[repr(C)]
@@ -188,14 +345,14 @@ impl AtomMarkersPass {
     pub(crate) fn selected_indices(&self, object_id: u32) -> &[u32] {
         self.objects
             .get(&object_id)
-            .map(|object| object.selected_indices.as_slice())
+            .map(|object| object.state.selected_indices.as_slice())
             .unwrap_or(&[])
     }
 
     pub(crate) fn recent_indices(&self, object_id: u32) -> &[u32] {
         self.objects
             .get(&object_id)
-            .map(|object| object.recent_indices.as_slice())
+            .map(|object| object.state.recent_indices.as_slice())
             .unwrap_or(&[])
     }
 
@@ -207,17 +364,11 @@ impl AtomMarkersPass {
         marker_bits: &[u32],
         include_selection: bool,
         recent_radius_scale: f32,
-    ) -> bool {
+    ) -> Result<bool, BufferSizeError> {
         let (selected_indices, recent_indices) =
             collect_marker_indices(marker_bits, include_selection);
-        self.sync_indices(
-            device,
-            queue,
-            object_id,
-            selected_indices,
-            recent_indices,
-            recent_radius_scale,
-        )
+        let state = MarkerState::legacy(selected_indices, recent_indices, recent_radius_scale);
+        self.sync_instances(device, queue, object_id, state)
     }
 
     pub(crate) fn sync_object_updates(
@@ -228,14 +379,14 @@ impl AtomMarkersPass {
         marker_updates: &[MarkerUpdate],
         include_selection: bool,
         recent_radius_scale: f32,
-    ) -> bool {
+    ) -> Result<bool, BufferSizeError> {
         let (mut selected_indices, mut recent_indices) = self
             .objects
             .get(&object_id)
             .map(|object| {
                 (
-                    object.selected_indices.clone(),
-                    object.recent_indices.clone(),
+                    object.state.selected_indices.clone(),
+                    object.state.recent_indices.clone(),
                 )
             })
             .unwrap_or_default();
@@ -251,57 +402,44 @@ impl AtomMarkersPass {
                 update.bits & MARKER_RECENT != 0,
             );
         }
-        self.sync_indices(
-            device,
-            queue,
-            object_id,
-            selected_indices,
-            recent_indices,
-            recent_radius_scale,
-        )
+        let state = MarkerState::legacy(selected_indices, recent_indices, recent_radius_scale);
+        self.sync_instances(device, queue, object_id, state)
     }
 
-    fn sync_indices(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        object_id: u32,
-        selected_indices: Vec<u32>,
-        recent_indices: Vec<u32>,
-        recent_radius_scale: f32,
-    ) -> bool {
-        let instances = marker_instances(&selected_indices, &recent_indices, recent_radius_scale);
-        self.sync_instances(
-            device,
-            queue,
-            object_id,
-            selected_indices,
-            recent_indices,
-            instances,
-        )
-    }
-
-    pub(crate) fn sync_object_recent_copies(
+    /// Syncs exact copy markers.
+    ///
+    /// Without `marker_bits`, the source selection is unchanged. Selected copy
+    /// ranges are compared only when `selection_changed`, so steady frames
+    /// compare just the short recent pick list.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the sibling sync entry points"
+    )]
+    pub(crate) fn sync_object_copies(
         &mut self,
         ctx: &RenderContext,
         object_id: u32,
         marker_bits: Option<&[u32]>,
         include_selection: bool,
         recent_radius_scale: f32,
-        recent: &[RecentAtomMarker],
-    ) -> bool {
+        markers: CopyMarkers<'_>,
+        selection_changed: bool,
+    ) -> Result<bool, BufferSizeError> {
+        let selection_changed = include_selection && selection_changed;
         if marker_bits.is_none()
             && self.objects.get(&object_id).map_or_else(
-                || recent.is_empty(),
+                || {
+                    markers.recent.is_empty()
+                        && (!selection_changed || markers.selection.copies.is_empty())
+                },
                 |object| {
-                    object.instances[object.selected_indices.len()..]
-                        .iter()
-                        .copied()
-                        .eq(recent_marker_instances(recent, recent_radius_scale))
+                    object
+                        .state
+                        .matches_copies(markers, recent_radius_scale, selection_changed)
                 },
             )
         {
-            return false;
+            return Ok(false);
         }
         let (selected, recent_indices) = marker_bits.map_or_else(
             || {
@@ -312,16 +450,14 @@ impl AtomMarkersPass {
             },
             |bits| collect_marker_indices(bits, include_selection),
         );
-        let mut instances = marker_instances(&selected, &[], recent_radius_scale);
-        instances.extend(recent_marker_instances(recent, recent_radius_scale));
-        self.sync_instances(
-            &ctx.device,
-            &ctx.queue,
-            object_id,
+        let state = MarkerState::with_copies(
             selected,
             recent_indices,
-            instances,
-        )
+            markers,
+            include_selection,
+            recent_radius_scale,
+        );
+        self.sync_instances(&ctx.device, &ctx.queue, object_id, state)
     }
 
     fn sync_instances(
@@ -329,56 +465,44 @@ impl AtomMarkersPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         object_id: u32,
-        selected_indices: Vec<u32>,
-        recent_indices: Vec<u32>,
-        instances: Vec<MarkerInstance>,
-    ) -> bool {
+        state: MarkerState,
+    ) -> Result<bool, BufferSizeError> {
         let Some(existing) = self.objects.get_mut(&object_id) else {
-            if instances.is_empty() {
-                return false;
+            if state.instances.is_empty() {
+                return Ok(false);
             }
             let object = make_atom_markers_object(
                 device,
                 queue,
                 &self.bind_group_layout,
                 &self.params_buffer,
-                &selected_indices,
-                &recent_indices,
-                instances,
-            );
+                state,
+            )?;
             self.objects.insert(object_id, object);
-            return true;
+            return Ok(true);
         };
 
-        if existing.selected_indices == selected_indices
-            && existing.recent_indices == recent_indices
-            && existing.instances == instances
-        {
-            return false;
+        if existing.state == state {
+            return Ok(false);
         }
-        if instances.is_empty() {
+        if state.instances.is_empty() {
             self.objects.remove(&object_id);
-            return true;
+            return Ok(true);
         }
 
-        let marker_count = instances.len();
-        if marker_count > existing.capacity {
+        if state.instances.len() > existing.capacity {
             *existing = make_atom_markers_object(
                 device,
                 queue,
                 &self.bind_group_layout,
                 &self.params_buffer,
-                &selected_indices,
-                &recent_indices,
-                instances,
-            );
+                state,
+            )?;
         } else {
-            queue.write_buffer(&existing.buffer, 0, bytemuck::cast_slice(&instances));
-            existing.selected_indices = selected_indices;
-            existing.recent_indices = recent_indices;
-            existing.instances = instances;
+            queue.write_buffer(&existing.buffer, 0, bytemuck::cast_slice(&state.instances));
+            existing.state = state;
         }
-        true
+        Ok(true)
     }
 
     pub(crate) fn retain_objects<I>(&mut self, live_object_ids: I) -> bool
@@ -449,10 +573,24 @@ impl AtomMarkersPass {
         pass.set_bind_group(0, frame_bind_group, &[]);
         pass.set_bind_group(1, lighting_bind_group, &[]);
         for (&object_id, object) in &self.objects {
+            let state = &object.state;
             pass.set_bind_group(3, &object.bind_group, &[]);
-            for &offset in scene_store.draw_offsets(ObjectId(object_id)) {
+            let mut draws = state.draws.iter().peekable();
+            // Scene table rows of an instanced object are stored in copy order.
+            for (copy, &offset) in scene_store
+                .draw_offsets(ObjectId(object_id))
+                .iter()
+                .enumerate()
+            {
                 pass.set_bind_group(2, scene_bind_group, &[offset]);
-                pass.draw(0..6, 0..object.marker_count());
+                if state.shared > 0 {
+                    pass.draw(0..6, 0..state.shared);
+                }
+                while let Some(draw) = draws.next_if(|draw| draw.copy as usize <= copy) {
+                    if draw.copy as usize == copy {
+                        pass.draw(0..6, draw.start..draw.end);
+                    }
+                }
             }
         }
     }
@@ -463,21 +601,20 @@ fn make_atom_markers_object(
     queue: &wgpu::Queue,
     bind_group_layout: &wgpu::BindGroupLayout,
     params_buffer: &wgpu::Buffer,
-    selected_indices: &[u32],
-    recent_indices: &[u32],
-    instances: Vec<MarkerInstance>,
-) -> AtomMarkerObject {
-    let capacity = instances
-        .len()
-        .next_power_of_two()
-        .max(MARKER_INSTANCE_MIN_CAPACITY);
+    state: MarkerState,
+) -> Result<AtomMarkerObject, BufferSizeError> {
+    let limits = device.limits();
+    let limit = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    let capacity = checked_marker_instance_capacity(state.instances.len(), limit)?;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("patinae.atom_markers.instances"),
+        label: Some(MARKER_INSTANCES_LABEL),
         size: (capacity * std::mem::size_of::<MarkerInstance>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&instances));
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&state.instances));
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("patinae.atom_markers.bg"),
         layout: bind_group_layout,
@@ -492,14 +629,47 @@ fn make_atom_markers_object(
             },
         ],
     });
-    AtomMarkerObject {
-        selected_indices: selected_indices.to_vec(),
-        recent_indices: recent_indices.to_vec(),
-        instances,
+    Ok(AtomMarkerObject {
+        state,
         buffer,
         bind_group,
         capacity,
+    })
+}
+
+fn checked_marker_instance_capacity(
+    instance_count: usize,
+    limit_bytes: u64,
+) -> Result<usize, BufferSizeError> {
+    let stride = std::mem::size_of::<MarkerInstance>() as u64;
+    let required_bytes = (instance_count as u64).checked_mul(stride);
+    let Some(required_bytes) = required_bytes.filter(|&bytes| bytes <= limit_bytes) else {
+        return Err(BufferSizeError {
+            label: MARKER_INSTANCES_LABEL,
+            required_bytes,
+            limit_bytes,
+        });
+    };
+    let max_capacity = usize::try_from(limit_bytes / stride).unwrap_or(usize::MAX);
+    if max_capacity == 0 {
+        return Err(BufferSizeError {
+            label: MARKER_INSTANCES_LABEL,
+            required_bytes: Some(required_bytes.max(stride)),
+            limit_bytes,
+        });
     }
+    let capacity = instance_count
+        .checked_next_power_of_two()
+        .unwrap_or(max_capacity)
+        .max(MARKER_INSTANCE_MIN_CAPACITY)
+        .min(max_capacity);
+    Ok(capacity)
+}
+
+fn is_partial_atom(partial_mask: &[u32], atom: u32) -> bool {
+    partial_mask
+        .get((atom >> 5) as usize)
+        .is_some_and(|&word| word & (1u32 << (atom & 31)) != 0)
 }
 
 pub(crate) fn uses_selection_dots_fallback(policy: RenderMemoryPolicy) -> bool {
@@ -556,14 +726,12 @@ fn collect_marker_indices(marker_bits: &[u32], include_selection: bool) -> (Vec<
     (selected, recent)
 }
 
-fn recent_marker_instances(
-    recent: &[RecentAtomMarker],
+fn recent_marker_instances<'a>(
+    recent: impl Iterator<Item = &'a RecentAtomMarker> + 'a,
     radius_scale: f32,
-) -> impl Iterator<Item = MarkerInstance> + '_ {
+) -> impl Iterator<Item = MarkerInstance> + 'a {
     recent
-        .iter()
-        // Instance tables and packed picking IDs support at most 65,535 copies.
-        .filter(|marker| marker.instance.is_none_or(|copy| copy < 65_535))
+        .filter(|marker| marker.instance.is_none_or(|copy| copy < MAX_COPIES))
         .map(move |marker| MarkerInstance {
             atom_index: marker.atom_index,
             kind: MARKER_KIND_RECENT,
@@ -624,6 +792,102 @@ fn marker_updates_change_visible(
 fn selection_dot_radius_px(marking_width: f32) -> f32 {
     (marking_width.clamp(0.5, 20.0) * DOT_RADIUS_PER_MARKING_PX + DOT_RADIUS_BASE_PX)
         .clamp(DOT_RADIUS_MIN_PX, DOT_RADIUS_MAX_PX)
+}
+
+#[test]
+fn copy_markers_draw_limited_atoms_only_for_their_copies() {
+    let recent = [
+        RecentAtomMarker {
+            atom_index: 4,
+            instance: Some(2),
+        },
+        RecentAtomMarker {
+            atom_index: 5,
+            instance: None,
+        },
+    ];
+    // Atom 1 is selected in copies 0 and 2, atom 3 in copy 1; atom 0 everywhere.
+    let partial_mask = [(1u32 << 1) | (1u32 << 3)];
+    let markers = CopyMarkers {
+        recent: &recent,
+        selection: CopySelection {
+            atoms: &[1, 3],
+            copies: &[
+                CopyAtomRange {
+                    copy: 0,
+                    start: 0,
+                    end: 1,
+                },
+                CopyAtomRange {
+                    copy: 1,
+                    start: 1,
+                    end: 2,
+                },
+                CopyAtomRange {
+                    copy: 2,
+                    start: 0,
+                    end: 1,
+                },
+            ],
+            partial_mask: &partial_mask,
+        },
+    };
+    let state = MarkerState::with_copies(vec![0, 1, 3], vec![4, 5], markers, true, 2.0);
+    let atoms = |range: std::ops::Range<u32>| {
+        state.instances[range.start as usize..range.end as usize]
+            .iter()
+            .map(|instance| (instance.atom_index, instance.kind, instance.copy_id))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        atoms(0..state.shared),
+        [
+            (0, MARKER_KIND_SELECTED, ALL_COPIES),
+            (5, MARKER_KIND_RECENT, 0)
+        ]
+    );
+    let draws = state
+        .draws
+        .iter()
+        .map(|draw| (draw.copy, atoms(draw.start..draw.end)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        draws,
+        [
+            (0, vec![(1, MARKER_KIND_SELECTED, ALL_COPIES)]),
+            (1, vec![(3, MARKER_KIND_SELECTED, ALL_COPIES)]),
+            (2, vec![(1, MARKER_KIND_SELECTED, ALL_COPIES)]),
+            (2, vec![(4, MARKER_KIND_RECENT, 3)]),
+        ]
+    );
+    assert!(state.matches_copies(markers, 2.0, true));
+    // A copy switch with the same atom index keeps the source bits but not the ranges.
+    let switched = CopyMarkers {
+        selection: CopySelection {
+            copies: &markers.selection.copies[1..],
+            ..markers.selection
+        },
+        ..markers
+    };
+    assert!(state.matches_copies(switched, 2.0, false));
+    assert!(!state.matches_copies(switched, 2.0, true));
+    // Without selection dots only the recent picks are kept.
+    let recent_only = MarkerState::with_copies(vec![], vec![4, 5], markers, false, 2.0);
+    assert!(recent_only.draws.iter().all(|draw| draw.copy == 2));
+    assert_eq!(recent_only.copy_selected, 1..1);
+}
+
+#[test]
+fn marker_instance_capacity_clamps_and_rejects_limit_overflow() {
+    let stride = std::mem::size_of::<MarkerInstance>() as u64;
+    assert_eq!(
+        checked_marker_instance_capacity(20, 24 * stride).unwrap(),
+        24
+    );
+    let err = checked_marker_instance_capacity(25, 24 * stride).unwrap_err();
+    assert_eq!(err.required_bytes, Some(25 * stride));
+    assert_eq!(err.limit_bytes, 24 * stride);
 }
 
 #[cfg(test)]

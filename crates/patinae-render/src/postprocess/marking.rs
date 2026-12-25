@@ -12,6 +12,7 @@ use crate::frame::MARKING_MASK_FORMAT;
 use crate::shader_source;
 
 pub const MAX_MARKING_OBJECTS: usize = 4096;
+const MARKING_OBJECT_OFFSETS_LABEL: &str = "patinae.marking.object_offsets";
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -55,7 +56,7 @@ impl MarkingPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let object_offsets_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("patinae.marking.object_offsets"),
+            label: Some(MARKING_OBJECT_OFFSETS_LABEL),
             size: (MAX_MARKING_OBJECTS * std::mem::size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -172,6 +173,43 @@ impl MarkingPass {
                 inv_size_radii: [1.0 / width, 1.0 / height, rim_px, 0.0],
             }),
         );
+    }
+
+    // The following optional table extends the offsets binding only for objects
+    // whose copies disagree on selection. A row contains the last one-based
+    // copy id, a pointer to the precomputed partial-selection bitset and a pair
+    // of offsets for each copy's sorted list of restricted atoms. Equal lists
+    // share their storage.
+    pub(crate) fn sync_copy_selections(
+        &mut self,
+        ctx: &RenderContext,
+        objects: &[crate::RenderObjectInput<'_>],
+    ) -> Result<bool, crate::BufferSizeError> {
+        let limits = ctx.device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let table = build_copy_selection_table(objects, limit)?;
+        let offset = (MAX_MARKING_OBJECTS * std::mem::size_of::<u32>()) as u64;
+        let size = offset + std::mem::size_of_val(table.as_slice()) as u64;
+        let resize = self.object_offsets_buffer.size() < size
+            || (table.is_empty() && self.object_offsets_buffer.size() > offset);
+        if resize {
+            self.object_offsets_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(MARKING_OBJECT_OFFSETS_LABEL),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !table.is_empty() {
+            ctx.queue.write_buffer(
+                &self.object_offsets_buffer,
+                offset,
+                bytemuck::cast_slice(&table),
+            );
+        }
+        Ok(resize)
     }
 
     pub fn upload_object_offsets<I>(&self, queue: &wgpu::Queue, offsets: I)
@@ -348,4 +386,150 @@ fn make_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn build_copy_selection_table(
+    objects: &[crate::RenderObjectInput<'_>],
+    limit_bytes: u64,
+) -> Result<Vec<u32>, crate::BufferSizeError> {
+    // Use the same borrowed entries for sizing and writing. No table is
+    // allocated until the combined buffer and all word offsets fit.
+    let entries = objects.iter().filter_map(|object| {
+        let selection = object.copy_markers?.selection;
+        let last = selection.copies.last()?;
+        let id = object.object_id.0 as usize;
+        if selection.atoms.is_empty() || id >= MAX_MARKING_OBJECTS || last.copy >= u16::MAX as u32 {
+            return None;
+        }
+        let count = last.copy as usize + 1;
+        let mask_words = object.molecule.atom_count().div_ceil(32);
+        Some((id, selection, count, mask_words))
+    });
+    let mut total_words = 0usize;
+    for (_, selection, count, mask_words) in entries.clone() {
+        if total_words == 0 {
+            total_words = MAX_MARKING_OBJECTS;
+        }
+        let entry_words = 2usize
+            .checked_add(count * 2)
+            .and_then(|words| words.checked_add(mask_words))
+            .and_then(|words| words.checked_add(selection.atoms.len()));
+        let Some(next_total) = entry_words.and_then(|words| total_words.checked_add(words)) else {
+            return Err(crate::BufferSizeError {
+                label: MARKING_OBJECT_OFFSETS_LABEL,
+                required_bytes: None,
+                limit_bytes,
+            });
+        };
+        total_words = next_total;
+    }
+
+    if total_words == 0 {
+        return Ok(Vec::new());
+    }
+
+    let offset_bytes = (MAX_MARKING_OBJECTS * std::mem::size_of::<u32>()) as u64;
+    let required_bytes = (total_words as u64)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .and_then(|bytes| offset_bytes.checked_add(bytes));
+    let pointer_fits = MAX_MARKING_OBJECTS
+        .checked_add(total_words)
+        .and_then(|words| u32::try_from(words).ok())
+        .is_some();
+    if !pointer_fits || required_bytes.is_none_or(|bytes| bytes > limit_bytes) {
+        return Err(crate::BufferSizeError {
+            label: MARKING_OBJECT_OFFSETS_LABEL,
+            required_bytes,
+            limit_bytes,
+        });
+    }
+
+    let mut table = Vec::with_capacity(total_words);
+    table.resize(MAX_MARKING_OBJECTS, 0u32);
+    // Pointers are absolute word indices in the combined buffer.
+    let absolute = |pos: usize| (MAX_MARKING_OBJECTS + pos) as u32;
+    for (id, selection, count, mask_words) in entries {
+        let base = table.len();
+        table[id] = absolute(base);
+        let union = base + 2 + count * 2;
+        let atoms = union + mask_words;
+        table.resize(atoms, 0);
+        table[base] = count as u32;
+        table[base + 1] = absolute(union);
+        for range in selection.copies {
+            if (range.copy as usize) < count
+                && range.start < range.end
+                && range.end as usize <= selection.atoms.len()
+            {
+                let i = base + 2 + range.copy as usize * 2;
+                table[i] = absolute(atoms + range.start as usize);
+                table[i + 1] = absolute(atoms + range.end as usize);
+            }
+        }
+        let copy_len = selection.partial_mask.len().min(mask_words);
+        table[union..union + copy_len].copy_from_slice(&selection.partial_mask[..copy_len]);
+        table.extend_from_slice(selection.atoms);
+    }
+    Ok(table)
+}
+
+#[test]
+fn copy_selection_table_reuses_partial_mask_and_checks_limit() {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, DirtyFlags, Element, MoleculeBuilder, RepMask};
+
+    let molecule = MoleculeBuilder::new("m")
+        .add_atom(Atom::new("CA", Element::Carbon), Vec3::new(0.0, 0.0, 0.0))
+        .add_atom(Atom::new("CB", Element::Carbon), Vec3::new(1.0, 0.0, 0.0))
+        .build();
+    let coord_set = molecule.current_coord_set().unwrap();
+    let colors = [[1.0; 4]; 2];
+    let partial_mask = [1u32 << 1];
+    let copies = [crate::CopyAtomRange {
+        copy: 1,
+        start: 0,
+        end: 1,
+    }];
+    let object = crate::RenderObjectInput {
+        object_id: crate::ObjectId(3),
+        instances: None,
+        molecule: &molecule,
+        coord_set,
+        transform: crate::IDENTITY_TRANSFORM,
+        visible_reps: RepMask::SPHERES,
+        draw_reps: RepMask::SPHERES,
+        object_settings: None,
+        colors: crate::RenderAtomColors::Separate {
+            base: &colors,
+            reps: &[],
+        },
+        atom_markers: &[],
+        copy_markers: Some(crate::CopyMarkers {
+            recent: &[],
+            selection: crate::CopySelection {
+                atoms: &[1],
+                copies: &copies,
+                partial_mask: &partial_mask,
+            },
+        }),
+        marker_updates: &[],
+        has_markers: true,
+        lod: crate::SceneLod::Auto,
+        dirty: DirtyFlags::SELECTION,
+    };
+
+    let objects = [object];
+    let table = build_copy_selection_table(&objects, 1024 * 1024).unwrap();
+    let base = table[3] as usize - MAX_MARKING_OBJECTS;
+    assert_eq!(table[base], 2);
+    let union = table[base + 1] as usize - MAX_MARKING_OBJECTS;
+    assert_eq!(table[union], 1u32 << 1);
+    let start = table[base + 4] as usize - MAX_MARKING_OBJECTS;
+    let end = table[base + 5] as usize - MAX_MARKING_OBJECTS;
+    assert_eq!(&table[start..end], &[1]);
+
+    let required = ((MAX_MARKING_OBJECTS + table.len()) * std::mem::size_of::<u32>()) as u64;
+    let err = build_copy_selection_table(&objects, required - 4).unwrap_err();
+    assert_eq!(err.required_bytes, Some(required));
+    assert_eq!(err.limit_bytes, required - 4);
 }

@@ -1,1035 +1,593 @@
 //! Selection expression evaluator
 //!
-//! Evaluates parsed selection expressions against molecules in a context.
+//! Expressions are evaluated over rows. A row is one evaluation context limited
+//! to its physical atoms: a molecule, or one copy of an instanced molecule.
+//! Every node result stays inside those atoms, so complements, grouping and
+//! bond traversal never reach atoms that a copy lacks. Distance and coordinate
+//! selectors compare positions across all rows. Single-context evaluation is
+//! the one-row case with coordinates from the context state.
 
+mod geometry;
+mod groups;
 mod hierarchy;
+mod properties;
 
-use hierarchy::ResidueQuery;
-
-use ahash::AHashSet;
+use ahash::AHashMap;
 use lin_alg::f32::Vec3;
-use patinae_mol::{
-    spatial::SpatialGrid, three_to_one, Atom, AtomFlags, AtomIndex, SecondaryStructure,
-};
+use patinae_mol::{AtomIndex, InstanceTable, ObjectMolecule};
+use std::borrow::Borrow;
 
-use crate::ast::{CompareOp, MacroSpec, PropertyValue, SelectionExpr};
+use crate::ast::SelectionExpr;
 use crate::context::EvalContext;
 use crate::error::{EvalError, EvalResult};
-use crate::pattern::Pattern;
+use crate::pattern::{IntSpec, Pattern};
 use crate::result::SelectionResult;
+
+use geometry::{checked_distance, StateCoords};
+use groups::{bycalpha, bychain, bymolecule, byres, bysegment, extend, neighbors};
+use hierarchy::ResidueQuery;
+use properties::eval_leaf;
+
+/// One mask per evaluated row, in row order.
+type Masks = Vec<SelectionResult>;
 
 /// Evaluate a selection expression against a context
 pub fn evaluate(expr: &SelectionExpr, ctx: &EvalContext) -> EvalResult<SelectionResult> {
     if ctx.molecule_count() == 0 {
         return Err(EvalError::NoMolecules);
     }
-
-    eval_expr(expr, ctx)
+    let coords = StateCoords::new(ctx);
+    Rows::new(std::slice::from_ref(ctx), |_, atom| coords.get(atom))
+        .evaluate(expr)?
+        .pop()
+        .ok_or_else(|| EvalError::Internal("missing row result".to_string()))
 }
 
-/// Internal evaluation dispatcher
-fn eval_expr(expr: &SelectionExpr, ctx: &EvalContext) -> EvalResult<SelectionResult> {
-    match expr {
-        // Logical operators
-        SelectionExpr::And(left, right) => {
-            if let Some(query) = ResidueQuery::from_expr(expr) {
-                return Ok(query.select(ctx));
-            }
-            let mut selected = eval_expr(left, ctx)?;
-            selected.intersect_with(&eval_expr(right, ctx)?);
-            Ok(selected)
-        }
-        SelectionExpr::Or(left, right) => {
-            let mut selected = eval_expr(left, ctx)?;
-            append_union(right, ctx, &mut selected)?;
-            Ok(selected)
-        }
-        SelectionExpr::Not(inner) => {
-            let result = eval_expr(inner, ctx)?;
-            Ok(result.complement())
-        }
-
-        // Property selectors
-        SelectionExpr::Name(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.name, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Resn(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.residue.resn, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Resi(spec) => Ok(ResidueQuery::all_chains(spec).select(ctx)),
-        SelectionExpr::Chain(pattern) => hierarchy::chain(ctx, pattern),
-        SelectionExpr::Segi(pattern) => hierarchy::segi(ctx, pattern),
-        SelectionExpr::Elem(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(atom.element.symbol(), !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Alt(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.alt.to_string(), !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Model(pattern) => hierarchy::model(ctx, pattern),
-        SelectionExpr::Index(spec) => hierarchy::index(ctx, spec),
-        SelectionExpr::Id(spec) => eval_property(ctx, |atom, _| spec.matches(atom.id)),
-        SelectionExpr::Rank(spec) => eval_property(ctx, |atom, _| spec.matches(atom.rank)),
-        SelectionExpr::SecondaryStructure(pattern) => eval_property(ctx, |atom, _| {
-            let ss_str = match atom.ss_type {
-                SecondaryStructure::Helix => "H",
-                SecondaryStructure::Sheet => "S",
-                SecondaryStructure::Loop => "L",
-                SecondaryStructure::Turn => "T",
-                SecondaryStructure::Helix310 => "G",
-                SecondaryStructure::HelixPi => "I",
-                SecondaryStructure::Bend => "B",
-                SecondaryStructure::NucleicRibbon => "N",
-            };
-            pattern.matches(ss_str, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Instance(spec) => {
-            let mut result = SelectionResult::none(ctx.total_atoms());
-            if let Some(table) = ctx.instances {
-                for (copy, _) in table.copies.iter().enumerate() {
-                    if !spec.matches(copy as i32 + 1)
-                        || ctx
-                            .active_instance
-                            .is_some_and(|active| active != copy as u32)
-                    {
-                        continue;
-                    }
-                    for atom in 0..ctx.total_atoms() {
-                        let index = patinae_mol::AtomIndex::from(atom);
-                        if table.contains(copy as u32, index.0, ctx.total_atoms()) {
-                            result.set(index);
-                        }
-                    }
-                }
-            }
-            Ok(result)
-        }
-        SelectionExpr::State(spec) => {
-            eval_property(ctx, |atom, _| spec.matches(atom.discrete_state))
-        }
-        SelectionExpr::Flag(spec) => eval_property(ctx, |atom, _| {
-            // Check if any flag in the spec matches
-            spec.items.iter().any(|item| match item {
-                crate::pattern::IntItem::Single(flag) => {
-                    (atom.state.flags.bits() & (1 << flag)) != 0
-                }
-                crate::pattern::IntItem::Range(start, end) => {
-                    (*start..=*end).any(|flag| (atom.state.flags.bits() & (1 << flag)) != 0)
-                }
-            })
-        }),
-        SelectionExpr::Rep(pattern) => eval_property(ctx, |atom, _| {
-            // Map representation names to their bitmask values
-            use patinae_mol::RepMask;
-            let rep_map: &[(&str, RepMask)] = &[
-                ("lines", RepMask::LINES),
-                ("line", RepMask::LINES),
-                ("spheres", RepMask::SPHERES),
-                ("sphere", RepMask::SPHERES),
-                ("surface", RepMask::SURFACE),
-                ("surf", RepMask::SURFACE),
-                ("labels", RepMask::LABELS),
-                ("label", RepMask::LABELS),
-                ("nonbonded", RepMask::NONBONDED),
-                ("nb_spheres", RepMask::NONBONDED),
-                ("cartoon", RepMask::CARTOON),
-                ("cart", RepMask::CARTOON),
-                ("ribbon", RepMask::RIBBON),
-                ("ribb", RepMask::RIBBON),
-                ("sticks", RepMask::STICKS),
-                ("stick", RepMask::STICKS),
-                ("mesh", RepMask::MESH),
-                ("dots", RepMask::DOTS),
-                ("dot", RepMask::DOTS),
-            ];
-            // Check if the atom has the specific representation visible
-            rep_map.iter().any(|(rep_name, rep_mask)| {
-                pattern.matches(rep_name, !ctx.options.ignore_case)
-                    && atom.repr.visible_reps.is_visible(*rep_mask)
-            })
-        }),
-        SelectionExpr::Color(pattern) => {
-            let matcher = ColorMatcher::new(pattern, ctx);
-            eval_property(ctx, |atom, _| matcher.matches(atom.repr.colors.base))
-        }
-        SelectionExpr::CartoonColor(pattern) => {
-            let matcher = ColorMatcher::new(pattern, ctx);
-            eval_property(ctx, |atom, _| matcher.matches(atom.repr.colors.cartoon))
-        }
-        SelectionExpr::RibbonColor(pattern) => {
-            let matcher = ColorMatcher::new(pattern, ctx);
-            eval_property(ctx, |atom, _| matcher.matches(atom.repr.colors.ribbon))
-        }
-        SelectionExpr::Label(pattern) => eval_property(ctx, |_, info| {
-            ctx.atom_labels(info.global_idx)
-                .any(|label| pattern.matches(label, !ctx.options.ignore_case))
-        }),
-        SelectionExpr::Custom(pattern) => eval_property(ctx, |atom, _| {
-            // Custom properties would need additional support
-            pattern.matches(&atom.repr.text_type, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::TextType(pattern) => eval_property(ctx, |atom, _| {
-            pattern.matches(&atom.repr.text_type, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::NumericType(pattern) => eval_property(ctx, |atom, _| {
-            // Numeric type is typically an integer
-            pattern.matches(&atom.repr.text_type, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::Stereo(pattern) => eval_property(ctx, |atom, _| {
-            let stereo_str = format!("{:?}", atom.stereo);
-            pattern.matches(&stereo_str, !ctx.options.ignore_case)
-        }),
-        SelectionExpr::PepSeq(pattern) => eval_pepseq(ctx, pattern),
-
-        // Numeric comparisons
-        SelectionExpr::BFactor(op, val) => {
-            eval_property(ctx, |atom, _| op.compare_f32(atom.b_factor, *val))
-        }
-        SelectionExpr::Occupancy(op, val) => {
-            eval_property(ctx, |atom, _| op.compare_f32(atom.occupancy, *val))
-        }
-        SelectionExpr::PartialCharge(op, val) => {
-            eval_property(ctx, |atom, _| op.compare_f32(atom.partial_charge, *val))
-        }
-        SelectionExpr::FormalCharge(op, val) => eval_property(ctx, |atom, _| {
-            op.compare_i32(atom.formal_charge as i32, *val)
-        }),
-        SelectionExpr::X(op, val) => eval_coord(ctx, |coord| op.compare_f32(coord.x, *val)),
-        SelectionExpr::Y(op, val) => eval_coord(ctx, |coord| op.compare_f32(coord.y, *val)),
-        SelectionExpr::Z(op, val) => eval_coord(ctx, |coord| op.compare_f32(coord.z, *val)),
-
-        // Property access
-        SelectionExpr::Property(name, op, value) => eval_generic_property(ctx, name, *op, value),
-
-        // Special selections
-        SelectionExpr::All => Ok(SelectionResult::all(ctx.total_atoms())),
-        SelectionExpr::None => Ok(SelectionResult::none(ctx.total_atoms())),
-        SelectionExpr::Visible => eval_property(ctx, |atom, _| atom.repr.visible_reps.0 != 0),
-        SelectionExpr::Enabled => eval_property(ctx, |atom, _| !atom.repr.masked),
-        SelectionExpr::Hydrogens => eval_property(ctx, |atom, _| atom.element.is_hydrogen()),
-        SelectionExpr::Hetatm => eval_property(ctx, |atom, _| atom.state.hetatm),
-        SelectionExpr::Bonded => eval_property(ctx, |atom, _| atom.state.bonded),
-        SelectionExpr::Polymer => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::POLYMER))
-        }
-        SelectionExpr::PolymerProtein => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::PROTEIN))
-        }
-        SelectionExpr::PolymerNucleic => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::NUCLEIC))
-        }
-        SelectionExpr::Organic => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::ORGANIC))
-        }
-        SelectionExpr::Inorganic => eval_property(ctx, |atom, _| {
-            atom.state.flags.contains(AtomFlags::INORGANIC)
-        }),
-        SelectionExpr::Solvent => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::SOLVENT))
-        }
-        SelectionExpr::Metals => eval_property(ctx, |atom, _| atom.element.is_metal()),
-        SelectionExpr::Backbone => eval_property(ctx, |atom, _| atom.is_backbone()),
-        SelectionExpr::Sidechain => eval_property(ctx, |atom, _| atom.is_sidechain()),
-        SelectionExpr::Donors => eval_property(ctx, |atom, _| atom.state.hb_donor),
-        SelectionExpr::Acceptors => eval_property(ctx, |atom, _| atom.state.hb_acceptor),
-        SelectionExpr::Delocalized => eval_property(ctx, |_atom, _| {
-            // Simplified: check if atom is in aromatic system
-            // In reality, this needs bond analysis
-            false
-        }),
-        SelectionExpr::Fixed => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::FIX))
-        }
-        SelectionExpr::Restrained => eval_property(ctx, |atom, _| {
-            atom.state.flags.contains(AtomFlags::RESTRAIN)
-        }),
-        SelectionExpr::Masked => eval_property(ctx, |atom, _| atom.repr.masked),
-        SelectionExpr::Protected => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::EXCLUDE))
-        }
-        SelectionExpr::Present => eval_present(ctx),
-        SelectionExpr::Guide => {
-            eval_property(ctx, |atom, _| atom.state.flags.contains(AtomFlags::GUIDE))
-        }
-        SelectionExpr::Origin => {
-            // Origin is a special point, not atom selection
-            // Return empty for now - needs special handling in distance ops
-            Ok(SelectionResult::none(ctx.total_atoms()))
-        }
-        SelectionExpr::Center => {
-            // Center is a special point, not atom selection
-            Ok(SelectionResult::none(ctx.total_atoms()))
-        }
-
-        // Distance-based operators
-        SelectionExpr::Around(dist, inner) => eval_around(ctx, *dist, inner),
-        SelectionExpr::Expand(dist, inner) => eval_expand(ctx, *dist, inner),
-        SelectionExpr::Extend(n, inner) => eval_extend(ctx, *n, inner),
-        SelectionExpr::Gap(dist, inner) => eval_gap(ctx, *dist, inner),
-        SelectionExpr::Within(dist, source, target) => eval_within(ctx, *dist, source, target),
-        SelectionExpr::Beyond(dist, source, target) => eval_beyond(ctx, *dist, source, target),
-        SelectionExpr::NearTo(dist, source, target) => eval_near_to(ctx, *dist, source, target),
-
-        // Grouping operators
-        SelectionExpr::ByRes(inner) => eval_byres(ctx, inner),
-        SelectionExpr::ByChain(inner) => eval_bychain(ctx, inner),
-        SelectionExpr::ByObject(inner) => eval_byobject(ctx, inner),
-        SelectionExpr::ByMolecule(inner) => eval_bymolecule(ctx, inner),
-        SelectionExpr::BySegment(inner) => eval_bysegment(ctx, inner),
-        SelectionExpr::ByFragment(inner) => eval_byfragment(ctx, inner),
-        SelectionExpr::ByCAlpha(inner) => eval_bycalpha(ctx, inner),
-        SelectionExpr::ByRing(inner) => eval_byring(ctx, inner),
-        SelectionExpr::ByCell(inner) => eval_bycell(ctx, inner),
-
-        // Neighbor operators
-        SelectionExpr::Neighbor(inner) => eval_neighbor(ctx, inner),
-        SelectionExpr::BoundTo(inner) => eval_bound_to(ctx, inner),
-
-        // Position operators
-        SelectionExpr::First(inner) => eval_first(ctx, inner),
-        SelectionExpr::Last(inner) => eval_last(ctx, inner),
-
-        // Set operators
-        SelectionExpr::Like(left, right) => eval_like(ctx, left, right),
-        SelectionExpr::In(left, right) => eval_in(ctx, left, right),
-
-        // References
-        SelectionExpr::Selection(name) => {
-            // First try as named selection
-            if let Some(result) = ctx.get_selection(name) {
-                return Ok(result.clone());
-            }
-            // Fall back to model/object name matching (like "model name")
-            let pattern = Pattern::Exact(name.clone());
-            let result = hierarchy::model(ctx, &pattern)?;
-            if result.count() > 0 {
-                Ok(result)
-            } else {
-                // Neither named selection nor model found with atoms
-                Err(EvalError::SelectionNotFound(name.clone()))
-            }
-        }
-        SelectionExpr::Macro(spec) => eval_macro(ctx, spec),
-    }
-}
-
-/// Compile names and literals once, before scanning atoms.
-enum ColorMatcher<'a> {
-    Exact(Option<patinae_color::ColorValue>),
-    List(Vec<Self>),
-    Range(u32, u32),
-    Text(&'a Pattern, &'a patinae_color::NamedPalette, bool),
-}
-
-impl<'a> ColorMatcher<'a> {
-    fn new(pattern: &'a Pattern, ctx: &'a EvalContext) -> Self {
-        match pattern {
-            Pattern::Exact(text) => Self::Exact(ctx.palette().parse_color(text).ok()),
-            Pattern::List(items) => Self::List(items.iter().map(|p| Self::new(p, ctx)).collect()),
-            Pattern::Range(start, end) => match (start.parse(), end.parse()) {
-                (Ok(start), Ok(end)) => Self::Range(start, end),
-                _ => Self::Text(pattern, ctx.palette(), !ctx.options.ignore_case),
-            },
-            _ => Self::Text(pattern, ctx.palette(), !ctx.options.ignore_case),
-        }
-    }
-
-    fn matches(&self, color: patinae_color::ColorValue) -> bool {
-        match self {
-            Self::Exact(value) => *value == Some(color),
-            Self::List(items) => items.iter().any(|item| item.matches(color)),
-            Self::Range(start, end) => color
-                .palette_index()
-                .is_some_and(|id| (*start..=*end).contains(&id)),
-            Self::Text(pattern, palette, sensitive) => {
-                pattern.matches(&palette.format_color(color), *sensitive)
-                    || pattern.matches(&color.to_string(), *sensitive)
-                    || color
-                        .palette_index()
-                        .is_some_and(|id| pattern.matches(&id.to_string(), *sensitive))
-            }
-        }
-    }
-}
-
-/// Information about an atom during evaluation
-struct AtomInfo {
-    global_idx: usize,
-    mol_idx: usize,
-}
-
-/// Evaluate a property-based selection
-fn eval_property<F>(ctx: &EvalContext, predicate: F) -> EvalResult<SelectionResult>
-where
-    F: Fn(&Atom, &AtomInfo) -> bool,
-{
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol_idx, (mol, offset)) in ctx.molecules_with_offsets().enumerate() {
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            let global_idx = offset + local_idx;
-            let info = AtomInfo {
-                global_idx,
-                mol_idx,
-            };
-            if predicate(atom, &info) {
-                result.set_index(global_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate a coordinate-based selection
-fn eval_coord<F>(ctx: &EvalContext, predicate: F) -> EvalResult<SelectionResult>
-where
-    F: Fn(Vec3) -> bool,
-{
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for (local_idx, _atom) in mol.atoms().enumerate() {
-                if let Some(coord) = cs.get_atom_coord(AtomIndex(local_idx as u32)) {
-                    if predicate(coord) {
-                        result.set_index(offset + local_idx);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Append disjuncts directly to the destination bitset. A union of residues
-/// from different chains needs only one molecule-sized allocation.
-fn append_union(
+/// Evaluates an expression over physical scene rows.
+///
+/// Each row is, or borrows, a prepared context for one molecule or one copy of an instanced
+/// molecule, with that row's state, named masks and labels. Copies of one
+/// instanced molecule share the same `ObjectMolecule`; `byobject` expands to all
+/// of them. `coord(row, atom)` returns the world position of an atom in a row.
+/// Distance and coordinate selectors use it and therefore act across objects
+/// and copies. All other selectors act within a row and never reach atoms
+/// outside the row's copy. `first` and `last` follow row order.
+///
+/// Returns one source-indexed mask per row, in row order.
+///
+/// # Errors
+/// Returns [`EvalError::NoMolecules`] without rows, [`EvalError::InvalidDistance`]
+/// for a negative or non-finite radius, and the first other evaluation error.
+/// A reference fails only when no row resolves it.
+pub fn evaluate_scene<'a, R: Borrow<EvalContext<'a>>>(
     expr: &SelectionExpr,
-    ctx: &EvalContext,
-    result: &mut SelectionResult,
-) -> EvalResult<()> {
-    if let SelectionExpr::Or(left, right) = expr {
-        append_union(left, ctx, result)?;
-        append_union(right, ctx, result)?;
-    } else if let Some(query) = ResidueQuery::from_expr(expr) {
-        query.select_into(ctx, result);
-    } else {
-        result.union_with(&eval_expr(expr, ctx)?);
+    rows: &[R],
+    coord: impl Fn(usize, AtomIndex) -> Option<Vec3>,
+) -> EvalResult<Vec<SelectionResult>> {
+    if rows.is_empty() {
+        return Err(EvalError::NoMolecules);
     }
-    Ok(())
+    Rows::new(rows, coord).evaluate(expr)
 }
 
-/// Evaluate peptide sequence selection (single-letter amino acid codes)
-fn eval_pepseq(ctx: &EvalContext, pattern: &Pattern) -> EvalResult<SelectionResult> {
-    let mut result = SelectionResult::new(ctx.total_atoms());
+/// Atoms present in the context's active copy; `None` means every atom.
+fn physical_atoms(ctx: &EvalContext) -> Option<SelectionResult> {
+    let (Some(table), Some(copy)) = (ctx.instances, ctx.active_instance) else {
+        return None;
+    };
+    let count = ctx.total_atoms();
+    match table.copy_indices(copy) {
+        Some([]) => None,
+        Some(indices) => Some(SelectionResult::from_indices(
+            count,
+            indices.iter().map(|&index| AtomIndex(index)),
+        )),
+        None => Some(SelectionResult::none(count)),
+    }
+}
 
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if let Some(code) = three_to_one(&atom.residue.resn) {
-                if pattern.matches(&code.to_string(), !ctx.options.ignore_case) {
-                    result.set_index(offset + local_idx);
-                }
+/// Inputs that fix copy-independent results of a single-molecule row.
+#[derive(PartialEq, Eq, Hash)]
+struct ClassKey {
+    molecule: *const ObjectMolecule,
+    state: usize,
+    ignore_case: bool,
+    ignore_case_chain: bool,
+    palette: *const patinae_color::NamedPalette,
+    copy_group: Option<(*const InstanceTable, u32)>,
+}
+
+impl ClassKey {
+    fn of(ctx: &EvalContext) -> Option<Self> {
+        let molecule = single_molecule(ctx)?;
+        Some(Self {
+            molecule: std::ptr::from_ref(molecule),
+            state: ctx.effective_state(molecule),
+            ignore_case: ctx.options.ignore_case,
+            ignore_case_chain: ctx.options.ignore_case_chain,
+            palette: std::ptr::from_ref(ctx.palette()),
+            copy_group: match (ctx.instances, ctx.active_instance) {
+                (Some(table), Some(copy)) => Some((
+                    std::ptr::from_ref(table),
+                    table
+                        .copies
+                        .get(copy as usize)
+                        .map_or(u32::MAX, |instance| instance.group),
+                )),
+                _ => None,
+            },
+        })
+    }
+}
+
+fn single_molecule<'c>(ctx: &'c EvalContext) -> Option<&'c ObjectMolecule> {
+    (ctx.molecule_count() == 1)
+        .then(|| ctx.first_molecule())
+        .flatten()
+}
+
+/// Rows with their physical atoms and classes of rows with identical local inputs.
+struct Rows<'r, R, C> {
+    rows: &'r [R],
+    coord: C,
+    /// Class of each row. Rows of one class share molecule, state, matching
+    /// options and physical atoms, so row-invariant nodes agree on them.
+    class: Vec<usize>,
+    /// Number of classes.
+    class_count: usize,
+    /// Physical atoms of each class; `None` means every atom.
+    domains: Vec<Option<SelectionResult>>,
+}
+
+impl<'r, 'a, R, C> Rows<'r, R, C>
+where
+    R: Borrow<EvalContext<'a>>,
+    C: Fn(usize, AtomIndex) -> Option<Vec3>,
+{
+    fn new(rows: &'r [R], coord: C) -> Self {
+        if rows.len() == 1
+            || rows
+                .iter()
+                .all(|ctx| ctx.borrow().active_instance.is_none())
+        {
+            // Only copies can share a class or need their physical domain clipped.
+            return Self {
+                rows,
+                coord,
+                class: Vec::new(),
+                class_count: rows.len(),
+                domains: physical_atoms(rows[0].borrow())
+                    .map_or_else(Vec::new, |mask| vec![Some(mask)]),
+            };
+        }
+        let mut keys = AHashMap::new();
+        let mut class = Vec::with_capacity(rows.len());
+        let mut domains = Vec::new();
+        for ctx in rows.iter().map(Borrow::borrow) {
+            let key = ClassKey::of(ctx);
+            let shared = key.as_ref().and_then(|key| keys.get(key).copied());
+            let position = shared.unwrap_or_else(|| {
+                domains.push(physical_atoms(ctx));
+                domains.len() - 1
+            });
+            if let (None, Some(key)) = (shared, key) {
+                keys.insert(key, position);
             }
+            class.push(position);
+        }
+        Self {
+            rows,
+            coord,
+            class,
+            class_count: domains.len(),
+            domains,
         }
     }
 
-    Ok(result)
-}
+    fn ctx(&self, row: usize) -> &EvalContext<'a> {
+        self.rows[row].borrow()
+    }
 
-/// Evaluate generic property access
-fn eval_generic_property(
-    ctx: &EvalContext,
-    name: &str,
-    op: CompareOp,
-    value: &PropertyValue,
-) -> EvalResult<SelectionResult> {
-    // Map property names to atom fields
-    match name.to_lowercase().as_str() {
-        "b" | "b_factor" => {
-            if let PropertyValue::Float(v) = value {
-                eval_property(ctx, |atom, _| op.compare_f32(atom.b_factor, *v))
-            } else {
-                Err(EvalError::TypeMismatch {
-                    expected: "float".to_string(),
-                    got: format!("{:?}", value),
+    fn evaluate(&self, expr: &SelectionExpr) -> EvalResult<Masks> {
+        if self.rows.len() == 1 {
+            return self.eval(expr, &[0]);
+        }
+        let rows: Vec<usize> = (0..self.rows.len()).collect();
+        self.eval(expr, &rows)
+    }
+
+    fn domain(&self, row: usize) -> Option<&SelectionResult> {
+        if self.class.is_empty() {
+            return self.domains.first()?.as_ref();
+        }
+        self.domains[self.class[row]].as_ref()
+    }
+
+    fn clip(&self, row: usize, mut mask: SelectionResult) -> SelectionResult {
+        if let Some(domain) = self.domain(row) {
+            mask.intersect_with(domain);
+        }
+        mask
+    }
+
+    /// Replaces each row's mask with `apply(row, mask)` clipped to its physical atoms.
+    fn clip_all(
+        &self,
+        sel: &[usize],
+        masks: &mut Masks,
+        apply: impl Fn(usize, SelectionResult) -> SelectionResult,
+    ) {
+        for (&row, mask) in sel.iter().zip(masks.iter_mut()) {
+            *mask = self.clip(row, apply(row, std::mem::take(mask)));
+        }
+    }
+
+    fn physical(&self, row: usize) -> SelectionResult {
+        self.domain(row)
+            .cloned()
+            .unwrap_or_else(|| SelectionResult::all(self.ctx(row).total_atoms()))
+    }
+
+    fn for_each_physical(&self, row: usize, visit: impl FnMut(usize)) {
+        match self.domain(row) {
+            Some(domain) => domain.raw_indices().for_each(visit),
+            None => (0..self.ctx(row).total_atoms()).for_each(visit),
+        }
+    }
+
+    fn empty(&self, sel: &[usize]) -> Masks {
+        sel.iter()
+            .map(|&row| SelectionResult::new(self.ctx(row).total_atoms()))
+            .collect()
+    }
+
+    /// Evaluates `expr` for the rows `sel`, once per class when rows cannot differ.
+    fn eval(&self, expr: &SelectionExpr, sel: &[usize]) -> EvalResult<Masks> {
+        if sel.len() > self.class_count && is_row_invariant(expr) {
+            let mut slot = vec![usize::MAX; self.class_count];
+            let mut shared_rows = Vec::with_capacity(self.class_count);
+            for &row in sel {
+                let class = self.class[row];
+                if slot[class] == usize::MAX {
+                    slot[class] = shared_rows.len();
+                    shared_rows.push(row);
+                }
+            }
+            let shared: Vec<_> = self
+                .eval_node(expr, &shared_rows)?
+                .into_iter()
+                .map(SelectionResult::into_shared)
+                .collect();
+            return Ok(sel
+                .iter()
+                .map(|&row| shared[slot[self.class[row]]].clone())
+                .collect());
+        }
+        self.eval_node(expr, sel)
+    }
+
+    fn eval_node(&self, expr: &SelectionExpr, sel: &[usize]) -> EvalResult<Masks> {
+        use SelectionExpr as E;
+        match expr {
+            E::And(left, right) | E::In(left, right) => {
+                if let Some(query) = matches!(expr, E::And(..))
+                    .then(|| ResidueQuery::from_expr(expr))
+                    .flatten()
+                {
+                    return self.leaf(sel, |ctx| Ok(query.select(ctx)));
+                }
+                let mut selected = self.eval(left, sel)?;
+                for (mask, other) in selected.iter_mut().zip(self.eval(right, sel)?) {
+                    mask.intersect_with(&other);
+                }
+                Ok(selected)
+            }
+            E::Or(..) => {
+                let mut selected = self.empty(sel);
+                self.append_union(expr, sel, &mut selected)?;
+                self.clip_all(sel, &mut selected, |_, mask| mask);
+                Ok(selected)
+            }
+            E::Not(inner) => self.unary(inner, sel, |_, mask, _| mask.complement()),
+            E::Like(left, right) => self.like(left, right, sel),
+
+            // Distance and coordinate selectors use positions of all rows.
+            // `gap` keeps the `around` semantics.
+            E::Around(dist, inner) | E::Gap(dist, inner) => {
+                let dist = checked_distance(*dist)?;
+                let targets = self.eval(inner, sel)?;
+                Ok(self.around(sel, dist, &targets))
+            }
+            E::Expand(dist, inner) => {
+                let dist = checked_distance(*dist)?;
+                let mut selected = self.eval(inner, sel)?;
+                let around = self.around(sel, dist, &selected);
+                for (mask, near) in selected.iter_mut().zip(&around) {
+                    mask.union_with(near);
+                }
+                Ok(selected)
+            }
+            E::Within(dist, source, target) | E::NearTo(dist, source, target) => {
+                let dist = checked_distance(*dist)?;
+                let sources = self.eval(source, sel)?;
+                let targets = self.eval(target, sel)?;
+                Ok(self.within(sel, dist, &sources, &targets))
+            }
+            E::Beyond(dist, source, target) => {
+                let dist = checked_distance(*dist)?;
+                let mut sources = self.eval(source, sel)?;
+                let targets = self.eval(target, sel)?;
+                let near = self.within(sel, dist, &sources, &targets);
+                for (mask, near) in sources.iter_mut().zip(&near) {
+                    mask.subtract(near);
+                }
+                Ok(sources)
+            }
+            E::X(op, value) => Ok(self.coordinate(sel, |p| op.compare_f32(p.x, *value))),
+            E::Y(op, value) => Ok(self.coordinate(sel, |p| op.compare_f32(p.y, *value))),
+            E::Z(op, value) => Ok(self.coordinate(sel, |p| op.compare_f32(p.z, *value))),
+
+            // Grouping and bonds stay within each row's physical atoms.
+            E::Extend(steps, inner) => self.unary(inner, sel, |ctx, mask, domain| {
+                extend(ctx, mask, *steps, domain)
+            }),
+            E::ByRes(inner) => self.unary(inner, sel, |ctx, mask, _| byres(ctx, &mask)),
+            E::ByChain(inner) => self.unary(inner, sel, |ctx, mask, _| bychain(ctx, &mask)),
+            E::BySegment(inner) => self.unary(inner, sel, |ctx, mask, _| bysegment(ctx, &mask)),
+            E::ByMolecule(inner) | E::ByFragment(inner) => {
+                self.unary(inner, sel, |ctx, mask, domain| {
+                    bymolecule(ctx, mask, domain)
                 })
             }
-        }
-        "q" | "occupancy" => {
-            if let PropertyValue::Float(v) = value {
-                eval_property(ctx, |atom, _| op.compare_f32(atom.occupancy, *v))
-            } else {
-                Err(EvalError::TypeMismatch {
-                    expected: "float".to_string(),
-                    got: format!("{:?}", value),
-                })
-            }
-        }
-        "name" => {
-            if let PropertyValue::String(v) = value {
-                let pattern = Pattern::Exact(v.clone());
-                eval_property(ctx, |atom, _| {
-                    pattern.matches(&atom.name, !ctx.options.ignore_case)
-                })
-            } else {
-                Err(EvalError::TypeMismatch {
-                    expected: "string".to_string(),
-                    got: format!("{:?}", value),
-                })
-            }
-        }
-        _ => Err(EvalError::InvalidProperty(name.to_string())),
-    }
-}
-
-/// Evaluate "present" - atoms with coordinates in current state
-fn eval_present(ctx: &EvalContext) -> EvalResult<SelectionResult> {
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for local_idx in 0..mol.atom_count() {
-                if cs.get_atom_coord(AtomIndex(local_idx as u32)).is_some() {
-                    result.set_index(offset + local_idx);
-                }
-            }
+            E::ByCAlpha(inner) => self.unary(inner, sel, |ctx, mask, _| bycalpha(ctx, &mask)),
+            // Ring and unit-cell grouping are not implemented; they return the input.
+            E::ByRing(inner) | E::ByCell(inner) => self.eval(inner, sel),
+            E::Neighbor(inner) => self.unary(inner, sel, |ctx, mask, _| neighbors(ctx, &mask)),
+            E::BoundTo(inner) => self.unary(inner, sel, |ctx, mut mask, _| {
+                let bonded = neighbors(ctx, &mask);
+                mask.union_with(&bonded);
+                mask
+            }),
+            E::ByObject(inner) => self.byobject(inner, sel),
+            E::First(inner) => self.single_atom(inner, sel, true),
+            E::Last(inner) => self.single_atom(inner, sel, false),
+            E::Instance(spec) => Ok(sel
+                .iter()
+                .map(|&row| self.eval_instance(row, spec))
+                .collect()),
+            E::Selection(name) => self.reference(name, sel),
+            _ => self.leaf(sel, |ctx| eval_leaf(expr, ctx)),
         }
     }
 
-    Ok(result)
-}
-
-/// Evaluate "around" - atoms within distance of selection (exclusive)
-fn eval_around(ctx: &EvalContext, dist: f32, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-    let dist_sq = dist * dist;
-
-    // Build spatial grid from selected atoms
-    let mut grid = SpatialGrid::with_capacity(dist, inner_result.count());
-    let mut selected_coords: Vec<Vec3> = Vec::with_capacity(inner_result.count());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for local_idx in 0..mol.atom_count() {
-                let global_idx = offset + local_idx;
-                if inner_result.contains_index(global_idx) {
-                    if let Some(coord) = cs.get_atom_coord(AtomIndex(local_idx as u32)) {
-                        grid.insert(coord, selected_coords.len());
-                        selected_coords.push(coord);
-                    }
-                }
-            }
-        }
-    }
-
-    // Query grid for each non-selected atom
-    let mut neighbors = Vec::new();
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for local_idx in 0..mol.atom_count() {
-                let global_idx = offset + local_idx;
-                // Skip atoms in the original selection
-                if inner_result.contains_index(global_idx) {
-                    continue;
-                }
-                if let Some(coord) = cs.get_atom_coord(AtomIndex(local_idx as u32)) {
-                    grid.query_neighbors(coord, &mut neighbors);
-                    for &ni in &neighbors {
-                        let d = coord - selected_coords[ni];
-                        if d.magnitude_squared() <= dist_sq {
-                            result.set_index(global_idx);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "expand" - selection plus atoms within distance (inclusive)
-fn eval_expand(ctx: &EvalContext, dist: f32, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let around = eval_around(ctx, dist, inner)?;
-    Ok(inner_result.union(&around))
-}
-
-/// Evaluate "extend" - expand selection by N bonds
-fn eval_extend(ctx: &EvalContext, n: u32, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let mut result = eval_expr(inner, ctx)?;
-
-    for _ in 0..n {
-        let mut new_atoms = SelectionResult::new(ctx.total_atoms());
-
-        for (mol, offset) in ctx.molecules_with_offsets() {
-            for (local_idx, _atom) in mol.atoms().enumerate() {
-                let global_idx = offset + local_idx;
-                if result.contains_index(global_idx) {
-                    // Add all bonded atoms
-                    for bonded in mol.bonded_atoms(AtomIndex(local_idx as u32)) {
-                        new_atoms.set_index(offset + bonded.as_usize());
-                    }
-                }
-            }
-        }
-
-        result.union_with(&new_atoms);
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "gap" - atoms separated by gap from selection
-fn eval_gap(ctx: &EvalContext, dist: f32, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    // Gap is similar to around but uses VdW surface distance
-    // For simplicity, treat as around for now
-    eval_around(ctx, dist, inner)
-}
-
-/// Evaluate "within" - atoms in source within distance of target
-fn eval_within(
-    ctx: &EvalContext,
-    dist: f32,
-    source: &SelectionExpr,
-    target: &SelectionExpr,
-) -> EvalResult<SelectionResult> {
-    let source_result = eval_expr(source, ctx)?;
-    let target_result = eval_expr(target, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-    let dist_sq = dist * dist;
-
-    // Build spatial grid from target coordinates
-    let mut grid = SpatialGrid::with_capacity(dist, target_result.count());
-    let mut target_coords: Vec<Vec3> = Vec::with_capacity(target_result.count());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for local_idx in 0..mol.atom_count() {
-                let global_idx = offset + local_idx;
-                if target_result.contains_index(global_idx) {
-                    if let Some(coord) = cs.get_atom_coord(AtomIndex(local_idx as u32)) {
-                        grid.insert(coord, target_coords.len());
-                        target_coords.push(coord);
-                    }
-                }
-            }
-        }
-    }
-
-    // Query grid for each source atom
-    let mut neighbors = Vec::new();
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let state = ctx.effective_state(mol);
-        if let Some(cs) = mol.get_coord_set(state) {
-            for local_idx in 0..mol.atom_count() {
-                let global_idx = offset + local_idx;
-                if !source_result.contains_index(global_idx) {
-                    continue;
-                }
-                if let Some(coord) = cs.get_atom_coord(AtomIndex(local_idx as u32)) {
-                    grid.query_neighbors(coord, &mut neighbors);
-                    for &ni in &neighbors {
-                        let d = coord - target_coords[ni];
-                        if d.magnitude_squared() <= dist_sq {
-                            result.set_index(global_idx);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "beyond" - atoms in source beyond distance from target
-fn eval_beyond(
-    ctx: &EvalContext,
-    dist: f32,
-    source: &SelectionExpr,
-    target: &SelectionExpr,
-) -> EvalResult<SelectionResult> {
-    let source_result = eval_expr(source, ctx)?;
-    let within_result = eval_within(ctx, dist, source, target)?;
-    Ok(source_result.difference(&within_result))
-}
-
-/// Evaluate "near_to" - similar to within
-fn eval_near_to(
-    ctx: &EvalContext,
-    dist: f32,
-    source: &SelectionExpr,
-    target: &SelectionExpr,
-) -> EvalResult<SelectionResult> {
-    eval_within(ctx, dist, source, target)
-}
-
-/// Evaluate "byres" - expand to complete residues
-fn eval_byres(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        // Find residues with any selected atom
-        // Borrow residue identities for this molecule only. A linear search here
-        // makes expansion quadratic when many residues contain selected atoms.
-        let mut selected_residues = AHashSet::new();
-
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if inner_result.contains_index(offset + local_idx) {
-                let key = (
-                    atom.residue.chain.as_str(),
-                    atom.residue.resv,
-                    atom.residue.inscode,
-                    atom.residue.segi.as_str(),
-                );
-                selected_residues.insert(key);
-            }
-        }
-
-        if selected_residues.is_empty() {
-            continue;
-        }
-
-        // Select all atoms in those residues
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            let key = (
-                atom.residue.chain.as_str(),
-                atom.residue.resv,
-                atom.residue.inscode,
-                atom.residue.segi.as_str(),
-            );
-            if selected_residues.contains(&key) {
-                result.set_index(offset + local_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "bychain" - expand to complete chains
-fn eval_bychain(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let mut selected_chains: Vec<(String, String)> = Vec::new();
-
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if inner_result.contains_index(offset + local_idx) {
-                let key = (atom.residue.chain.clone(), atom.residue.segi.clone());
-                if !selected_chains.contains(&key) {
-                    selected_chains.push(key);
-                }
-            }
-        }
-
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            let key = (atom.residue.chain.clone(), atom.residue.segi.clone());
-            if selected_chains.contains(&key) {
-                result.set_index(offset + local_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "byobject" - expand to complete objects/models
-fn eval_byobject(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        // Check if any atom in this molecule is selected
-        let has_selected =
-            (0..mol.atom_count()).any(|local_idx| inner_result.contains_index(offset + local_idx));
-
-        if has_selected {
-            // Select all atoms in this molecule
-            for local_idx in 0..mol.atom_count() {
-                result.set_index(offset + local_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "bymolecule" - expand to connected molecules
-fn eval_bymolecule(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        // Find connected components (fragments)
-        let mut visited = vec![false; mol.atom_count()];
-        let mut component = vec![0usize; mol.atom_count()];
-        let mut comp_id = 0;
-
-        for start in 0..mol.atom_count() {
-            if visited[start] {
-                continue;
-            }
-            comp_id += 1;
-            let mut stack = vec![start];
-            while let Some(idx) = stack.pop() {
-                if visited[idx] {
-                    continue;
-                }
-                visited[idx] = true;
-                component[idx] = comp_id;
-
-                for bonded in mol.bonded_atoms(AtomIndex(idx as u32)) {
-                    if !visited[bonded.as_usize()] {
-                        stack.push(bonded.as_usize());
-                    }
-                }
-            }
-        }
-
-        // Find components with selected atoms
-        let mut selected_components = vec![false; comp_id + 1];
-        for local_idx in 0..mol.atom_count() {
-            if inner_result.contains_index(offset + local_idx) {
-                selected_components[component[local_idx]] = true;
-            }
-        }
-
-        // Select all atoms in those components
-        for local_idx in 0..mol.atom_count() {
-            if selected_components[component[local_idx]] {
-                result.set_index(offset + local_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "bysegment" - expand to complete segments
-fn eval_bysegment(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        let mut selected_segis: Vec<String> = Vec::new();
-
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if inner_result.contains_index(offset + local_idx)
-                && !selected_segis.contains(&atom.residue.segi)
+    /// An active row already has its physical domain. Only an unbound context
+    /// needs to traverse the table and combine several copies.
+    fn eval_instance(&self, row: usize, spec: &IntSpec) -> SelectionResult {
+        let ctx = self.ctx(row);
+        match ctx.active_instance {
+            None => properties::instance_union(ctx, spec),
+            Some(copy)
+                if ctx.instances.is_some()
+                    && copy < i32::MAX as u32
+                    && spec.matches(copy as i32 + 1) =>
             {
-                selected_segis.push(atom.residue.segi.clone());
+                self.physical(row)
             }
-        }
-
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if selected_segis.contains(&atom.residue.segi) {
-                result.set_index(offset + local_idx);
-            }
+            Some(_) => SelectionResult::none(ctx.total_atoms()),
         }
     }
 
-    Ok(result)
-}
-
-/// Evaluate "byfragment" - same as bymolecule
-fn eval_byfragment(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    eval_bymolecule(ctx, inner)
-}
-
-/// Evaluate "bycalpha" - select C-alpha atoms of residues
-fn eval_bycalpha(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let byres_result = eval_byres(ctx, inner)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if byres_result.contains_index(offset + local_idx) && atom.is_ca() {
-                result.set_index(offset + local_idx);
-            }
-        }
+    fn leaf(
+        &self,
+        sel: &[usize],
+        select: impl Fn(&EvalContext) -> EvalResult<SelectionResult>,
+    ) -> EvalResult<Masks> {
+        sel.iter()
+            .map(|&row| Ok(self.clip(row, select(self.ctx(row))?)))
+            .collect()
     }
 
-    Ok(result)
-}
+    fn unary(
+        &self,
+        inner: &SelectionExpr,
+        sel: &[usize],
+        apply: impl Fn(&EvalContext, SelectionResult, Option<&SelectionResult>) -> SelectionResult,
+    ) -> EvalResult<Masks> {
+        let mut selected = self.eval(inner, sel)?;
+        self.clip_all(sel, &mut selected, |row, mask| {
+            apply(self.ctx(row), mask, self.domain(row))
+        });
+        Ok(selected)
+    }
 
-/// Evaluate "byring" - select atoms in rings
-fn eval_byring(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    // Ring detection requires graph cycle analysis
-    // For now, just return the input selection
-    eval_expr(inner, ctx)
-}
+    /// Appends disjuncts directly to the destination masks. A union of residues
+    /// from different chains needs only one allocation per row.
+    fn append_union(
+        &self,
+        expr: &SelectionExpr,
+        sel: &[usize],
+        selected: &mut Masks,
+    ) -> EvalResult<()> {
+        if let SelectionExpr::Or(left, right) = expr {
+            self.append_union(left, sel, selected)?;
+            self.append_union(right, sel, selected)?;
+        } else if let Some(query) = ResidueQuery::from_expr(expr) {
+            for (&row, mask) in sel.iter().zip(selected.iter_mut()) {
+                query.select_into(self.ctx(row), mask);
+            }
+        } else {
+            for (mask, other) in selected.iter_mut().zip(self.eval(expr, sel)?) {
+                mask.union_with(&other);
+            }
+        }
+        Ok(())
+    }
 
-/// Evaluate "bycell" - select by unit cell
-fn eval_bycell(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    // Unit cell selection requires crystallographic symmetry
-    // For now, just return the input selection
-    eval_expr(inner, ctx)
-}
-
-/// Evaluate "neighbor" - atoms bonded to selection (exclusive)
-fn eval_neighbor(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        for (local_idx, _atom) in mol.atoms().enumerate() {
-            if inner_result.contains_index(offset + local_idx) {
-                for bonded in mol.bonded_atoms(AtomIndex(local_idx as u32)) {
-                    let bonded_global = offset + bonded.as_usize();
-                    // Exclude atoms in original selection
-                    if !inner_result.contains_index(bonded_global) {
-                        result.set_index(bonded_global);
-                    }
+    /// Resolves a name to each row's named mask, or else to matching objects.
+    fn reference(&self, name: &str, sel: &[usize]) -> EvalResult<Masks> {
+        let mut model = None;
+        let mut found = false;
+        let mut selected = Vec::with_capacity(sel.len());
+        for &row in sel {
+            let ctx = self.ctx(row);
+            let mask = match ctx.get_selection(name) {
+                Some(mask) if mask.atom_count() == ctx.total_atoms() => {
+                    found = true;
+                    mask.clone()
                 }
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "bound_to" - atoms bonded to selection (inclusive)
-fn eval_bound_to(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let neighbor_result = eval_neighbor(ctx, inner)?;
-    Ok(inner_result.union(&neighbor_result))
-}
-
-/// Evaluate "first" - first atom in selection
-fn eval_first(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    if let Some(first_idx) = inner_result.first() {
-        result.set(first_idx);
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "last" - last atom in selection
-fn eval_last(ctx: &EvalContext, inner: &SelectionExpr) -> EvalResult<SelectionResult> {
-    let inner_result = eval_expr(inner, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    if let Some(last_idx) = inner_result.last() {
-        result.set(last_idx);
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "like" - residue-level pattern matching
-fn eval_like(
-    ctx: &EvalContext,
-    left: &SelectionExpr,
-    right: &SelectionExpr,
-) -> EvalResult<SelectionResult> {
-    // "like" matches residues with the same name
-    let left_result = eval_expr(left, ctx)?;
-    let right_result = eval_expr(right, ctx)?;
-    let mut result = SelectionResult::new(ctx.total_atoms());
-
-    // Get residue names from right selection
-    let mut target_resns: Vec<String> = Vec::new();
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if right_result.contains_index(offset + local_idx)
-                && !target_resns.contains(&atom.residue.resn)
-            {
-                target_resns.push(atom.residue.resn.clone());
-            }
-        }
-    }
-
-    // Select atoms from left with matching residue names
-    for (mol, offset) in ctx.molecules_with_offsets() {
-        for (local_idx, atom) in mol.atoms().enumerate() {
-            if left_result.contains_index(offset + local_idx)
-                && target_resns.contains(&atom.residue.resn)
-            {
-                result.set_index(offset + local_idx);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Evaluate "in" - membership test
-fn eval_in(
-    ctx: &EvalContext,
-    left: &SelectionExpr,
-    right: &SelectionExpr,
-) -> EvalResult<SelectionResult> {
-    let left_result = eval_expr(left, ctx)?;
-    let right_result = eval_expr(right, ctx)?;
-    Ok(left_result.intersection(&right_result))
-}
-
-/// Evaluate macro (slash) notation
-fn eval_macro(ctx: &EvalContext, spec: &MacroSpec) -> EvalResult<SelectionResult> {
-    eval_property(ctx, |atom, info| {
-        // Check each component
-        if let Some(ref pattern) = spec.model {
-            if let Some(mol) = ctx.molecule(info.mol_idx) {
-                if !pattern.matches(&mol.name, !ctx.options.ignore_case) {
-                    return false;
+                Some(mask) => {
+                    return Err(EvalError::Internal(format!(
+                        "selection '{name}' covers {} atoms, expected {}",
+                        mask.atom_count(),
+                        ctx.total_atoms()
+                    )))
                 }
+                None => {
+                    let model = model.get_or_insert_with(|| Pattern::Exact(name.to_string()));
+                    let mask = hierarchy::model(ctx, model)?;
+                    found |= mask.any();
+                    mask
+                }
+            };
+            selected.push(self.clip(row, mask));
+        }
+        if found {
+            Ok(selected)
+        } else {
+            Err(EvalError::SelectionNotFound(name.to_string()))
+        }
+    }
+
+    /// Keeps the first or last selected atom in row order.
+    fn single_atom(&self, inner: &SelectionExpr, sel: &[usize], first: bool) -> EvalResult<Masks> {
+        let mut selected = self.eval(inner, sel)?;
+        let chosen = if first {
+            selected.iter().position(SelectionResult::any)
+        } else {
+            selected.iter().rposition(SelectionResult::any)
+        };
+        for (position, mask) in selected.iter_mut().enumerate() {
+            let atom = match (Some(position) == chosen, first) {
+                (false, _) => None,
+                (true, true) => mask.first(),
+                (true, false) => mask.last(),
+            };
+            mask.clear();
+            if let Some(atom) = atom {
+                mask.set(atom);
             }
         }
-        if let Some(ref pattern) = spec.segi {
-            if !pattern.matches(&atom.residue.segi, !ctx.options.ignore_case_chain) {
-                return false;
-            }
-        }
-        if let Some(ref pattern) = spec.chain {
-            if !pattern.matches(&atom.residue.chain, !ctx.options.ignore_case_chain) {
-                return false;
-            }
-        }
-        if let Some(ref pattern) = spec.resn {
-            if !pattern.matches(&atom.residue.resn, !ctx.options.ignore_case) {
-                return false;
-            }
-        }
-        if let Some(ref resi_spec) = spec.resi {
-            if !resi_spec.matches(atom.residue.resv, atom.residue.inscode) {
-                return false;
-            }
-        }
-        if let Some(ref pattern) = spec.name {
-            if !pattern.matches(&atom.name, !ctx.options.ignore_case) {
-                return false;
-            }
-        }
-        if let Some(ref pattern) = spec.alt {
-            if !pattern.matches(&atom.alt.to_string(), !ctx.options.ignore_case) {
-                return false;
-            }
-        }
-        true
-    })
+        Ok(selected)
+    }
 }
+
+/// Whether rows of one class always agree on `expr`.
+///
+/// Named masks, labels and copy identity differ between copies; positions are
+/// per-copy world coordinates; `first` and `last` depend on row order. Every
+/// other selector reads only the molecule, state, options and physical atoms.
+fn is_row_invariant(expr: &SelectionExpr) -> bool {
+    use SelectionExpr as E;
+    // Keep this match exhaustive so new selectors must declare their dependencies.
+    match expr {
+        E::And(..)
+        | E::Or(..)
+        | E::In(..)
+        | E::Like(..)
+        | E::Not(_)
+        | E::Extend(..)
+        | E::ByRes(_)
+        | E::ByChain(_)
+        | E::ByObject(_)
+        | E::ByMolecule(_)
+        | E::BySegment(_)
+        | E::ByFragment(_)
+        | E::ByCAlpha(_)
+        | E::ByRing(_)
+        | E::ByCell(_)
+        | E::Neighbor(_)
+        | E::BoundTo(_) => expr.children().all(is_row_invariant),
+        E::Name(_)
+        | E::Resn(_)
+        | E::Resi(_)
+        | E::Chain(_)
+        | E::Segi(_)
+        | E::Elem(_)
+        | E::Alt(_)
+        | E::Model(_)
+        | E::Index(_)
+        | E::Id(_)
+        | E::Rank(_)
+        | E::SecondaryStructure(_)
+        | E::State(_)
+        | E::Flag(_)
+        | E::Rep(_)
+        | E::Color(_)
+        | E::CartoonColor(_)
+        | E::RibbonColor(_)
+        | E::Custom(_)
+        | E::TextType(_)
+        | E::NumericType(_)
+        | E::Stereo(_)
+        | E::PepSeq(_)
+        | E::BFactor(..)
+        | E::Occupancy(..)
+        | E::PartialCharge(..)
+        | E::FormalCharge(..)
+        | E::Property(..)
+        | E::Macro(_)
+        | E::All
+        | E::None
+        | E::Visible
+        | E::Enabled
+        | E::Hydrogens
+        | E::Hetatm
+        | E::Bonded
+        | E::Polymer
+        | E::PolymerProtein
+        | E::PolymerNucleic
+        | E::Organic
+        | E::Inorganic
+        | E::Solvent
+        | E::Metals
+        | E::Backbone
+        | E::Sidechain
+        | E::Donors
+        | E::Acceptors
+        | E::Delocalized
+        | E::Fixed
+        | E::Restrained
+        | E::Masked
+        | E::Protected
+        | E::Present
+        | E::Guide
+        | E::Origin
+        | E::Center => true,
+        E::Instance(_)
+        | E::Label(_)
+        | E::Selection(_)
+        | E::First(_)
+        | E::Last(_)
+        | E::X(..)
+        | E::Y(..)
+        | E::Z(..)
+        | E::Around(..)
+        | E::Expand(..)
+        | E::Gap(..)
+        | E::Within(..)
+        | E::Beyond(..)
+        | E::NearTo(..) => false,
+    }
+}
+
+#[cfg(test)]
+use patinae_mol::{Atom, CoordSet};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pattern::ResiSpec;
-    use patinae_mol::{Atom, AtomResidue, BondOrder, CoordSet, Element, ObjectMolecule};
+    use patinae_mol::{AtomFlags, AtomResidue, BondOrder, Element, ObjectMolecule};
     use std::sync::Arc;
 
     fn create_test_molecule() -> ObjectMolecule {
@@ -1542,4 +1100,366 @@ fn scoped_residue_unions_respect_object_offsets_and_chain_case() {
             expected
         );
     }
+}
+
+#[cfg(test)]
+fn scene_molecule(name: &str, atoms: &[(&str, &str, [f32; 3])]) -> ObjectMolecule {
+    let mut mol = ObjectMolecule::new(name);
+    for &(atom, chain, _) in atoms {
+        mol.add_atom(
+            patinae_mol::AtomBuilder::new()
+                .name(atom)
+                .chain(chain)
+                .resv(1)
+                .build(),
+        );
+    }
+    let coords: Vec<Vec3> = atoms
+        .iter()
+        .map(|&(_, _, [x, y, z])| Vec3::new(x, y, z))
+        .collect();
+    mol.add_coord_set(CoordSet::from_vec3(&coords));
+    mol
+}
+
+#[cfg(test)]
+fn scene_indices(masks: &[SelectionResult]) -> Vec<Vec<usize>> {
+    masks
+        .iter()
+        .map(|mask| mask.raw_indices().collect())
+        .collect()
+}
+
+#[test]
+fn element_selection_matches_symbols_without_reader_aliases() {
+    use patinae_mol::Element;
+    let mut mol = ObjectMolecule::new("obj");
+    mol.add_atom(Atom::new("H1", Element::Hydrogen));
+    mol.add_atom(Atom::new("CA", Element::Calcium));
+    let mut ctx = EvalContext::single(&mol);
+    for (symbol, ignore_case, count) in [
+        ("H", false, 1),
+        ("D", true, 0),
+        ("CA", false, 0),
+        ("CA", true, 1),
+        ("Ca", false, 1),
+    ] {
+        ctx.options.ignore_case = ignore_case;
+        let expr = SelectionExpr::Elem(Pattern::exact(symbol));
+        assert_eq!(evaluate(&expr, &ctx).unwrap().count(), count, "{symbol}");
+    }
+}
+
+#[test]
+fn scene_distance_uses_world_positions_across_objects() {
+    let receptor = scene_molecule(
+        "rec",
+        &[
+            ("N", "A", [0.0, 0.0, 0.0]),
+            ("CA", "A", [1.0, 0.0, 0.0]),
+            ("N", "B", [10.0, 0.0, 0.0]),
+            ("CA", "B", [11.0, 0.0, 0.0]),
+            ("N", "C", [20.0, 0.0, 0.0]),
+        ],
+    );
+    let ligand = scene_molecule("lig", &[("C1", "L", [0.0, 0.0, 0.0])]);
+    let rows = [EvalContext::single(&receptor), EvalContext::single(&ligand)];
+    // The ligand's object transform moves it beside chain B.
+    let coord = |row: usize, atom: AtomIndex| {
+        let mol = [&receptor, &ligand][row];
+        let local = mol.get_coord_set(0)?.get_atom_coord(atom)?;
+        Some(if row == 1 {
+            local + Vec3::new(13.0, 0.0, 0.0)
+        } else {
+            local
+        })
+    };
+    let select = |text: &str| {
+        evaluate_scene(&crate::parse(text).unwrap(), &rows, coord).map(|m| scene_indices(&m))
+    };
+
+    let pocket = vec![vec![2, 3], vec![]];
+    assert_eq!(select("byres (rec within 5 of lig)").unwrap(), pocket);
+    // Rows may also be borrowed, for example from caller-owned row records.
+    let borrowed: Vec<&EvalContext> = rows.iter().collect();
+    let expr = crate::parse("byres (rec within 5 of lig)").unwrap();
+    assert_eq!(
+        scene_indices(&evaluate_scene(&expr, &borrowed, coord).unwrap()),
+        pocket
+    );
+    assert_eq!(select("byres (rec and around 5 lig)").unwrap(), pocket);
+    assert_eq!(
+        select("rec beyond 5 of lig").unwrap(),
+        [vec![0, 1, 4], vec![]]
+    );
+    assert_eq!(select("expand 2.5 lig").unwrap(), [vec![3], vec![0]]);
+    assert_eq!(select("x > 12").unwrap(), [vec![4], vec![0]]);
+    assert_eq!(
+        select("first (all within 5 of lig)").unwrap(),
+        [vec![2], vec![]]
+    );
+    assert_eq!(
+        select("last (all within 5 of lig)").unwrap(),
+        [vec![], vec![0]]
+    );
+    assert!(matches!(
+        select("missing"),
+        Err(EvalError::SelectionNotFound(_))
+    ));
+    for dist in [-1.0, f32::NAN, f32::INFINITY] {
+        let expr = SelectionExpr::Around(dist, Box::new(SelectionExpr::All));
+        assert!(matches!(
+            evaluate_scene(&expr, &rows, coord),
+            Err(EvalError::InvalidDistance(_))
+        ));
+    }
+    assert!(matches!(
+        evaluate_scene(&SelectionExpr::All, &[] as &[EvalContext], coord),
+        Err(EvalError::NoMolecules)
+    ));
+}
+
+#[test]
+fn scene_copies_keep_physical_atoms_and_share_object_identity() {
+    use patinae_mol::{
+        transform_instance_point, BondOrder, InstanceGroup, ObjectInstance, IDENTITY_INSTANCE,
+    };
+
+    let mut mol = scene_molecule(
+        "asm",
+        &[
+            ("N", "A", [0.0, 0.0, 0.0]),
+            ("CA", "A", [1.0, 0.0, 0.0]),
+            ("N", "B", [1.5, 0.0, 0.0]),
+            ("CA", "B", [2.5, 0.0, 0.0]),
+        ],
+    );
+    for (left, right) in [(0, 1), (1, 2), (2, 3)] {
+        mol.add_bond(AtomIndex(left), AtomIndex(right), BondOrder::Single)
+            .unwrap();
+    }
+    let shifted = |x: f32| {
+        let mut transform = IDENTITY_INSTANCE;
+        transform[3][0] = x;
+        transform
+    };
+    // Copies 1 and 2 hold only chain A; copy 3 holds the whole source.
+    let table = InstanceTable {
+        groups: vec![
+            InstanceGroup { indices: vec![] },
+            InstanceGroup {
+                indices: vec![0, 1],
+            },
+        ],
+        copies: vec![
+            ObjectInstance {
+                group: 1,
+                transform: IDENTITY_INSTANCE,
+            },
+            ObjectInstance {
+                group: 1,
+                transform: shifted(100.0),
+            },
+            ObjectInstance {
+                group: 0,
+                transform: shifted(99.0),
+            },
+        ],
+    };
+    let sites = [vec![1], vec![], vec![3]];
+    let rows: Vec<EvalContext> = (0..table.copies.len())
+        .map(|copy| {
+            let mut ctx = EvalContext::single(&mol);
+            ctx.instances = Some(&table);
+            ctx.active_instance = Some(copy as u32);
+            ctx.add_selection(
+                "site",
+                SelectionResult::from_indices(
+                    mol.atom_count(),
+                    sites[copy].iter().map(|&atom| AtomIndex(atom)),
+                ),
+            );
+            ctx
+        })
+        .collect();
+    let coord = |row: usize, atom: AtomIndex| {
+        let local = mol.get_coord_set(0)?.get_atom_coord(atom)?;
+        Some(transform_instance_point(
+            &table.copies[row].transform,
+            local,
+        ))
+    };
+    let select = |text: &str| {
+        scene_indices(&evaluate_scene(&crate::parse(text).unwrap(), &rows, coord).unwrap())
+    };
+
+    assert_eq!(select("all"), [vec![0, 1], vec![0, 1], vec![0, 1, 2, 3]]);
+    assert_eq!(select("instance 2"), [vec![], vec![0, 1], vec![]]);
+    let mut assembly = EvalContext::single(&mol);
+    assembly.instances = Some(&table);
+    let subset = evaluate(&crate::parse("instance 2").unwrap(), &assembly).unwrap();
+    assert_eq!(subset.raw_indices().collect::<Vec<_>>(), [0, 1]);
+    let full = evaluate(&crate::parse("instance 2+3").unwrap(), &assembly).unwrap();
+    assert_eq!(full.count(), 4);
+    // An invalid active copy has an empty physical domain.
+    assembly.active_instance = Some(i32::MAX as u32);
+    assert!(!evaluate(&crate::parse("instance 1").unwrap(), &assembly)
+        .unwrap()
+        .any());
+    assert_eq!(select("not chain A"), [vec![], vec![], vec![2, 3]]);
+    assert_eq!(
+        select("neighbor (name CA and chain A)"),
+        [vec![0], vec![0], vec![0, 2]]
+    );
+    assert_eq!(
+        select("bound_to (name CA and chain A)"),
+        [vec![0, 1], vec![0, 1], vec![0, 1, 2]]
+    );
+    assert_eq!(
+        select("extend 2 (name N and chain A)"),
+        [vec![0, 1], vec![0, 1], vec![0, 1, 2]]
+    );
+    assert_eq!(
+        select("bymolecule (name N and chain A)"),
+        [vec![0, 1], vec![0, 1], vec![0, 1, 2, 3]]
+    );
+    assert_eq!(select("byres site"), [vec![0, 1], vec![], vec![2, 3]]);
+    assert_eq!(select("bychain site"), [vec![0, 1], vec![], vec![2, 3]]);
+    // Copy 2 places its N at x = 100; a zero radius matches only that position.
+    assert_eq!(
+        select("around 0 (instance 2 and name N)"),
+        [vec![], vec![], vec![1]]
+    );
+    assert_eq!(
+        select("all within 0.6 of (instance 2 and name N)"),
+        [vec![], vec![0], vec![1, 2]]
+    );
+    assert_eq!(
+        select("byobject (instance 2 and name N)"),
+        [vec![0, 1], vec![0, 1], vec![0, 1, 2, 3]]
+    );
+    assert_eq!(select("first all"), [vec![0], vec![], vec![]]);
+    assert_eq!(select("last all"), [vec![], vec![], vec![3]]);
+    assert_eq!(select("x > 99.5"), [vec![], vec![0, 1], vec![1, 2, 3]]);
+    // `like` matches residue names within each copy; copy 2 has no site.
+    assert_eq!(select("name CA like site"), [vec![1], vec![], vec![1, 3]]);
+
+    // A single copy context sees only its physical atoms as well.
+    let single = evaluate(&crate::parse("not name N").unwrap(), &rows[0]).unwrap();
+    assert_eq!(single.raw_indices().collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn scene_rejects_named_masks_of_another_size() {
+    let mol = scene_molecule("m", &[("N", "A", [0.0, 0.0, 0.0])]);
+    let mut ctx = EvalContext::single(&mol);
+    ctx.add_selection("stale", SelectionResult::all(3));
+    let result = evaluate_scene(
+        &crate::parse("stale").unwrap(),
+        std::slice::from_ref(&ctx),
+        |_, _| None,
+    );
+    assert!(matches!(result, Err(EvalError::Internal(_))));
+}
+
+#[test]
+fn copy_bond_traversal_does_not_pass_through_absent_atoms() {
+    use patinae_mol::{BondOrder, InstanceGroup, ObjectInstance, IDENTITY_INSTANCE};
+
+    let mut mol = scene_molecule(
+        "chain",
+        &[
+            ("N", "A", [0.0, 0.0, 0.0]),
+            ("CA", "A", [1.0, 0.0, 0.0]),
+            ("C", "A", [2.0, 0.0, 0.0]),
+            ("O", "A", [3.0, 0.0, 0.0]),
+        ],
+    );
+    for (left, right) in [(0, 1), (1, 2), (2, 3)] {
+        mol.add_bond(AtomIndex(left), AtomIndex(right), BondOrder::Single)
+            .unwrap();
+    }
+    // The copy lacks atom 2, which alone links atom 3 to the rest.
+    let table = InstanceTable {
+        groups: vec![InstanceGroup {
+            indices: vec![0, 1, 3],
+        }],
+        copies: vec![ObjectInstance {
+            group: 0,
+            transform: IDENTITY_INSTANCE,
+        }],
+    };
+    let mut ctx = EvalContext::single(&mol);
+    ctx.instances = Some(&table);
+    ctx.active_instance = Some(0);
+    let select = |text: &str| {
+        evaluate(&crate::parse(text).unwrap(), &ctx)
+            .unwrap()
+            .raw_indices()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(select("extend 3 name N"), [0, 1]);
+    assert_eq!(select("bymolecule name N"), [0, 1]);
+    assert_eq!(select("bound_to name O"), [3]);
+    assert_eq!(select("not name N"), [1, 3]);
+}
+
+#[test]
+fn scene_distance_shortcuts_keep_errors_and_missing_positions() {
+    let receptor = scene_molecule(
+        "rec",
+        &[
+            ("N", "A", [0.0, 0.0, 0.0]),
+            ("CA", "A", [1.0, 0.0, 0.0]),
+            ("C", "A", [100.0, 0.0, 0.0]),
+            ("O", "A", [200.0, 0.0, 0.0]),
+        ],
+    );
+    let ligand = scene_molecule(
+        "lig",
+        &[("C1", "L", [0.5, 0.0, 0.0]), ("C2", "L", [0.0; 3])],
+    );
+    let rows = [EvalContext::single(&receptor), EvalContext::single(&ligand)];
+    // Ligand atom C2 has no position in this state.
+    let coord = |row: usize, atom: AtomIndex| {
+        if row == 1 && atom.as_usize() == 1 {
+            return None;
+        }
+        [&receptor, &ligand][row]
+            .get_coord_set(0)?
+            .get_atom_coord(atom)
+    };
+    let select = |text: &str| {
+        evaluate_scene(&crate::parse(text).unwrap(), &rows, coord).map(|m| scene_indices(&m))
+    };
+    let nothing: [Vec<usize>; 2] = [vec![], vec![]];
+
+    // Shared atoms match themselves only when positioned.
+    assert_eq!(
+        select("all within 5 of all").unwrap(),
+        [vec![0, 1, 2, 3], vec![0]]
+    );
+    assert_eq!(select("around 5 all").unwrap(), nothing);
+    // A sparse source indexes only nearby targets.
+    assert_eq!(select("lig within 1 of rec").unwrap(), [vec![], vec![0]]);
+    assert_eq!(select("lig within 1 of (rec and x > 50)").unwrap(), nothing);
+    assert_eq!(
+        select("rec within 0.6 of lig").unwrap(),
+        [vec![0, 1], vec![]]
+    );
+    assert_eq!(select("name C2 within 9 of rec").unwrap(), nothing);
+    // Operands are checked before empty work is skipped.
+    for text in [
+        "none within 5 of missing",
+        "around 5 missing",
+        "missing beyond 1 of none",
+    ] {
+        assert!(matches!(select(text), Err(EvalError::SelectionNotFound(_))));
+    }
+
+    // A flat context expands each selected molecule once.
+    let flat = EvalContext::multi(vec![&receptor, &ligand]);
+    let objects = evaluate(&crate::parse("byobject name O").unwrap(), &flat).unwrap();
+    assert_eq!(objects.raw_indices().collect::<Vec<_>>(), [0, 1, 2, 3]);
 }

@@ -4,40 +4,40 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use ahash::AHashMap;
-use patinae_select::{replace_selection_references, EvalContext, ParseError, SelectionResult};
+use patinae_select::{
+    replace_selection_references, EvalContext, ParseError, SelectionOptions, SelectionResult,
+};
 use patinae_settings::groups::RecentPickLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{AtomAnchor, Session};
-
-impl Session {
-    /// Returns the stored definition visible under this selection name.
-    pub fn referenced_selection(&self, name: &str) -> Option<&str> {
-        if RecentAtomAliases::suffix(name).is_some() {
-            return None;
-        }
-        self.selections.get_expression(name)
-    }
-}
+use crate::{AtomAnchor, ObjectRegistry};
 
 /// Recent-atom references bound during one selection evaluation.
-pub struct RecentAtomAliases<'a> {
-    session: &'a Session,
+pub(crate) struct RecentAtomAliases<'a> {
+    registry: &'a ObjectRegistry,
+    recent: &'a RecentAtoms,
+    options: SelectionOptions,
     rows: Vec<(&'a str, AtomAnchor)>,
     bindings: AHashMap<String, Range<usize>>,
 }
 
 impl<'a> RecentAtomAliases<'a> {
     /// Starts an evaluation without resolving any atom paths.
-    pub fn new(session: &'a Session) -> Self {
+    pub(crate) fn new(
+        registry: &'a ObjectRegistry,
+        recent: &'a RecentAtoms,
+        options: SelectionOptions,
+    ) -> Self {
         Self {
-            session,
+            registry,
+            recent,
+            options,
             rows: Vec::new(),
             bindings: AHashMap::new(),
         }
     }
 
-    fn suffix(name: &str) -> Option<&str> {
+    pub(crate) fn suffix(name: &str) -> Option<&str> {
         name.strip_prefix("pk").filter(|s| {
             *s == "*"
                 || (matches!(s.as_bytes().first(), Some(b'1'..=b'9'))
@@ -45,21 +45,18 @@ impl<'a> RecentAtomAliases<'a> {
         })
     }
 
-    /// Returns whether the binding supplies this name to the evaluation context.
-    pub fn is_bound(&self, name: &str) -> bool {
-        self.bindings.contains_key(name)
-    }
-
     /// Binds a recent-atom reference, returning false for ordinary names.
     ///
     /// # Errors
     /// Returns an error when the requested numbered row is unavailable.
-    pub fn bind(&mut self, name: &str) -> Result<bool, String> {
+    pub(crate) fn bind(&mut self, name: &str) -> Result<bool, String> {
         let Some(suffix) = Self::suffix(name) else {
             return Ok(false);
         };
         if self.bindings.is_empty() {
-            self.rows = self.session.resolved_recent_atom_paths().collect();
+            self.rows =
+                crate::session::resolve_recent_paths(self.registry, self.recent, self.options)
+                    .collect();
         }
         let count = self.rows.len();
         let range = if suffix == "*" {
@@ -77,7 +74,7 @@ impl<'a> RecentAtomAliases<'a> {
     }
 
     /// Adds the bound atoms that belong to this object and assembly copy.
-    pub fn add_to_context(&self, ctx: &mut EvalContext<'_>, object: &str) {
+    pub(crate) fn add_to_context(&self, ctx: &mut EvalContext<'_>, object: &str) {
         for (name, range) in &self.bindings {
             let indices = self.rows[range.clone()].iter().filter_map(|(_, anchor)| {
                 (anchor.object_name == object && anchor.instance == ctx.active_instance)
@@ -94,7 +91,7 @@ impl<'a> RecentAtomAliases<'a> {
     ///
     /// # Errors
     /// Returns a parse error if the expression containing bound references is invalid.
-    pub fn freeze(&self, expression: String) -> Result<String, ParseError> {
+    pub(crate) fn freeze(&self, expression: String) -> Result<String, ParseError> {
         if self.bindings.is_empty() {
             return Ok(expression);
         }

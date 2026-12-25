@@ -1317,6 +1317,153 @@ fn raw_snapshot_rejects_envelopes_including_v1_without_producer() {
 }
 
 #[cfg(test)]
+fn selection_session() -> Session {
+    use patinae_mol::{
+        Atom, CoordSet, Element, InstanceGroup, InstanceTable, ObjectInstance, ObjectMolecule,
+        IDENTITY_INSTANCE,
+    };
+    use patinae_scene::{MoleculeObject, Object};
+
+    let mut molecule = ObjectMolecule::new("obj");
+    for name in ["CA", "CB", "CG"] {
+        molecule.add_atom(Atom::new(name, Element::Carbon));
+    }
+    molecule.add_coord_set(CoordSet::from_vec3(
+        &[lin_alg::f32::Vec3::new(0.0, 0.0, 0.0); 3],
+    ));
+    let mut object = MoleculeObject::with_name(molecule, "obj");
+    object.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup::default()],
+        copies: vec![
+            ObjectInstance {
+                group: 0,
+                transform: IDENTITY_INSTANCE,
+            };
+            2
+        ],
+    });
+    let mut session = Session::new();
+    session.insert_object(Box::new(object));
+    session
+}
+
+/// Non-empty copy rows selected by a named selection, through the scene query.
+#[cfg(test)]
+fn selected_copies(session: &Session, expression: &str) -> Vec<(Option<u32>, Vec<usize>)> {
+    session
+        .selection_query()
+        .evaluate(expression, None)
+        .unwrap()
+        .into_rows()
+        .filter(|(_, _, atoms)| atoms.any())
+        .map(|(_, copy, atoms)| (copy, atoms.raw_indices().collect()))
+        .collect()
+}
+
+#[test]
+fn v9_selection_membership_keeps_copies_without_reevaluation() {
+    let mut session = selection_session();
+    session.import_selections([
+        ("copy".into(), "name CB and instance 2".into(), true),
+        ("empty".into(), "name XX".into(), true),
+    ]);
+    // A reevaluated expression would now select nothing.
+    session
+        .registry
+        .get_molecule_mut("obj")
+        .unwrap()
+        .molecule_mut()
+        .get_atom_mut(patinae_mol::AtomIndex(1))
+        .unwrap()
+        .name = "CX".into();
+
+    let tree = saved_tree(&session);
+    let restored = decode_prs_document(tests::encode_test_value(&tree))
+        .unwrap()
+        .session;
+    let entry = restored.selections.get("copy").unwrap();
+
+    assert_eq!(entry.expression, "name CB and instance 2");
+    assert_eq!(selected_copies(&restored, "copy"), [(Some(1), vec![1])]);
+    // An empty definition stays fixed rather than selecting the renamed atom.
+    assert!(restored.selections.contains("empty"));
+    assert_eq!(selected_copies(&restored, "empty"), []);
+}
+
+#[test]
+fn saved_selection_masks_must_match_the_scene_in_documents_and_raw_sessions() {
+    let mut session = selection_session();
+    session.import_selections([("copy".into(), "name CB and instance 2".into(), true)]);
+    let tree = saved_tree(&session);
+    fn object(tree: &mut Value) -> &mut Value {
+        let session = tests::test_map_field_mut(tree, "session");
+        let selections = tests::test_map_field_mut(session, "selections");
+        let selections = tests::test_map_field_mut(selections, "selections");
+        let entry = tests::test_map_field_mut(selections, "copy");
+        let Value::Array(objects) = tests::test_map_field_mut(entry, "members") else {
+            panic!("membership must be a list");
+        };
+        &mut objects[0]
+    }
+    let raw = |tree: &Value| match tree {
+        Value::Map(fields) => fields
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("session"))
+            .map(|(_, session)| session.clone())
+            .unwrap(),
+        _ => panic!("document must be a map"),
+    };
+
+    let mut stale_count = tree.clone();
+    let Value::Array(masks) = tests::test_map_field_mut(object(&mut stale_count), "masks") else {
+        panic!("masks must be a list");
+    };
+    *tests::test_map_field_mut(&mut masks[0], "len") = 4.into();
+    let mut missing_copy = tree.clone();
+    let Value::Array(copies) = tests::test_map_field_mut(object(&mut missing_copy), "copies")
+    else {
+        panic!("copy rows must be a list");
+    };
+    copies[0] = Value::Array(vec![5.into(), 0.into()]);
+
+    for broken in [stale_count, missing_copy] {
+        assert!(decode_prs_document(tests::encode_test_value(&broken)).is_err());
+        assert!(decode_prs_document(tests::encode_test_value(&raw(&broken))).is_err());
+    }
+    let restored = decode_prs_document(tests::encode_test_value(&raw(&tree)))
+        .unwrap()
+        .session;
+    assert_eq!(selected_copies(&restored, "copy"), [(Some(1), vec![1])]);
+}
+
+#[test]
+fn expression_only_selection_from_older_prs_is_resolved_once() {
+    let mut tree = saved_tree(&selection_session());
+    *tests::test_map_field_mut(&mut tree, "prs_format_version") = 8.into();
+    // Version 8 stored only the expression and visibility of a selection.
+    let session = tests::test_map_field_mut(&mut tree, "session");
+    let selections = tests::test_map_field_mut(session, "selections");
+    *tests::test_map_field_mut(selections, "selections") = Value::Map(vec![(
+        "legacy".into(),
+        Value::Map(vec![
+            ("expression".into(), "name CB".into()),
+            ("visible".into(), false.into()),
+        ]),
+    )]);
+
+    let restored = decode_prs_document(tests::encode_test_value(&tree))
+        .unwrap()
+        .session;
+    let entry = restored.selections.get("legacy").unwrap();
+
+    assert!(!entry.visible);
+    assert_eq!(
+        selected_copies(&restored, "legacy"),
+        [(Some(0), vec![1]), (Some(1), vec![1])]
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use lin_alg::f32::{Mat4, Vec3};
@@ -1325,7 +1472,7 @@ mod tests {
     use patinae_scene::{
         AtomAnchor, Camera, GroupObject, LabelEntity, LabelObject, MeasurementAnchor,
         MeasurementEntry, MeasurementKind, MeasurementObject, MoleculeObject, Object, SceneManager,
-        SelectionManager, ViewManager,
+        ViewManager,
     };
     use patinae_settings::groups::{RecentPickLimit, UiSettings};
     use patinae_settings::{ObjectOverrides, Settings};
@@ -2838,11 +2985,23 @@ mod tests {
         generation: u64,
     }
 
+    /// Selections as older files stored them: expressions without membership.
+    #[derive(Serialize, Default)]
+    struct LegacySelections<'a> {
+        selections: std::collections::BTreeMap<&'a str, LegacySelection<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct LegacySelection<'a> {
+        expression: &'a str,
+        visible: bool,
+    }
+
     #[derive(Serialize)]
     struct LegacySessionRef<'a> {
         registry: LegacyObjectRegistrySnapshot,
         camera: &'a Camera,
-        selections: &'a SelectionManager,
+        selections: LegacySelections<'a>,
         scenes: &'a SceneManager,
         views: &'a ViewManager,
         movie: &'a patinae_scene::Movie,
@@ -2865,7 +3024,7 @@ mod tests {
     struct LegacyV2SessionRef<'a> {
         registry: LegacyV2ObjectRegistrySnapshot,
         camera: &'a Camera,
-        selections: &'a SelectionManager,
+        selections: LegacySelections<'a>,
         scenes: &'a SceneManager,
         views: &'a ViewManager,
         movie: &'a patinae_scene::Movie,
@@ -2932,7 +3091,7 @@ mod tests {
         let legacy_session = LegacySessionRef {
             registry: legacy_registry,
             camera: &base.camera,
-            selections: &base.selections,
+            selections: LegacySelections::default(),
             scenes: &base.scenes,
             views: &base.views,
             movie: &base.movie,
@@ -2972,7 +3131,7 @@ mod tests {
                 generation: 0,
             },
             camera: &base.camera,
-            selections: &base.selections,
+            selections: LegacySelections::default(),
             scenes: &base.scenes,
             views: &base.views,
             movie: &base.movie,
@@ -2999,6 +3158,14 @@ mod tests {
     #[test]
     fn positional_version_two_registry_defaults_measurements_to_empty() {
         let base = Session::new();
+        let mut selections = LegacySelections::default();
+        selections.selections.insert(
+            "old",
+            LegacySelection {
+                expression: "missing_object",
+                visible: false,
+            },
+        );
         let legacy_session = LegacyV2SessionRef {
             registry: LegacyV2ObjectRegistrySnapshot {
                 molecules: Vec::new(),
@@ -3012,7 +3179,7 @@ mod tests {
                 generation: 0,
             },
             camera: &base.camera,
-            selections: &base.selections,
+            selections,
             scenes: &base.scenes,
             views: &base.views,
             movie: &base.movie,
@@ -3033,5 +3200,11 @@ mod tests {
 
         assert_eq!(decoded.prs_format_version, 2);
         assert!(decoded.session.registry.is_empty());
+        let old = decoded.session.selections.get("old").unwrap();
+        assert_eq!(
+            (old.expression.as_str(), old.visible),
+            ("missing_object", false)
+        );
+        assert_eq!(old.projections().count(), 0);
     }
 }

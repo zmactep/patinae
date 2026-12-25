@@ -592,7 +592,7 @@ fn sync_two_spheres(
             reps: &[],
         },
         atom_markers: markers,
-        recent_atom_markers: None,
+        copy_markers: None,
         marker_updates: &[],
         has_markers: markers.iter().any(|&m| m != 0),
         lod,

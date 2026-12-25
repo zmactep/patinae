@@ -8,6 +8,22 @@ use patinae_mol::ObjectMolecule;
 
 use crate::result::SelectionResult;
 
+/// Molecules paired with the flattened index of their first atom.
+enum Molecules<'a> {
+    /// The common one-molecule context, stored without allocation.
+    Single([(&'a ObjectMolecule, usize); 1]),
+    Many(Vec<(&'a ObjectMolecule, usize)>),
+}
+
+impl<'a> Molecules<'a> {
+    fn parts(&self) -> &[(&'a ObjectMolecule, usize)] {
+        match self {
+            Self::Single(parts) => parts,
+            Self::Many(parts) => parts,
+        }
+    }
+}
+
 /// Options controlling selection matching behavior.
 ///
 /// Controls case-sensitivity for selection matching.
@@ -37,8 +53,8 @@ impl Default for SelectionOptions {
 /// - Current state index for coordinate-based operations
 /// - Optional spatial index for distance queries
 pub struct EvalContext<'a> {
-    /// Molecules in the context
-    molecules: Vec<&'a ObjectMolecule>,
+    /// Molecules in the context with their flattened offsets
+    molecules: Molecules<'a>,
 
     /// Named selections that can be referenced
     named_selections: AHashMap<String, SelectionResult>,
@@ -51,9 +67,6 @@ pub struct EvalContext<'a> {
 
     /// Total atom count across all molecules
     total_atoms: usize,
-
-    /// Starting index for each molecule in the flattened atom array
-    molecule_offsets: Vec<usize>,
 
     /// Selection matching options (case sensitivity, etc.)
     pub options: SelectionOptions,
@@ -70,12 +83,11 @@ impl<'a> EvalContext<'a> {
     pub fn single(mol: &'a ObjectMolecule) -> Self {
         let total_atoms = mol.atom_count();
         EvalContext {
-            molecules: vec![mol],
+            molecules: Molecules::Single([(mol, 0)]),
             named_selections: AHashMap::new(),
             atom_labels: AHashMap::new(),
             state: None,
             total_atoms,
-            molecule_offsets: vec![0],
             options: SelectionOptions::default(),
             named_palette: None,
             instances: None,
@@ -86,18 +98,20 @@ impl<'a> EvalContext<'a> {
     /// Create a context with multiple molecules
     pub fn multi(molecules: Vec<&'a ObjectMolecule>) -> Self {
         let mut total_atoms = 0;
-        let mut offsets = Vec::with_capacity(molecules.len());
-        for mol in &molecules {
-            offsets.push(total_atoms);
-            total_atoms += mol.atom_count();
-        }
+        let parts = molecules
+            .into_iter()
+            .map(|mol| {
+                let offset = total_atoms;
+                total_atoms += mol.atom_count();
+                (mol, offset)
+            })
+            .collect();
         EvalContext {
-            molecules,
+            molecules: Molecules::Many(parts),
             named_selections: AHashMap::new(),
             atom_labels: AHashMap::new(),
             state: None,
             total_atoms,
-            molecule_offsets: offsets,
             options: SelectionOptions::default(),
             named_palette: None,
             instances: None,
@@ -108,12 +122,11 @@ impl<'a> EvalContext<'a> {
     /// Create an empty context (no molecules)
     pub fn empty() -> Self {
         EvalContext {
-            molecules: Vec::new(),
+            molecules: Molecules::Many(Vec::new()),
             named_selections: AHashMap::new(),
             atom_labels: AHashMap::new(),
             state: None,
             total_atoms: 0,
-            molecule_offsets: Vec::new(),
             options: SelectionOptions::default(),
             named_palette: None,
             instances: None,
@@ -137,51 +150,40 @@ impl<'a> EvalContext<'a> {
     /// Get the number of molecules
     #[inline]
     pub fn molecule_count(&self) -> usize {
-        self.molecules.len()
+        self.molecules.parts().len()
     }
 
     /// Get a molecule by index
     #[inline]
     pub fn molecule(&self, index: usize) -> Option<&ObjectMolecule> {
-        self.molecules.get(index).copied()
+        self.molecules.parts().get(index).map(|&(mol, _)| mol)
     }
 
     /// Get the first molecule
     #[inline]
     pub fn first_molecule(&self) -> Option<&ObjectMolecule> {
-        self.molecules.first().copied()
+        self.molecules.parts().first().map(|&(mol, _)| mol)
     }
 
     /// Iterate over all molecules with their global offset
     pub fn molecules_with_offsets(&self) -> impl Iterator<Item = (&ObjectMolecule, usize)> {
-        self.molecules
-            .iter()
-            .zip(self.molecule_offsets.iter())
-            .map(|(mol, &offset)| (*mol, offset))
+        self.molecules.parts().iter().copied()
     }
 
     /// Convert a global atom index to (molecule_index, local_atom_index)
     pub fn global_to_local(&self, global_idx: usize) -> Option<(usize, usize)> {
-        for (mol_idx, &offset) in self.molecule_offsets.iter().enumerate() {
-            let _mol = self.molecules.get(mol_idx)?;
-            let next_offset = if mol_idx + 1 < self.molecule_offsets.len() {
-                self.molecule_offsets[mol_idx + 1]
-            } else {
-                self.total_atoms
-            };
-
-            if global_idx >= offset && global_idx < next_offset {
-                return Some((mol_idx, global_idx - offset));
-            }
-        }
-        None
+        self.molecules_with_offsets()
+            .enumerate()
+            .find(|(_, (mol, offset))| (*offset..offset + mol.atom_count()).contains(&global_idx))
+            .map(|(mol_idx, (_, offset))| (mol_idx, global_idx - offset))
     }
 
     /// Convert (molecule_index, local_atom_index) to global atom index
     pub fn local_to_global(&self, mol_idx: usize, local_idx: usize) -> Option<usize> {
-        self.molecule_offsets
+        self.molecules
+            .parts()
             .get(mol_idx)
-            .map(|&offset| offset + local_idx)
+            .map(|&(_, offset)| offset + local_idx)
     }
 
     /// Get the current state index
@@ -231,94 +233,6 @@ impl<'a> EvalContext<'a> {
         self.named_selections.iter()
     }
 
-    /// Resolves copy-sensitive named selections in dependency order.
-    ///
-    /// Source-only cached selections retain their frozen atom membership.
-    ///
-    /// # Errors
-    /// Returns an error for cyclic or invalid copy-sensitive expressions.
-    pub fn resolve_instance_selections(
-        &mut self,
-        expressions: &[(String, crate::SelectionExpr)],
-    ) -> Result<(), crate::EvalError> {
-        self.resolve_named_expressions(expressions, false)
-    }
-
-    /// Refreshes named expressions for an explicit state or assembly instance.
-    pub fn resolve_named_expressions(
-        &mut self,
-        expressions: &[(String, crate::SelectionExpr)],
-        explicit_state: bool,
-    ) -> Result<(), crate::EvalError> {
-        self.resolve_named_expressions_with_inputs(expressions, explicit_state, |_| false)
-    }
-
-    /// Refreshes definitions that depend on the current state, copy, or bound inputs.
-    ///
-    /// Bound inputs are already present in this context and shadow stored definitions.
-    ///
-    /// # Errors
-    /// Returns an error for cyclic or invalid dependent expressions.
-    pub fn resolve_named_expressions_with_inputs(
-        &mut self,
-        expressions: &[(String, crate::SelectionExpr)],
-        explicit_state: bool,
-        is_input: impl Fn(&str) -> bool,
-    ) -> Result<(), crate::EvalError> {
-        let mut sensitive = std::collections::BTreeSet::new();
-        loop {
-            let before = sensitive.len();
-            for (name, expression) in expressions {
-                if is_input(name) {
-                    continue;
-                }
-                if explicit_state
-                    || expression.uses_instances()
-                    || expression
-                        .selection_references()
-                        .iter()
-                        .any(|reference| is_input(reference) || sensitive.contains(*reference))
-                {
-                    sensitive.insert(name.clone());
-                }
-            }
-            if sensitive.len() == before {
-                break;
-            }
-        }
-        let mut pending = expressions
-            .iter()
-            .filter(|(name, _)| sensitive.contains(name))
-            .collect::<Vec<_>>();
-        pending.sort_by(|left, right| left.0.cmp(&right.0));
-        for name in &sensitive {
-            self.named_selections.remove(name);
-        }
-        while !pending.is_empty() {
-            let before = pending.len();
-            pending.retain(|(name, expression)| {
-                if expression.selection_references().iter().any(|reference| {
-                    sensitive.contains(*reference) && !self.has_selection(reference)
-                }) {
-                    return true;
-                }
-                if let Ok(result) = crate::evaluate(expression, self) {
-                    self.add_selection(name.clone(), result);
-                    false
-                } else {
-                    true
-                }
-            });
-            if pending.len() == before {
-                return Err(crate::EvalError::SelectionNotFound(format!(
-                    "cyclic or invalid assembly selection '{}'",
-                    pending[0].0
-                )));
-            }
-        }
-        Ok(())
-    }
-
     /// Adds semantic label text for one flattened atom index.
     pub fn add_atom_label(&mut self, global_index: usize, text: &'a str) {
         if global_index < self.total_atoms {
@@ -345,16 +259,17 @@ impl<'a> EvalContext<'a> {
 
     /// Find a molecule by name
     pub fn find_molecule(&self, name: &str) -> Option<(usize, &ObjectMolecule)> {
-        self.molecules
-            .iter()
+        self.molecules_with_offsets()
             .enumerate()
-            .find(|(_, mol)| mol.name == name)
-            .map(|(idx, mol)| (idx, *mol))
+            .find(|(_, (mol, _))| mol.name == name)
+            .map(|(idx, (mol, _))| (idx, mol))
     }
 
     /// Get all molecule names
     pub fn molecule_names(&self) -> Vec<&str> {
-        self.molecules.iter().map(|mol| mol.name.as_str()).collect()
+        self.molecules_with_offsets()
+            .map(|(mol, _)| mol.name.as_str())
+            .collect()
     }
 }
 

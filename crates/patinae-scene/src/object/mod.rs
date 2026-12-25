@@ -1243,6 +1243,19 @@ impl ObjectRegistry {
         source_name: &str,
         indices: &[AtomIndex],
     ) -> SceneResult<usize> {
+        self.remove_molecule_atoms_with_remap(source_name, indices)
+            .map(|(removed, _)| removed)
+    }
+
+    /// Removes molecule atoms like [`Self::remove_molecule_atoms`].
+    ///
+    /// Also returns the applied index mapping, or `None` when the source
+    /// object was deleted because every atom was removed.
+    pub(crate) fn remove_molecule_atoms_with_remap(
+        &mut self,
+        source_name: &str,
+        indices: &[AtomIndex],
+    ) -> SceneResult<(usize, Option<patinae_mol::AtomRemap>)> {
         let molecule = self
             .get_molecule(source_name)
             .ok_or_else(|| SceneError::object_not_found(source_name))?;
@@ -1259,7 +1272,7 @@ impl ObjectRegistry {
             && unique_indices.iter().all(|&index| index < atom_count);
         if removes_every_atom {
             self.remove(source_name);
-            return Ok(indices.len());
+            return Ok((indices.len(), None));
         }
 
         let remap = {
@@ -1276,7 +1289,7 @@ impl ObjectRegistry {
         if topology_changed && self.generation == generation_before_remap {
             self.generation = self.generation.saturating_add(1);
         }
-        Ok(indices.len())
+        Ok((indices.len(), Some(remap)))
     }
 
     fn migrate_atom_local_labels(&mut self) {

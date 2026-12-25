@@ -51,10 +51,11 @@ mod rewrite;
 pub use ast::{CompareOp, MacroSpec, SelectionExpr};
 pub use context::{EvalContext, SelectionOptions};
 pub use error::{EvalError, ParseError, SelectError, SelectResult};
+pub use eval::evaluate_scene;
 pub use parser::starts_selection_continuation;
 pub use pattern::{IntSpec, Pattern, ResiItem, ResiSpec};
 pub use result::SelectionResult;
-pub use rewrite::{redefine_selection, replace_selection_references};
+pub use rewrite::{parse_redefinition, replace_selection_references};
 
 // Re-export patinae-mol types for convenience
 pub use patinae_mol::AtomIndex;

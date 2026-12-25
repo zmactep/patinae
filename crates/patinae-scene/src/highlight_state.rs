@@ -5,8 +5,8 @@
 //! the union of visible selections. Slot indices match the picking pass:
 //! `object_id == slot + 1`, with 0 reserved for the cleared-pixel sentinel.
 //!
-//! Rebuilt every frame in `prepare_scene` from
-//! `SelectionManager::evaluate_visible` and the active hover target.
+//! Rebuilt every frame in `prepare_scene` from the fixed membership of
+//! visible selections and the active hover target.
 
 use patinae_select::SelectionResult;
 use wgpu::util::DeviceExt;
@@ -86,8 +86,8 @@ impl HighlightState {
     /// the previous capacity is too small; otherwise reuses the existing ones.
     ///
     /// `slot_names` must be ordered identically to the picking pass — i.e.
-    /// `pickable_object_names(session)`. `selections` is the union returned
-    /// by `SelectionManager::evaluate_visible`. Selections for objects not in
+    /// `pickable_object_names(session)`. `selections` is the per-object union of
+    /// the fixed membership of visible selections. Selections for objects not in
     /// `slot_names` (disabled molecules) are ignored.
     pub fn rebuild(
         &mut self,

@@ -6613,8 +6613,9 @@ mod loader_tests {
                         .objects_mut()
                         .add(patinae_scene::GroupObject::new("added"));
                     ctx.viewer
-                        .selections_mut()
-                        .define("added_selection", "added");
+                        .session_mut()
+                        .store_selection("added_selection", "obj", None)
+                        .unwrap();
                     ctx.viewer.set_clear_color([0.2, 0.3, 0.4]);
                     if args.get_str(0) == Some("fail") {
                         return Err(CmdError::execution("session fixture failure"));
@@ -6624,7 +6625,10 @@ mod loader_tests {
                     ctx.viewer.session_mut();
                 }
                 "rename" => {
-                    ctx.viewer.objects_mut().rename("obj", "renamed").unwrap();
+                    ctx.viewer
+                        .session_mut()
+                        .rename_object("obj", "renamed")
+                        .unwrap();
                     let values = &mut ctx.viewer.session_mut().registry.dynamic_settings;
                     values.assign("session-fixture", "count", None, None);
                     values.assign("another-owner", "count", Some("renamed"), None);
@@ -6754,7 +6758,7 @@ mod loader_tests {
             let mut object = patinae_scene::MoleculeObject::new(molecule);
             object.clear_dirty();
             session.registry.add(object);
-            session.selections.define("selected", "obj");
+            session.store_selection("selected", "obj", None).unwrap();
             // Detect unintended reconciliation as well as replacement during inspection.
             session.recent_atoms.insert(
                 "stale",
@@ -6935,7 +6939,7 @@ mod loader_tests {
         assert!(fixture.session.registry.get("added").is_some());
         assert_eq!(
             fixture.session.selections.get_expression("added_selection"),
-            Some("added")
+            Some("obj")
         );
         assert_eq!(fixture.session.clear_color, [0.2, 0.3, 0.4]);
         assert!(fixture.needs_redraw);
@@ -6986,10 +6990,18 @@ mod loader_tests {
         assert!(values
             .get("session-fixture", "count", Some("missing"))
             .is_none());
+        let selected = fixture.session.selections.get("selected").unwrap();
+        assert_eq!(
+            selected.projected("renamed").map(|atoms| atoms.count()),
+            Some(1)
+        );
+        assert!(selected.projected("obj").is_none());
         assert!(fixture
             .execute("session_fixture replace_object")
             .result
             .is_ok());
+        let selected = fixture.session.selections.get("selected").unwrap();
+        assert!(selected.projected("renamed").is_none());
         assert!(fixture
             .session
             .registry

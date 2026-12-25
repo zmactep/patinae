@@ -217,7 +217,7 @@ fn render_molecule_input<'a>(
             .map(|overrides| ResolvedSettings::resolve(settings, Some(overrides))),
         colors,
         atom_markers: markers.get(name).unwrap_or(&[]),
-        recent_atom_markers: None,
+        copy_markers: Some(markers.copy_markers(name)),
         marker_updates: markers.updates(name).unwrap_or(&[]),
         has_markers: markers.has_markers(name),
         lod,

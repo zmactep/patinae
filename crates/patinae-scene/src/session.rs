@@ -21,7 +21,7 @@ use crate::movie::Movie;
 use crate::object::{DirtyFlags, Object, ObjectRegistry, ObjectRegistrySnapshot};
 use crate::recent_atoms::RecentAtoms;
 use crate::scene::SceneManager;
-use crate::selection::SelectionManager;
+use crate::selection::{SavedSelections, SelectionManager};
 use crate::view::ViewManager;
 use crate::viewer_trait::ViewportImage;
 
@@ -85,8 +85,8 @@ pub struct Session {
     // Highlight state (transient — not serialized)
     // =========================================================================
     /// GPU selection / hover bitmask state for the screen-space highlight pass.
-    /// Rebuilt every frame in `prepare_scene` from `selections.evaluate_visible`
-    /// and `hover_target`.
+    /// Rebuilt every frame in `prepare_scene` from the fixed membership of
+    /// visible selections and `hover_target`.
     pub highlight_state: HighlightState,
     /// Active hover target. `None` when nothing is hovered.
     pub hover_target: Option<HoverTarget>,
@@ -165,7 +165,7 @@ pub struct MovieStateSnapshot {
 struct SessionProxy {
     registry: ObjectRegistrySnapshot,
     camera: Camera,
-    selections: SelectionManager,
+    selections: SavedSelections,
     scenes: SceneManager,
     views: ViewManager,
     movie: Movie,
@@ -266,6 +266,7 @@ impl<'de> Deserialize<'de> for Session {
             }
         }
 
+        let saved_selections = proxy.selections;
         let mut recent_atoms = proxy.recent_atoms;
         recent_atoms.enforce_limit(proxy.settings.behavior.recent_pick_limit());
         let mut registry = ObjectRegistry::from_snapshot(proxy.registry);
@@ -276,7 +277,7 @@ impl<'de> Deserialize<'de> for Session {
             mutation_revision: MutationStamp::default(),
             registry,
             camera: proxy.camera,
-            selections: proxy.selections,
+            selections: SelectionManager::new(),
             scenes: proxy.scenes,
             views: proxy.views,
             movie: proxy.movie,
@@ -292,6 +293,9 @@ impl<'de> Deserialize<'de> for Session {
         };
         session.refresh_movie_state_count();
         session.reconcile_recent_atoms();
+        saved_selections
+            .restore(&mut session)
+            .map_err(serde::de::Error::custom)?;
         Ok(session)
     }
 }
@@ -390,7 +394,9 @@ impl Session {
         let mut inserted = false;
         for object in objects {
             let name = object.name().to_string();
-
+            if self.registry.contains(&name) {
+                self.selections.remove_object(&name);
+            }
             self.registry.insert_boxed(&name, object);
             inserted = true;
         }
@@ -401,13 +407,8 @@ impl Session {
 
     /// Returns whether a canonical recent-atom path resolves to exactly one atom.
     pub fn recent_atom_path_is_singleton(&self, path: &str) -> bool {
-        let contexts = recent_atom_evaluation_contexts(
-            &self.registry,
-            &self.selections,
-            &self.settings,
-            &self.named_palette,
-        );
-        self.resolve_recent_anchor(path, &contexts).is_some()
+        let contexts = recent_atom_evaluation_contexts(&self.registry, self.selection_options());
+        resolve_recent_anchor(&self.registry, path, &contexts).is_some()
     }
 
     /// Resolves every valid recent path to an object-local atom index.
@@ -427,27 +428,7 @@ impl Session {
     pub(crate) fn resolved_recent_atom_paths(
         &self,
     ) -> impl Iterator<Item = (&str, crate::AtomAnchor)> {
-        let contexts = recent_atom_evaluation_contexts(
-            &self.registry,
-            &self.selections,
-            &self.settings,
-            &self.named_palette,
-        );
-        self.recent_atoms.paths().filter_map(move |path| {
-            self.resolve_recent_anchor(path, &contexts)
-                .map(|anchor| (path, anchor))
-        })
-    }
-
-    fn resolve_recent_anchor(
-        &self,
-        path: &str,
-        contexts: &[EvalContext<'_>],
-    ) -> Option<crate::AtomAnchor> {
-        let (name, index) = resolve_recent_atom_in_contexts(path, contexts)?;
-        let (instance, _) = split_instance_path(path);
-        recent_atom_identity_exists(&self.registry, &name, index, instance)
-            .then(|| crate::AtomAnchor::with_instance(name, index, instance))
+        resolve_recent_paths(&self.registry, &self.recent_atoms, self.selection_options())
     }
 
     fn reconcile_recent_atoms_with_model_rename(&mut self, rename: Option<(&str, &str)>) -> bool {
@@ -455,12 +436,7 @@ impl Session {
             return false;
         }
 
-        let contexts = recent_atom_evaluation_contexts(
-            &self.registry,
-            &self.selections,
-            &self.settings,
-            &self.named_palette,
-        );
+        let contexts = recent_atom_evaluation_contexts(&self.registry, self.selection_options());
 
         let mut changed = self.recent_atoms.reconcile_paths(|path| {
             let (instance, source_path) = split_instance_path(path);
@@ -499,6 +475,7 @@ impl Session {
     /// Returns an error when the registry rejects the rename.
     pub fn rename_object(&mut self, old_name: &str, new_name: &str) -> SceneResult<()> {
         self.registry.rename(old_name, new_name)?;
+        self.selections.rename_object(old_name, new_name);
 
         self.reconcile_recent_atoms_with_model_rename(Some((old_name, new_name)));
         Ok(())
@@ -509,6 +486,7 @@ impl Session {
         if self.registry.remove(name).is_none() {
             return false;
         }
+        self.selections.remove_object(name);
 
         self.reconcile_recent_atoms();
         true
@@ -524,7 +502,20 @@ impl Session {
         source_name: &str,
         indices: &[patinae_mol::AtomIndex],
     ) -> SceneResult<usize> {
-        let removed = self.registry.remove_molecule_atoms(source_name, indices)?;
+        let (removed, remap) = self
+            .registry
+            .remove_molecule_atoms_with_remap(source_name, indices)?;
+        match remap {
+            None => self.selections.remove_object(source_name),
+            Some(remap) if !remap.is_identity() => {
+                let count = self
+                    .registry
+                    .get_molecule(source_name)
+                    .map_or(0, |object| object.molecule().atom_count());
+                self.selections.remap_object(source_name, &remap, count);
+            }
+            Some(_) => {}
+        }
         self.reconcile_recent_atoms();
         Ok(removed)
     }
@@ -553,12 +544,7 @@ impl Session {
         let molecule =
             patinae_mol::materialize_molecule(object.molecule(), object.display_state(), &table)
                 .map_err(|error| error.to_string())?;
-        let contexts = recent_atom_evaluation_contexts(
-            &self.registry,
-            &self.selections,
-            &self.settings,
-            &self.named_palette,
-        );
+        let contexts = recent_atom_evaluation_contexts(&self.registry, self.selection_options());
         let replacements = self
             .recent_atoms
             .paths()
@@ -574,55 +560,8 @@ impl Session {
                 Some((path.to_string(), replacement))
             })
             .collect::<std::collections::HashMap<_, _>>();
-        // Freeze each selection's membership in the expanded object's new index space.
-        // Its original expression continues to govern every other object.
-        let named = self
-            .selections
-            .iter()
-            .filter_map(|(selection_name, entry)| {
-                parse(&entry.expression)
-                    .ok()
-                    .map(|ast| (selection_name.clone(), ast))
-            })
-            .collect::<Vec<_>>();
-        let object_names = self.registry.names().map(str::to_owned).collect::<Vec<_>>();
-        let options = SelectionOptions {
-            ignore_case: self.settings.behavior.ignore_case,
-            ignore_case_chain: self.settings.behavior.ignore_case_chain,
-        };
-        let mut remapped_selections = named
-            .iter()
-            .map(|(name, _)| {
-                (
-                    name.clone(),
-                    patinae_select::SelectionResult::none(molecule.atom_count()),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        for copy in 0..table.copies.len() {
-            let mut context = self.selections.build_eval_context(
-                object.molecule(),
-                object.display_state(),
-                name,
-                &object_names,
-                options,
-                &self.named_palette,
-            );
-            context.instances = Some(&table);
-            context.active_instance = Some(copy as u32);
-            context
-                .resolve_instance_selections(&named)
-                .map_err(|error| error.to_string())?;
-            for (selection_name, result) in &mut remapped_selections {
-                if let Some(selected) = context.get_selection(selection_name) {
-                    for atom in selected.indices() {
-                        if let Some(index) = table.materialized_index(copy as u32, atom, count) {
-                            result.set(index);
-                        }
-                    }
-                }
-            }
-        }
+        drop(contexts);
+        let expanded_count = molecule.atom_count();
         let object = self
             .registry
             .get_molecule_mut(name)
@@ -634,27 +573,9 @@ impl Session {
         self.registry
             .materialize_annotation_anchors(name, &table, count);
         self.registry.invalidate();
-        let model = patinae_select::format_exact_selector_value(name);
-        for (selection_name, result) in remapped_selections {
-            if let Some(entry) = self.selections.get_mut(&selection_name) {
-                let indices = result
-                    .indices()
-                    .map(|index| index.0.to_string())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                let mapped = if indices.is_empty() {
-                    "none".to_string()
-                } else {
-                    format!("model {model} and index {indices}")
-                };
-                entry.expression = format!(
-                    "(not model {model} and ({})) or ({mapped})",
-                    entry.expression
-                );
-                entry.cached_results.insert(name.to_string(), result);
-            }
-        }
-        self.selections.invalidate();
+        // Fixed copy membership moves onto the expanded atoms; expressions stay as written.
+        self.selections
+            .materialize_object(name, &table, count, expanded_count);
         self.recent_atoms.reconcile_paths(|path| {
             Some(
                 replacements
@@ -674,6 +595,7 @@ impl Session {
             .checked_add(1)
             .expect("scene epoch exhausted");
         self.registry.clear();
+        self.selections.clear_objects();
 
         self.reconcile_recent_atoms();
     }
@@ -1000,31 +922,42 @@ fn exact_residue_identifier(spec: &MacroSpec) -> Option<String> {
     }
 }
 
-fn recent_atom_evaluation_contexts<'a>(
-    registry: &'a ObjectRegistry,
-    selections: &SelectionManager,
-    settings: &Settings,
-    palette: &'a NamedPalette,
-) -> Vec<EvalContext<'a>> {
-    let object_names = registry.names().map(ToOwned::to_owned).collect::<Vec<_>>();
-    let options = SelectionOptions {
-        ignore_case: settings.behavior.ignore_case,
-        ignore_case_chain: settings.behavior.ignore_case_chain,
-    };
-    object_names
-        .iter()
+/// Exact canonical atom paths depend only on object names and atom identifiers.
+fn recent_atom_evaluation_contexts(
+    registry: &ObjectRegistry,
+    options: SelectionOptions,
+) -> Vec<EvalContext<'_>> {
+    registry
+        .names()
         .filter_map(|object_name| {
-            let molecule = registry.get_molecule(object_name)?;
-            Some(selections.build_eval_context(
-                molecule.molecule(),
-                molecule.display_state(),
-                object_name,
-                &object_names,
-                options,
-                palette,
-            ))
+            let mut context = EvalContext::single(registry.get_molecule(object_name)?.molecule());
+            context.options = options;
+            Some(context)
         })
         .collect()
+}
+
+/// Resolves each durable recent path to an existing atom and copy.
+pub(crate) fn resolve_recent_paths<'a>(
+    registry: &'a ObjectRegistry,
+    recent: &'a RecentAtoms,
+    options: SelectionOptions,
+) -> impl Iterator<Item = (&'a str, crate::AtomAnchor)> + 'a {
+    let contexts = recent_atom_evaluation_contexts(registry, options);
+    recent.paths().filter_map(move |path| {
+        resolve_recent_anchor(registry, path, &contexts).map(|anchor| (path, anchor))
+    })
+}
+
+fn resolve_recent_anchor(
+    registry: &ObjectRegistry,
+    path: &str,
+    contexts: &[EvalContext<'_>],
+) -> Option<crate::AtomAnchor> {
+    let (name, index) = resolve_recent_atom_in_contexts(path, contexts)?;
+    let (instance, _) = split_instance_path(path);
+    recent_atom_identity_exists(registry, &name, index, instance)
+        .then(|| crate::AtomAnchor::with_instance(name, index, instance))
 }
 
 fn resolve_recent_atom_in_contexts(
@@ -1551,4 +1484,108 @@ fn restored_camera_uses_receiving_viewport_when_bound() {
     assert_eq!(session.camera.aspect(), 16.0 / 9.0);
     session.replace_contents(Session::new());
     assert_eq!(session.camera.aspect(), 16.0 / 9.0);
+}
+
+#[cfg(test)]
+pub(super) fn selection_lifecycle_session(copies: usize) -> Session {
+    use crate::object::MoleculeObject;
+    use patinae_mol::{Atom, CoordSet, Element, InstanceGroup, InstanceTable, ObjectInstance};
+
+    let mut session = Session::new();
+    for name in ["a", "b"] {
+        let mut molecule = patinae_mol::ObjectMolecule::new(name);
+        for atom in ["CA", "CB", "CG"] {
+            molecule.add_atom(Atom::new(atom, Element::Carbon));
+        }
+        molecule.add_coord_set(CoordSet::from_vec3(
+            &[lin_alg::f32::Vec3::new(0.0, 0.0, 0.0); 3],
+        ));
+        let mut object = MoleculeObject::with_name(molecule, name);
+        if copies > 0 && name == "a" {
+            object.state_mut().instances = Some(InstanceTable {
+                groups: vec![InstanceGroup::default()],
+                copies: vec![
+                    ObjectInstance {
+                        group: 0,
+                        transform: patinae_mol::IDENTITY_INSTANCE,
+                    };
+                    copies
+                ],
+            });
+        }
+        session.insert_object(Box::new(object));
+    }
+    session
+}
+
+#[cfg(test)]
+pub(super) fn selected(session: &Session, selection: &str, object: &str) -> Option<Vec<usize>> {
+    let entry = session.selections.get(selection)?;
+    Some(entry.projected(object)?.raw_indices().collect())
+}
+
+#[test]
+fn object_lifecycle_preserves_fixed_selection_membership() {
+    let mut session = selection_lifecycle_session(0);
+    let mut atoms = SelectionResult::none(3);
+    atoms.set_index(0);
+    atoms.set_index(2);
+    session.selections.define_snapshot(
+        "sel",
+        "name CA+CG",
+        vec![("a", None, atoms), ("b", None, SelectionResult::all(3))],
+    );
+    session.import_selections([("by_name".into(), "a".into(), true)]);
+
+    session.rename_object("a", "c").unwrap();
+    assert_eq!(selected(&session, "sel", "c"), Some(vec![0, 2]));
+    assert_eq!(selected(&session, "sel", "a"), None);
+    // An imported expression is resolved before the name it refers to disappears.
+    assert_eq!(selected(&session, "by_name", "c"), Some(vec![0, 1, 2]));
+
+    session
+        .remove_molecule_atoms("c", &[patinae_mol::AtomIndex(0)])
+        .unwrap();
+    assert_eq!(selected(&session, "sel", "c"), Some(vec![1]));
+    assert_eq!(selected(&session, "by_name", "c"), Some(vec![0, 1]));
+    session
+        .remove_molecule_atoms("c", &[patinae_mol::AtomIndex(0), patinae_mol::AtomIndex(1)])
+        .unwrap();
+    assert!(!session.registry.contains("c"));
+    assert_eq!(selected(&session, "sel", "c"), None);
+
+    let replacement = selection_lifecycle_session(0).registry.remove("b").unwrap();
+    session.insert_object(replacement);
+    assert_eq!(selected(&session, "sel", "b"), None);
+    assert!(session.selections.contains("sel"));
+
+    session
+        .selections
+        .define_snapshot("again", "b", vec![("b", None, SelectionResult::all(3))]);
+    assert!(session.remove_object("b"));
+    assert_eq!(selected(&session, "again", "b"), None);
+}
+
+#[test]
+fn materialize_moves_copy_membership_without_rewriting_the_expression() {
+    let mut session = selection_lifecycle_session(3);
+    let mut second = SelectionResult::none(3);
+    second.set_index(1);
+    session.selections.define_snapshot(
+        "copy",
+        "name CB and instance 2",
+        vec![
+            ("a", Some(1), second.clone()),
+            ("a", Some(2), SelectionResult::all(3)),
+            ("b", None, second),
+        ],
+    );
+
+    session.materialize_object("a").unwrap();
+
+    let entry = session.selections.get("copy").unwrap();
+    assert_eq!(entry.expression, "name CB and instance 2");
+    assert_eq!(selected(&session, "copy", "a"), Some(vec![4, 6, 7, 8]));
+    assert_eq!(entry.snapshot_atoms("a", None).unwrap().atom_count(), 9);
+    assert_eq!(selected(&session, "copy", "b"), Some(vec![1]));
 }
