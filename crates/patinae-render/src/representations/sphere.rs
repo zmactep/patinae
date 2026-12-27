@@ -271,43 +271,6 @@ impl SphereRep {
         }
     }
 
-    pub fn raw_count_buffer(&self) -> Option<&wgpu::Buffer> {
-        self.gpu.raw_count_buffer()
-    }
-
-    pub fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.gpu.cull_bind_group()
-    }
-
-    pub fn cull_params_buffer(&self) -> &wgpu::Buffer {
-        self.gpu.cull_params_buffer()
-    }
-
-    pub fn instance_capacity_count(&self) -> u32 {
-        self.gpu.instance_capacity_count()
-    }
-
-    pub(crate) fn export_instances(
-        &self,
-    ) -> Option<(
-        &wgpu::Buffer,
-        Option<&wgpu::Buffer>,
-        Option<&wgpu::Buffer>,
-        u32,
-    )> {
-        let buffer = self.gpu.compacted_instance_buffer()?;
-        Some((
-            buffer,
-            self.gpu.raw_count_buffer(),
-            self.gpu.indirect_buffer(),
-            self.gpu.instance_capacity_count(),
-        ))
-    }
-
-    pub fn last_atom_count(&self) -> Option<u32> {
-        self.last_atom_count
-    }
-
     pub fn lod_diagnostics(&self) -> SphereLodDiagnostics {
         let source_atom_count = self.last_atom_count.unwrap_or(0) as u64;
         let sample_stride = 1u32 << self.sample_shift;
@@ -422,6 +385,10 @@ impl SphereRep {
 }
 
 impl Representation for SphereRep {
+    fn instance_buffers(&self) -> Option<&CullableBuffers> {
+        Some(&self.gpu)
+    }
+
     fn kind(&self) -> RepKind {
         RepKind::Sphere
     }
@@ -436,7 +403,8 @@ impl Representation for SphereRep {
     ) {
         let s = input.object_settings.as_ref().unwrap_or(settings);
         self.sphere_scale = s.sphere.scale;
-        let sphere_transparency = s.sphere.transparency.clamp(0.0, 1.0);
+        let sphere_transparency =
+            super::representation_transparency(self.kind(), s).clamp(0.0, 1.0);
         let alpha_mul = 1.0 - sphere_transparency;
         let atom_count = input.molecule.atom_count() as u32;
         let atom_count_changed = self.last_atom_count != Some(atom_count);

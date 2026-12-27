@@ -14,39 +14,55 @@ use bytemuck::{Pod, Zeroable};
 pub(crate) struct MeshPart<'a> {
     pub topology: MeshTopology,
     pub vertices: &'a wgpu::Buffer,
+    pub indices: &'a wgpu::Buffer,
+    pub owners: CornerOwners,
     pub draw: MeshDraw<'a>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MeshTopology {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshTopology {
     Triangles,
     Lines,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum MeshDraw<'a> {
-    Direct {
-        count: u32,
-        indexing: Option<IndexWindow<'a>>,
-    },
-    Indirect {
-        buffer: &'a wgpu::Buffer,
-        capacity: u32,
-    },
-}
-
-/// Absolute triangle indices into the resident vertex buffer.
-#[derive(Clone, Copy)]
-pub(crate) struct IndexWindow<'a> {
-    pub buffer: &'a wgpu::Buffer,
+/// One draw in index elements and absolute vertex coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedDraw {
     pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
     pub first_vertex: u32,
     pub vertex_count: u32,
-    pub owners: CornerOwners,
+}
+
+impl IndexedDraw {
+    pub fn indices(self) -> std::ops::Range<u32> {
+        self.first_index..self.first_index + self.index_count
+    }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum CornerOwners {
+pub(crate) enum MeshDraw<'a> {
+    Direct(IndexedDraw),
+    Grouped(&'a [IndexedDraw]),
+    /// Only the index count changes on the GPU. The range bounds the allocation.
+    Indirect {
+        buffer: &'a wgpu::Buffer,
+        range: IndexedDraw,
+    },
+}
+
+impl MeshDraw<'_> {
+    pub fn ranges(&self) -> &[IndexedDraw] {
+        match self {
+            Self::Direct(range) | Self::Indirect { range, .. } => std::slice::from_ref(range),
+            Self::Grouped(ranges) => ranges,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerOwners {
     PerCorner,
     /// Only the first corner carries the triangle's group and flags.
     Provoking,

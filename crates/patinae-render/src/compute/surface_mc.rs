@@ -1,25 +1,7 @@
 //! GPU marching cubes.
 //!
-//! One compute dispatch per grid; each thread classifies one cube of 8
-//! corners and emits triangles via `atomicAdd` on a shared vertex counter.
-//! Output is a flat `StdVertex` storage buffer the size of the next stage's
-//! draw call (no index buffer — every triangle has three unique vertices,
-//! matching the CPU oracle).
-//!
-//! ## Bind group layout (group 0)
-//!
-//! | Binding | Resource                                         | Access  |
-//! |--------:|--------------------------------------------------|---------|
-//! |       0 | `McParams` uniform                               | uniform |
-//! |       1 | `field_3d` rgba16float storage texture           | read    |
-//! |       2 | `owner_3d` r32uint storage texture               | read    |
-//! |       3 | `mc_tables` storage buffer (packed Bourke tables)| read    |
-//! |       4 | `vertex_count` `atomic<u32>` storage buffer      | rw      |
-//! |       5 | `vertices` `StdVertex[]` storage buffer          | rw      |
-//!
-//! `vertex_count` MUST be reset to 0 by the host before each dispatch
-//! ([`SurfaceMcCompute::reset_counter`]). After the dispatch the host reads
-//! the counter back to know how many vertices were emitted.
+//! Each cube reserves its indices and writes vertices in the same dispatch.
+//! Exact tiled builds emit temporary corners for cross-cube deduplication.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -35,12 +17,13 @@ pub struct McParams {
     pub voxel_size: f32,
     pub dims: [u32; 3],
     pub iso: f32,
-    pub max_vertices: u32,
+    /// Capacity in output corners, including both endpoints of each line.
+    pub max_indices: u32,
     /// 0 ⇒ inside means `value >= iso` (SAS density).
     /// 1 ⇒ inside means `value <= iso` (SES SDF).
     pub invert_inside: u32,
-    /// 0 ⇒ emit triangles (3 vertices per `n_tri` in TriangleList layout).
-    /// 1 ⇒ emit line segments (6 vertices per `n_tri` in LineList layout)
+    /// 0 ⇒ emit triangles (3 indices per `n_tri` in TriangleList layout).
+    /// 1 ⇒ emit line segments (6 indices per `n_tri` in LineList layout)
     ///     using the per-triangle edge permutation `[0,1, 1,2, 2,0]`.
     /// Used by mesh wireframe rendering — same density grid + same MC
     /// classification, different output topology.
@@ -149,6 +132,16 @@ impl SurfaceMcCompute {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(4),
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -205,13 +198,14 @@ impl SurfaceMcCompute {
         field_view: &wgpu::TextureView,
         owner_view: &wgpu::TextureView,
         vertex_buf: &wgpu::Buffer,
+        index_buf: &wgpu::Buffer,
         count_buf: &wgpu::Buffer,
         overflow_mask: &wgpu::Buffer,
     ) -> SurfaceMcInputs {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_mc.params"),
             contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("patinae.surface_mc.bg"),
@@ -242,13 +236,16 @@ impl SurfaceMcCompute {
                     resource: overflow_mask.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: index_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 5,
                     resource: vertex_buf.as_entire_binding(),
                 },
             ],
         });
         SurfaceMcInputs {
-            params_buf,
             bind_group,
             dims: params.dims,
         }
@@ -296,7 +293,6 @@ impl SurfaceMcCompute {
 }
 
 pub struct SurfaceMcInputs {
-    pub params_buf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     pub dims: [u32; 3],
 }
@@ -318,11 +314,13 @@ pub fn create_vertex_buffer(device: &wgpu::Device, max_vertices: u32) -> wgpu::B
     })
 }
 
+pub(crate) const COUNTER_BYTES: u64 = 20;
+
 /// Emitted and half-resolution counts, followed by three indirect dispatch dimensions.
 pub fn create_counter_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patinae.surface_mc.counter"),
-        size: 20,
+        size: COUNTER_BYTES,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,

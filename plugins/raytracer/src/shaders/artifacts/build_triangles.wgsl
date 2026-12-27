@@ -1,5 +1,5 @@
 struct ConvertParams {
-    vertex_capacity: u32,
+    corner_capacity: u32,
     triangle_offset: u32,
     source_triangle_start: u32,
     output_triangle_count: u32,
@@ -31,8 +31,8 @@ fn build_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let active_vertex_count = min(draw_args[0], params.vertex_capacity) / 3u * 3u;
-    let triangle_capacity = active_vertex_count / 3u;
+    let active_corner_count = min(draw_args[0], params.corner_capacity) / 3u * 3u;
+    let triangle_capacity = active_corner_count / 3u;
     let source_triangle_index = params.source_triangle_start + triangle_index;
     if source_triangle_index >= triangle_capacity {
         return;

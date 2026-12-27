@@ -1,14 +1,3 @@
-struct ConvertParams {
-    instance_capacity: u32,
-    capsule_offset: u32,
-    atom_offset: u32,
-    rep_slot: u32,
-    transparency: f32,
-    dispatch_width: u32,
-    _pad0: u32,
-    _pad1: u32,
-}
-
 struct StickInstance {
     p0_radius: vec4<f32>,
     p1_pad: vec4<f32>,
@@ -28,20 +17,10 @@ struct Capsule {
 }
 
 // {{INCLUDE_ARTIFACT_COLOR}}
+// {{INCLUDE_ARTIFACT_INSTANCE}}
 
 @group(0) @binding(0) var<storage, read> instances: array<StickInstance>;
-@group(0) @binding(1) var<storage, read> color_lut: array<ColorLutEntry>;
-@group(0) @binding(2) var<storage, read> draw_args: array<u32>;
 @group(0) @binding(3) var<storage, read_write> capsules: array<Capsule>;
-@group(0) @binding(4) var<uniform> params: ConvertParams;
-
-fn material_for_group(group_id: u32) -> vec4<f32> {
-    let entry = color_lut[params.atom_offset + group_id];
-    let packed = rep_packed_color(entry.reps, params.rep_slot);
-    var rgba = select(unpack_rep_rgb8(packed), entry.base, packed == REP_COLOR_INHERIT);
-    rgba.a = clamp(rgba.a * (1.0 - params.transparency), 0.0, 1.0);
-    return rgba;
-}
 
 fn invalid_capsule() -> Capsule {
     return Capsule(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, vec4<f32>(0.0), vec4<f32>(0.0), 1.0, 0.0, 0.0, 0.0);
@@ -53,7 +32,7 @@ fn build_capsules(@builtin(global_invocation_id) gid: vec3<u32>) {
     if instance_index >= params.instance_capacity {
         return;
     }
-    let out_index = params.capsule_offset + instance_index;
+    let out_index = params.output_offset + instance_index;
     if instance_index >= draw_args[1] {
         capsules[out_index] = invalid_capsule();
         return;

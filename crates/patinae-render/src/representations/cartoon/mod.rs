@@ -2,7 +2,7 @@
 //!
 //! ## Architecture
 //!
-//!   1. CPU `extract_retained_backbone` extracts retained backbone samples
+//!   1. CPU `extract_filtered_backbone` extracts retained backbone samples
 //!      and initial orientation from the molecule (per `BackboneAtom`).
 //!   2. CPU `tessellation::process_segment` runs the orient pipeline
 //!      (round_helix → refine_normals → flatten_sheets) +
@@ -33,7 +33,6 @@
 //!   the actual `cs_main` dispatch.
 
 pub mod backbone;
-pub mod frame;
 mod nucleic;
 pub mod tessellation;
 pub mod utils;
@@ -46,7 +45,7 @@ use patinae_settings::{groups::RibbonSettings, ResolvedSettings};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use crate::compute::cartoon_extrude::{ExtrudeParams, ExtrudePointGpu};
+use crate::compute::cartoon_extrude::{CartoonExtrudeCompute, ExtrudeParams, ExtrudePointGpu};
 use crate::memory::{buffer_usage, GpuMemoryUsage};
 use crate::memory::{RepMemoryEstimate, RepQualityLevel};
 use crate::picking::RepKind;
@@ -61,7 +60,7 @@ use crate::representations::cartoon::tessellation::{
     GeomSettings, PipelineOutput, PipelineSettings, RunDescriptor,
 };
 use crate::representations::mesh::{
-    CornerOwners, IndexWindow, MeshDraw, MeshPart, MeshParts, MeshTopology, StdVertex,
+    CornerOwners, IndexedDraw, MeshDraw, MeshPart, MeshParts, MeshTopology, StdVertex,
 };
 use crate::representations::{BuildCtx, Representation};
 use patinae_mol::DirtyFlags;
@@ -95,50 +94,47 @@ struct CartoonEstimateBufferBytes {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CartoonVertexLayout {
-    backbone_vertex_count: u32,
-    total_vertex_count: u32,
+struct CartoonLayout {
+    backbone_corners: u32,
+    corner_count: u32,
+    vertex_count: u32,
     nucleic_byte_offset: u64,
 }
 
-fn cartoon_vertex_layout(
-    backbone_vertex_count: u64,
-    nucleic_vertex_count: usize,
-) -> Option<CartoonVertexLayout> {
-    let backbone_vertex_count = u32::try_from(backbone_vertex_count).ok()?;
-    let nucleic_vertex_count = u32::try_from(nucleic_vertex_count).ok()?;
-    let total_vertex_count = backbone_vertex_count.checked_add(nucleic_vertex_count)?;
-    Some(CartoonVertexLayout {
-        backbone_vertex_count,
-        total_vertex_count,
-        nucleic_byte_offset: u64::from(backbone_vertex_count) * StdVertex::SIZE,
+fn cartoon_layout(
+    backbone_corners: u64,
+    compact_vertices: u32,
+    nucleic_vertices: usize,
+) -> Option<CartoonLayout> {
+    let backbone_corners = u32::try_from(backbone_corners).ok()?;
+    let tail = u32::try_from(nucleic_vertices).ok()?;
+    Some(CartoonLayout {
+        backbone_corners,
+        corner_count: backbone_corners.checked_add(tail)?,
+        vertex_count: compact_vertices.checked_add(tail)?,
+        nucleic_byte_offset: u64::from(compact_vertices) * StdVertex::SIZE,
     })
+}
+
+#[test]
+fn nucleotide_tail_follows_compact_vertices_and_adds_one_index_per_vertex() {
+    let layout = cartoon_layout(600, 125, 12).unwrap();
+    assert_eq!(layout.backbone_corners, 600);
+    assert_eq!(layout.corner_count, 612);
+    assert_eq!(layout.vertex_count, 137);
+    assert_eq!(layout.nucleic_byte_offset, 125 * StdVertex::SIZE);
+    assert!(cartoon_layout(u64::from(u32::MAX), 125, 12).is_none());
 }
 
 struct CartoonGeometryBytes {
     vertex_bytes: u64,
     index_bytes: u64,
-    indexed: bool,
 }
 
-// The flat path binds one unused index word to the common extrusion pipeline.
-
 fn cartoon_geometry_bytes(corners: u64, compact: u64) -> CartoonGeometryBytes {
-    let vertices = compact.saturating_mul(StdVertex::SIZE);
-    let indices = corners.saturating_mul(4);
-    let flat = corners.saturating_mul(StdVertex::SIZE);
-    if vertices.saturating_add(indices) <= flat {
-        CartoonGeometryBytes {
-            vertex_bytes: vertices,
-            index_bytes: indices,
-            indexed: true,
-        }
-    } else {
-        CartoonGeometryBytes {
-            vertex_bytes: flat,
-            index_bytes: 4,
-            indexed: false,
-        }
+    CartoonGeometryBytes {
+        vertex_bytes: compact.saturating_mul(StdVertex::SIZE),
+        index_bytes: corners.saturating_mul(4),
     }
 }
 
@@ -172,13 +168,7 @@ fn cartoon_estimate_buffer_bytes(
     let corners = samples.saturating_mul(quality * 6).saturating_add(tail);
     let mesh = cartoon_geometry_bytes(corners, compact);
     let geometry = mesh.vertex_bytes.saturating_add(mesh.index_bytes);
-    // A large CPU suffix can make the flat layout smaller. Capacity bounds
-    // either layout even when the per-interval estimate chooses differently.
-    let largest_geometry_buffer = if tail == 0 {
-        mesh.vertex_bytes.max(mesh.index_bytes)
-    } else {
-        geometry
-    };
+    let largest_geometry_buffer = mesh.vertex_bytes.max(mesh.index_bytes);
     let extrude_points = samples.saturating_mul(ExtrudePointGpu::SIZE);
     let runs = intervals.saturating_mul(std::mem::size_of::<RunDescriptor>() as u64);
     let capacity = CartoonParams::SIZE
@@ -194,18 +184,173 @@ fn cartoon_estimate_buffer_bytes(
     }
 }
 
+/// Runs use one profile quality per build. Their relative indices coincide
+/// exactly when the sample counts and owner splits (tube_ring) coincide.
+struct RibbonTopology {
+    draws: Vec<IndexedDraw>,
+    index_count: u32,
+}
+
+impl RibbonTopology {
+    fn share(output: &mut PipelineOutput) -> Option<Self> {
+        if output.runs.len() < 2 {
+            return None;
+        }
+        // Per-chain draws save the most index bytes but raise Metal's peak
+        // working set on large assemblies. Share contiguous groups instead.
+        const MAX_DRAWS: usize = 6;
+        let batch = output.runs.len().div_ceil(MAX_DRAWS);
+        let points = &output.extrude_points;
+        let same_tube = |a: &RunDescriptor, b: &RunDescriptor| {
+            let rings = |r: &RunDescriptor| {
+                points[r.sample_start as usize..=r.sample_end as usize]
+                    .iter()
+                    .map(|p| p.tube_ring)
+            };
+            a.vertex_count == b.vertex_count && rings(a).eq(rings(b))
+        };
+        let mut draws: Vec<IndexedDraw> = Vec::new();
+        let mut index_count = 0;
+        for (i, group) in output.runs.chunks(batch).enumerate() {
+            let base = i32::try_from(group[0].compact_offset).ok()?;
+            let template = output.runs.chunks(batch).take(i).position(|prev| {
+                prev.len() == group.len() && prev.iter().zip(group).all(|(a, b)| same_tube(a, b))
+            });
+            let range = if let Some(j) = template {
+                draws[j].indices()
+            } else {
+                let first = index_count;
+                index_count += group.iter().map(|r| r.vertex_count).sum::<u32>();
+                first..index_count
+            };
+            let first_vertex = group[0].compact_offset;
+            let end = output
+                .runs
+                .get((i + 1) * batch)
+                .map_or(output.compact_vertex_count, |run| run.compact_offset);
+            draws.push(IndexedDraw {
+                first_index: range.start,
+                index_count: range.end - range.start,
+                base_vertex: base,
+                first_vertex,
+                vertex_count: end - first_vertex,
+            });
+        }
+        if u64::from(index_count) == output.total_corners {
+            return None;
+        }
+        let mut next = 0;
+        for (group, draw) in output.runs.chunks_mut(batch).zip(&draws) {
+            // Uniform tubes have no arrow metadata. Only the first use writes
+            // this template. Every run still writes its own compact vertices.
+            let write = draw.first_index == next;
+            let base = group[0].compact_offset;
+            for run in group {
+                run.flags = run.compact_offset - base;
+                run.body_end = if write { next } else { u32::MAX };
+                if write {
+                    next += run.vertex_count;
+                }
+            }
+        }
+        Some(Self { draws, index_count })
+    }
+}
+
+#[test]
+fn ribbon_templates_preserve_cap_ranges_and_owner_splits() {
+    use crate::render_input::SceneLod;
+    use lin_alg::f32::Vec3;
+    use patinae_mol::SecondaryStructure;
+    use patinae_settings::Settings;
+    use tessellation::GuidePoint;
+
+    let settings = ResolvedSettings::resolve(&Settings::default(), None);
+    let (mut pipeline, mut geom) = from_resolved_settings(&settings, SceneLod::Low);
+    apply_ribbon_pipeline_settings(&mut pipeline, &settings.ribbon);
+    geom.uniform_tube = true;
+    let mut output = PipelineOutput::default();
+    for (chain, n) in [5, 3, 5, 3, 5, 3, 5].into_iter().enumerate() {
+        let mut segment = BackboneSegment {
+            guide_points: (0..n)
+                .map(|i| GuidePoint {
+                    position: Vec3::new(i as f32, chain as f32, 0.0),
+                    orientation: Vec3::new(0.0, 0.0, 1.0),
+                    ss_type: SecondaryStructure::Loop,
+                    atom_idx: 10 * chain as u32 + i,
+                })
+                .collect(),
+        };
+        process_segment(&mut segment, &pipeline, &geom, &mut output);
+    }
+    // Same length, but an extra owner boundary changes all subsequent indices.
+    let last = output.runs[4];
+    for point in
+        &mut output.extrude_points[last.sample_start as usize + 1..=last.sample_end as usize]
+    {
+        point.tube_ring += 1;
+    }
+    let topology = RibbonTopology::share(&mut output).unwrap();
+    let a = output.runs[0].vertex_count;
+    let b = output.runs[1].vertex_count;
+    let pair = a + b;
+    assert_eq!(topology.index_count, 2 * pair + a);
+    assert_eq!(topology.draws[0].indices(), 0..pair);
+    assert_eq!(topology.draws[0].base_vertex, 0);
+    assert_eq!(topology.draws[1].indices(), 0..pair);
+    assert_eq!(
+        topology.draws[1].base_vertex,
+        output.runs[2].compact_offset as i32
+    );
+    assert_eq!(topology.draws[2].indices(), pair..2 * pair);
+    assert_eq!(topology.draws[3].indices(), 2 * pair..2 * pair + a);
+    assert_eq!(
+        topology.draws.iter().map(|d| d.vertex_count).sum::<u32>(),
+        output.compact_vertex_count
+    );
+}
+
+fn cartoon_index_buffer(device: &wgpu::Device, index_bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("patinae.cartoon.indices"),
+        size: index_bytes,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDEX
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
 /// Lazy-allocated GPU resources for one rebuild. Buffers are reused
 /// across rebuilds when capacity permits.
 struct CartoonResources {
     clusters: Option<CartoonClusters>,
-    /// Vertex count emitted by compute before the CPU nucleotide tail.
-    backbone_vertex_count: u32,
+    /// Logical draw size, including repetitions of shared ribbon indices.
+    corner_count: u32,
     params_buf: wgpu::Buffer,
     extrude_points_buf: wgpu::Buffer,
     runs_buf: wgpu::Buffer,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
-    indexed: bool,
+    topology: Option<RibbonTopology>,
+    compact_count: u32,
+}
+
+impl CartoonResources {
+    fn extrude_bind_group(
+        &self,
+        device: &wgpu::Device,
+        compute: &CartoonExtrudeCompute,
+    ) -> wgpu::BindGroup {
+        compute.make_bind_group(
+            device,
+            &self.params_buf,
+            &self.extrude_points_buf,
+            &self.runs_buf,
+            &self.vertex_buf,
+            &self.index_buf,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,7 +390,6 @@ pub struct CartoonRep {
     mode: CartoonMode,
     resources: Option<CartoonResources>,
     last_build: Option<BuildSignature>,
-    vertex_count: u32,
     /// Per-rep render params (group 3 binding 0).
     render_params_buffer: wgpu::Buffer,
     render_params_bind_group: Option<wgpu::BindGroup>,
@@ -273,7 +417,6 @@ impl CartoonRep {
             mode,
             resources: None,
             last_build: None,
-            vertex_count: 0,
             render_params_buffer,
             render_params_bind_group: None,
             needs_dispatch: false,
@@ -304,11 +447,8 @@ impl CartoonRep {
             && pass.prepare_clusters(
                 encoder,
                 device,
-                (
-                    &resources.vertex_buf,
-                    resources.indexed.then_some(&resources.index_buf),
-                ),
-                self.vertex_count,
+                (&resources.vertex_buf, &resources.index_buf),
+                resources.corner_count,
                 &self.render_params_buffer,
                 &mut resources.clusters,
             )
@@ -334,32 +474,33 @@ impl CartoonRep {
     }
 
     fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some(r) = &self.resources {
-            pass.set_vertex_buffer(0, r.vertex_buf.slice(..));
-            if r.indexed {
-                pass.set_index_buffer(r.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.vertex_count, 0, 0..1);
-            } else {
-                pass.draw(0..self.vertex_count, 0..1);
+        if let Some(part) = self.mesh_part() {
+            pass.set_vertex_buffer(0, part.vertices.slice(..));
+            pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
+            for range in part.draw.ranges() {
+                pass.draw_indexed(range.indices(), range.base_vertex, 0..1);
             }
         }
     }
 
     fn mesh_part(&self) -> Option<MeshPart<'_>> {
         let r = self.resources.as_ref()?;
-        (self.vertex_count > 0).then(|| MeshPart {
+        let draw = match &r.topology {
+            Some(topology) => MeshDraw::Grouped(&topology.draws),
+            None => MeshDraw::Direct(IndexedDraw {
+                first_index: 0,
+                index_count: r.corner_count,
+                base_vertex: 0,
+                first_vertex: 0,
+                vertex_count: r.compact_count,
+            }),
+        };
+        Some(MeshPart {
             topology: MeshTopology::Triangles,
             vertices: &r.vertex_buf,
-            draw: MeshDraw::Direct {
-                count: self.vertex_count,
-                indexing: r.indexed.then(|| IndexWindow {
-                    buffer: &r.index_buf,
-                    first_index: 0,
-                    first_vertex: 0,
-                    vertex_count: (r.vertex_buf.size() / StdVertex::SIZE) as u32,
-                    owners: CornerOwners::PerCorner,
-                }),
-            },
+            indices: &r.index_buf,
+            owners: CornerOwners::PerCorner,
+            draw,
         })
     }
 }
@@ -444,7 +585,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn assert_pipeline_outputs_match(left: &PipelineOutput, right: &PipelineOutput) {
-        assert_eq!(left.total_vertices, right.total_vertices);
+        assert_eq!(left.total_corners, right.total_corners);
         assert_eq!(left.compact_vertex_count, right.compact_vertex_count);
         assert_eq!(left.runs.len(), right.runs.len());
         assert_eq!(left.extrude_points.len(), right.extrude_points.len());
@@ -606,10 +747,8 @@ mod tests {
         assert!(
             estimate.runs >= output.runs.len() as u64 * std::mem::size_of::<RunDescriptor>() as u64
         );
-        let mesh = cartoon_geometry_bytes(
-            output.total_vertices,
-            u64::from(output.compact_vertex_count),
-        );
+        let mesh =
+            cartoon_geometry_bytes(output.total_corners, u64::from(output.compact_vertex_count));
         assert!(estimate.largest_geometry_buffer >= mesh.vertex_bytes.max(mesh.index_bytes));
         assert!(
             estimate.capacity
@@ -626,19 +765,6 @@ mod tests {
             with_nucleotides.capacity - without_nucleotides.capacity
                 >= 3 * MAX_VERTICES_PER_NUCLEOTIDE * StdVertex::SIZE
         );
-    }
-
-    #[test]
-    fn cartoon_vertex_layout_keeps_compute_prefix_separate_from_draw_total() {
-        let layout = cartoon_vertex_layout(600, MAX_VERTICES_PER_NUCLEOTIDE as usize)
-            .expect("representable layout");
-
-        assert_eq!(layout.backbone_vertex_count, 600);
-        assert_eq!(
-            layout.total_vertex_count,
-            600 + MAX_VERTICES_PER_NUCLEOTIDE as u32
-        );
-        assert_eq!(layout.nucleic_byte_offset, 600 * StdVertex::SIZE);
     }
 }
 
@@ -771,11 +897,9 @@ impl Representation for CartoonRep {
     }
 
     fn indexed_triangle_count(&self) -> u64 {
-        if self.resources.as_ref().is_some_and(|r| r.indexed) {
-            u64::from(self.vertex_count / 3)
-        } else {
-            0
-        }
+        self.resources
+            .as_ref()
+            .map_or(0, |r| u64::from(r.corner_count / 3))
     }
 
     fn kind(&self) -> RepKind {
@@ -791,11 +915,9 @@ impl Representation for CartoonRep {
         queue: &wgpu::Queue,
     ) {
         let s = input.object_settings.as_ref().unwrap_or(settings);
-        let cartoon_transparency = match self.mode {
-            CartoonMode::Cartoon => s.cartoon.transparency,
-            CartoonMode::Ribbon => 0.0,
-        };
-        let alpha_mul = (1.0 - cartoon_transparency).clamp(0.0, 1.0);
+        let color_slot = u32::from(self.mode == CartoonMode::Ribbon);
+        let transparency = super::representation_transparency(self.kind(), s);
+        let alpha_mul = (1.0 - transparency).clamp(0.0, 1.0);
 
         // Per-rep render params upload.
         queue.write_buffer(
@@ -803,10 +925,7 @@ impl Representation for CartoonRep {
             0,
             bytemuck::bytes_of(&CartoonParams {
                 alpha_mul,
-                color_slot: match self.mode {
-                    CartoonMode::Cartoon => 0,
-                    CartoonMode::Ribbon => 1,
-                },
+                color_slot,
                 _pad1: 0,
                 _pad2: 0,
             }),
@@ -855,7 +974,7 @@ impl Representation for CartoonRep {
         if bb.len() < 2 {
             self.resources = None;
             self.last_build = None;
-            self.vertex_count = 0;
+            self.needs_dispatch = false;
             return;
         }
         let n_atoms = bb.len() as u32;
@@ -893,66 +1012,56 @@ impl Representation for CartoonRep {
         self.last_build = Some(sig);
 
         let segments = segments_from_backbone_atoms(&bb);
-        let output =
+        let mut output =
             process_cartoon_segments(segments, bb.len(), &pipeline_settings, &geom_settings);
-        if output.total_vertices == 0 || output.runs.is_empty() {
+        if output.total_corners == 0 || output.runs.is_empty() {
             self.resources = None;
-            self.vertex_count = 0;
             self.needs_dispatch = false;
             return;
         }
         let nucleic_vertices = nucleic_geometry.emit_vertices();
-        let Some(vertex_layout) =
-            cartoon_vertex_layout(output.total_vertices, nucleic_vertices.len())
-        else {
+        let Some(layout) = cartoon_layout(
+            output.total_corners,
+            output.compact_vertex_count,
+            nucleic_vertices.len(),
+        ) else {
             log::warn!(
                 "patinae-render: combined cartoon geometry exceeds the u32 draw limit - \
                  skipping cartoon for this object"
             );
             self.resources = None;
-            self.vertex_count = 0;
             self.needs_dispatch = false;
             return;
         };
-        let backbone_vertex_count = vertex_layout.backbone_vertex_count;
-        let total_vertices = vertex_layout.total_vertex_count;
-
-        let compact = output.compact_vertex_count;
-        let compact_layout = cartoon_vertex_layout(u64::from(compact), nucleic_vertices.len())
-            .expect("compact vertices are a subset of triangle corners");
+        let topology = if self.mode == CartoonMode::Ribbon {
+            RibbonTopology::share(&mut output)
+        } else {
+            None
+        };
         let CartoonGeometryBytes {
             vertex_bytes,
             index_bytes,
-            indexed,
         } = cartoon_geometry_bytes(
-            u64::from(total_vertices),
-            u64::from(compact_layout.total_vertex_count),
+            u64::from(
+                topology
+                    .as_ref()
+                    .map_or(layout.corner_count, |t| t.index_count),
+            ),
+            u64::from(layout.vertex_count),
         );
-
-        let storage_layout = if indexed {
-            compact_layout
-        } else {
-            vertex_layout
-        };
         let extrude_params = ExtrudeParams {
             n_runs: output.runs.len() as u32,
-            corner_count: total_vertices,
-            compact_backbone_count: compact,
+            corner_count: layout.corner_count,
+            compact_backbone_count: output.compact_vertex_count,
             quality: geom_settings.quality,
-            // Cross-section dimensions used to live in `cartoon_extrude.wgsl`
-            // as `const` literals. They now travel through this uniform so
-            // `set cartoon_oval_length`, `set cartoon_rect_length`, etc. take
-            // effect. `geom_settings` already applied the `0.0 = auto` fallback
-            // in `tessellation::from_resolved_settings`; the Ribbon override
-            // above additionally forced `loop_radius = ribbon.radius`.
             helix_width: geom_settings.helix_width,
             helix_height: geom_settings.helix_height,
             sheet_width: geom_settings.sheet_width,
             sheet_height: geom_settings.sheet_height,
             loop_radius: geom_settings.loop_radius,
             arrow_tip_scale: geom_settings.arrow_tip_scale,
-            backbone_vertex_count,
-            indexed: u32::from(indexed),
+            backbone_vertex_count: layout.backbone_corners,
+            shared_indices: u32::from(topology.is_some()),
         };
         let extrude_points_bytes = (output.extrude_points.len() as u64) * ExtrudePointGpu::SIZE;
         let runs_bytes = (output.runs.len() as u64) * std::mem::size_of::<RunDescriptor>() as u64;
@@ -978,7 +1087,6 @@ impl Representation for CartoonRep {
                 input.lod,
             );
             self.resources = None;
-            self.vertex_count = 0;
             self.needs_dispatch = false;
             return;
         }
@@ -989,7 +1097,6 @@ impl Representation for CartoonRep {
                 r.params_buf.size() < ExtrudeParams::SIZE
                     || r.extrude_points_buf.size() < extrude_points_bytes
                     || r.runs_buf.size() < runs_bytes
-                    || r.indexed != indexed
                     || r.index_buf.size() < index_bytes
                     || r.vertex_buf.size() < vertex_bytes
             }
@@ -1020,23 +1127,17 @@ impl Representation for CartoonRep {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("patinae.cartoon.indices"),
-                size: index_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::INDEX
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let index_buf = cartoon_index_buffer(device, index_bytes);
             self.resources = Some(CartoonResources {
                 clusters: None,
-                backbone_vertex_count,
+                corner_count: layout.corner_count,
                 params_buf,
                 extrude_points_buf,
                 runs_buf,
                 vertex_buf,
                 index_buf,
-                indexed,
+                topology,
+                compact_count: layout.vertex_count,
             });
         } else {
             let r = self.resources.as_mut().unwrap();
@@ -1048,7 +1149,9 @@ impl Representation for CartoonRep {
             );
             queue.write_buffer(&r.runs_buf, 0, bytemuck::cast_slice(&output.runs));
 
-            r.backbone_vertex_count = backbone_vertex_count;
+            r.compact_count = layout.vertex_count;
+            r.corner_count = layout.corner_count;
+            r.topology = topology;
             r.clusters = None;
         }
 
@@ -1059,13 +1162,12 @@ impl Representation for CartoonRep {
                 .expect("cartoon resources allocated");
             queue.write_buffer(
                 &r.vertex_buf,
-                storage_layout.nucleic_byte_offset,
+                layout.nucleic_byte_offset,
                 bytemuck::cast_slice(&nucleic_vertices),
             );
         }
 
-        self.vertex_count = total_vertices;
-        self.needs_dispatch = backbone_vertex_count > 0;
+        self.needs_dispatch = true;
     }
 
     fn is_opaque(&self) -> bool {
@@ -1108,27 +1210,18 @@ impl Representation for CartoonRep {
         if !self.needs_dispatch {
             return false;
         }
-        let r = match self.resources.as_mut() {
-            Some(r) => r,
-            None => {
-                self.needs_dispatch = false;
-                return false;
-            }
-        };
-        if r.backbone_vertex_count == 0 {
+        let Some(r) = self.resources.as_mut() else {
             self.needs_dispatch = false;
             return false;
-        }
+        };
         let compute_pipeline = &ctx.pipelines.cartoon_compute;
-        let extrude_bg = compute_pipeline.make_bind_group(
-            ctx.device,
-            &r.params_buf,
-            &r.extrude_points_buf,
-            &r.runs_buf,
-            &r.vertex_buf,
-            &r.index_buf,
+        let extrude_bg = r.extrude_bind_group(ctx.device, compute_pipeline);
+        compute_pipeline.dispatch(
+            ctx.encoder,
+            &extrude_bg,
+            r.corner_count,
+            self.mode == CartoonMode::Ribbon,
         );
-        compute_pipeline.dispatch(ctx.encoder, &extrude_bg, self.vertex_count);
         self.needs_dispatch = false;
         true
     }

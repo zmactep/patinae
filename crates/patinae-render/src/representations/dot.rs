@@ -145,14 +145,6 @@ impl DotRep {
         }
     }
 
-    pub fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.gpu.cull_bind_group()
-    }
-
-    pub fn instance_capacity_count(&self) -> u32 {
-        self.gpu.instance_capacity_count()
-    }
-
     pub fn cull_upper_bound(&self) -> Option<u32> {
         self.last_atom_count
             .map(|n| n.min(self.gpu.instance_capacity_count()))

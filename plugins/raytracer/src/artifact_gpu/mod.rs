@@ -13,10 +13,8 @@
 //!
 //! Supported input is intentionally renderer-neutral: sphere instances become
 //! `GpuSphere`, stick instances become `GpuCapsule`, line instances become
-//! `GpuCylinder`, direct
-//! cartoon/ribbon triangles use `element_count`, and surface triangle parts use
-//! their indirect vertex count on the GPU. Mesh line-list artifacts still
-//! return a clear error until a line-list ray path lands.
+//! `GpuCylinder`. Indexed triangle lists use direct or GPU-supplied index counts.
+//! Mesh line lists are unsupported.
 //!
 //! Work buffers and bind groups remain temporary command resources. Shader
 //! modules, bind-group layouts, pipeline layouts, and compute pipelines use the
@@ -25,9 +23,7 @@
 use patinae_plugin::prelude::ViewerLike;
 use patinae_scene::{GpuBatchCommand, RenderArtifactSnapshotDescriptor};
 
-use crate::bvh::BvhNode;
 use crate::gpu::RaytraceParams;
-use crate::primitive::{GpuCapsule, GpuCylinder, GpuSphere};
 
 mod batch;
 mod bvh;
@@ -38,17 +34,9 @@ mod plan;
 mod reps;
 mod resources;
 mod streaming;
-mod triangles;
 mod visibility;
 
-use layout::{
-    ArtifactTriangle, BvhBuffers, BvhBuildInput, PrimitiveBuffers, RaytraceDispatchInput,
-};
-use resources::{
-    checked_storage_buffer_size, checked_storage_bytes, create_buffer, storage_bytes_for_device,
-    storage_usage,
-};
-use triangles::prepare_triangle_gpu_metadata;
+use layout::{BvhBuildInput, RaytraceDispatchInput};
 
 pub(crate) use dispatch::{RayOutputLayout, RaytraceDispatchTarget};
 
@@ -65,7 +53,6 @@ pub(crate) enum RaytraceArtifactOutput {
 #[derive(Default)]
 struct ArtifactProfile {
     plan_ms: u128,
-    triangle_metadata_ms: u128,
     temp_resource_setup_ms: u128,
     primitive_command_setup_ms: u128,
     bvh_resource_setup_ms: u128,
@@ -109,14 +96,10 @@ pub(crate) fn raytrace_artifacts(
     let total_start = std::time::Instant::now();
     let mut profile = ArtifactProfile::default();
     let stage_start = std::time::Instant::now();
-    let mut plan = plan::plan_artifact_primitives(snapshot)?;
+    let plan = plan::plan_artifact_primitives(snapshot)?;
     profile.plan_ms = stage_start.elapsed().as_millis();
 
-    let stage_start = std::time::Instant::now();
-    let surface_visibility_rep_count = prepare_triangle_gpu_metadata(&mut plan)?;
-    profile.triangle_metadata_ms = stage_start.elapsed().as_millis();
-
-    let primitive_count = plan.primitive_count()?;
+    let primitive_count = plan.counts.primitive_count()?;
     if primitive_count == 0 {
         return Err("GPU artifact snapshot contains no raytraceable GPU primitives".to_string());
     }
@@ -126,9 +109,9 @@ pub(crate) fn raytrace_artifacts(
         if rt_profile_enabled() {
             log::info!(
                 "patinae.rt_profile plugin.artifact_streaming_fallback triangles={} primitive_count={} surface_visibility_reps={}",
-                plan.triangle_count,
+                plan.counts.triangles,
                 primitive_count,
-                surface_visibility_rep_count
+                plan.surface_rep_count
             );
         }
         return streaming::raytrace_streamed_artifacts(
@@ -144,151 +127,57 @@ pub(crate) fn raytrace_artifacts(
     let mut batch_commands = Vec::new();
     let mut profile_lines = Vec::new();
     let device_limits = &snapshot.device_limits;
-    let sphere_buffer = create_buffer(
+    let primitive_buffers =
+        resources::create_primitive_buffers(viewer, plan.counts, device_limits)?;
+    let surface_visibility = visibility::create_surface_visibility_counters(
         viewer,
-        "ray.artifact.spheres",
-        storage_bytes_for_device::<GpuSphere>(
-            plan.sphere_count,
-            device_limits,
-            "ray artifact spheres",
-        )?,
-        storage_usage(),
-        None,
+        plan.surface_rep_count,
+        device_limits,
     )?;
-    let cylinder_buffer = create_buffer(
-        viewer,
-        "ray.artifact.cylinders",
-        storage_bytes_for_device::<GpuCylinder>(
-            plan.cylinder_count,
-            device_limits,
-            "ray artifact cylinders",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let capsule_buffer = create_buffer(
-        viewer,
-        "ray.artifact.capsules",
-        storage_bytes_for_device::<GpuCapsule>(
-            plan.capsule_count,
-            device_limits,
-            "ray artifact capsules",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let triangle_buffer = create_buffer(
-        viewer,
-        "ray.artifact.triangles",
-        storage_bytes_for_device::<ArtifactTriangle>(
-            plan.triangle_count,
-            device_limits,
-            "ray artifact triangles",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let surface_visibility =
-        visibility::create_surface_visibility_counters(viewer, &plan, &snapshot.device_limits)?;
-    let surface_visibility_rep_count = surface_visibility
-        .as_ref()
-        .map(|visibility| visibility.rep_count)
-        .unwrap_or(surface_visibility_rep_count);
-    let primitive_buffers = PrimitiveBuffers {
-        spheres: sphere_buffer,
-        cylinders: cylinder_buffer,
-        capsules: capsule_buffer,
-        triangles: triangle_buffer,
-    };
     profile.temp_resource_setup_ms = stage_start.elapsed().as_millis();
 
     let stage_start = std::time::Instant::now();
-    let primitive_counts = plan.primitive_counts();
     let max_dispatch_dimension = snapshot.device_limits.max_compute_workgroups_per_dimension;
     let primitive_metadata = metadata::create_primitive_metadata(
         viewer,
         "ray.artifact.primitive_metadata",
-        primitive_counts,
-        plan.triangle_count,
+        plan.counts,
+        plan.counts.triangles,
         device_limits,
     )?;
     set_profile_scope(&mut batch_commands, PROFILE_SCOPE_PRIMITIVE_BUILD);
-    batch::build_spheres(
+    batch::build_instances(
         viewer,
         &plan,
-        plan.color_lut,
-        primitive_buffers.spheres,
+        primitive_buffers,
         max_dispatch_dimension,
         &mut batch_commands,
     )?;
-    batch::build_cylinders(
-        viewer,
+    let mut triangles = batch::TriangleBuilder::new(
         &plan,
-        plan.color_lut,
-        primitive_buffers.cylinders,
+        primitive_buffers.triangles,
+        surface_visibility.as_ref(),
+        params,
         max_dispatch_dimension,
-        &mut batch_commands,
-    )?;
-    batch::build_capsules(
-        viewer,
-        &plan,
-        plan.color_lut,
-        primitive_buffers.capsules,
-        max_dispatch_dimension,
-        &mut batch_commands,
-    )?;
-    batch::build_triangles(
-        viewer,
-        &plan,
-        batch::TriangleBuildInput {
-            color_lut: plan.color_lut,
-            triangle_buffer: primitive_buffers.triangles,
-            visibility_counter_buffer: surface_visibility
-                .as_ref()
-                .map(|visibility| (visibility.counter_buffer, visibility.counter_bytes)),
-            ray_params: params,
-            max_dispatch_dimension,
-        },
-        &mut batch_commands,
-    )?;
+    );
+    for rep in &plan.triangle_reps {
+        triangles.record(
+            viewer,
+            rep,
+            batch::TriangleBuildWindow::full(rep, rep.triangle_offset),
+            &mut batch_commands,
+        )?;
+    }
     profile.primitive_command_setup_ms = stage_start.elapsed().as_millis();
 
     let stage_start = std::time::Instant::now();
     let bvh_shape = bvh::bvh_shape_for(primitive_count)?;
-    let bvh_node_buffer = create_buffer(
+    let bvh_buffers = resources::create_bvh_buffers(
         viewer,
-        "ray.artifact.bvh_nodes",
-        checked_storage_buffer_size(
-            checked_storage_bytes(
-                u64::from(bvh_shape.node_count),
-                std::mem::size_of::<BvhNode>() as u64,
-                "ray artifact BVH nodes",
-            )?,
-            device_limits,
-            "ray artifact BVH nodes",
-        )?,
-        storage_usage(),
-        None,
+        bvh_shape.node_count,
+        primitive_count,
+        device_limits,
     )?;
-    let bvh_index_buffer = create_buffer(
-        viewer,
-        "ray.artifact.bvh_indices",
-        checked_storage_buffer_size(
-            checked_storage_bytes(
-                u64::from(primitive_count),
-                std::mem::size_of::<u32>() as u64,
-                "ray artifact BVH indices",
-            )?,
-            device_limits,
-            "ray artifact BVH indices",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let bvh_buffers = BvhBuffers {
-        nodes: bvh_node_buffer,
-        indices: bvh_index_buffer,
-    };
     profile.bvh_resource_setup_ms = stage_start.elapsed().as_millis();
 
     let stage_start = std::time::Instant::now();
@@ -308,20 +197,19 @@ pub(crate) fn raytrace_artifacts(
     push_profile_line(
         &mut profile_lines,
         format!(
-            "patinae.rt_profile plugin.artifact_prepare plan_ms={} triangle_metadata_ms={} temp_resource_setup_ms={} primitive_command_setup_ms={} bvh_resource_setup_ms={} bvh_command_setup_ms={} spheres={} cylinders={} capsules={} triangles={} primitive_count={} bvh_nodes={} surface_visibility_reps={} pre_dispatch_commands={}",
+            "patinae.rt_profile plugin.artifact_prepare plan_ms={} temp_resource_setup_ms={} primitive_command_setup_ms={} bvh_resource_setup_ms={} bvh_command_setup_ms={} spheres={} cylinders={} capsules={} triangles={} primitive_count={} bvh_nodes={} surface_visibility_reps={} pre_dispatch_commands={}",
             profile.plan_ms,
-            profile.triangle_metadata_ms,
             profile.temp_resource_setup_ms,
             profile.primitive_command_setup_ms,
             profile.bvh_resource_setup_ms,
             profile.bvh_command_setup_ms,
-            plan.sphere_count,
-            plan.cylinder_count,
-            plan.capsule_count,
-            plan.triangle_count,
+            plan.counts.spheres,
+            plan.counts.cylinders,
+            plan.counts.capsules,
+            plan.counts.triangles,
             primitive_count,
             bvh_shape.node_count,
-            surface_visibility_rep_count,
+            plan.surface_rep_count,
             batch_commands.len()
         ),
     );
@@ -333,7 +221,7 @@ pub(crate) fn raytrace_artifacts(
             params,
             primitives: primitive_buffers,
             bvh: bvh_buffers,
-            counts: primitive_counts,
+            counts: plan.counts,
             metadata: primitive_metadata,
             bvh_node_count: bvh_shape.node_count,
             max_dispatch_dimension,
@@ -401,13 +289,15 @@ use patinae_scene::{
 };
 
 #[cfg(test)]
-use self::layout::{ArtifactPrimitiveMetadata, ArtifactVisibleTriangleParams, ATOM_STRIDE};
+use self::layout::{
+    ArtifactPrimitiveMetadata, ArtifactTriangle, ArtifactVisibleTriangleParams, ATOM_STRIDE,
+};
 
 #[cfg(test)]
 use crate::shaders;
 
 #[cfg(test)]
-use crate::primitive::GpuTriangle;
+use crate::primitive::{GpuCapsule, GpuCylinder, GpuSphere, GpuTriangle};
 
 #[cfg(test)]
 fn handle(id: u64) -> GpuHandle {
@@ -434,6 +324,28 @@ fn fixture_limits(
         max_compute_workgroup_size_z: 1,
         buffer_binding_array: false,
         storage_resource_binding_array: false,
+    }
+}
+
+#[cfg(test)]
+fn index_descriptor(id: u64, count: u64) -> RenderArtifactBufferDescriptor {
+    RenderArtifactBufferDescriptor {
+        handle: handle(id),
+        role: RenderArtifactBufferRole::Indices,
+        size: count * 4,
+        stride: 4,
+        element_count: count,
+    }
+}
+
+#[cfg(test)]
+fn indexed_args_descriptor(id: u64) -> RenderArtifactBufferDescriptor {
+    RenderArtifactBufferDescriptor {
+        handle: handle(id),
+        role: RenderArtifactBufferRole::IndexedIndirectDraw,
+        size: 20,
+        stride: 20,
+        element_count: 1,
     }
 }
 
@@ -724,7 +636,7 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
         let draw = gpu.buffer(&[draw_count, 1, 0, 0], false);
         let params = gpu.buffer(
             &[ArtifactTriangleParams {
-                vertex_capacity: capacity,
+                corner_capacity: capacity,
                 triangle_offset: 1,
                 source_triangle_start: start,
                 output_triangle_count: 2,
@@ -732,7 +644,10 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
                 rep_slot: 6,
                 transparency: 0.25,
                 dispatch_width: 128,
-                source: Default::default(),
+                source: layout::TriangleSourceParams {
+                    vertex_end: 12,
+                    ..Default::default()
+                },
             }],
             true,
         );
@@ -746,7 +661,7 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
                 (3, &atoms),
                 (4, &draw),
                 (5, &params),
-                (6, &source),
+                (6, &gpu.buffer(&(0..12u32).collect::<Vec<_>>(), false)),
             ],
         );
         let words = gpu.read::<u32>(&output);
@@ -801,7 +716,7 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
             &[ArtifactVisibleTriangleParams {
                 view_matrix: identity,
                 proj_matrix: identity,
-                source_vertex_count: source_count,
+                source_corner_count: source_count,
                 source_triangle_start: start,
                 source_triangle_count: count,
                 triangle_offset: 1,
@@ -813,7 +728,10 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
                 counter_index: 1,
                 _pad0: 0,
                 _pad1: 0,
-                source: Default::default(),
+                source: layout::TriangleSourceParams {
+                    vertex_end: 12,
+                    ..Default::default()
+                },
             }],
             true,
         );
@@ -828,7 +746,7 @@ fn gpu_artifact_visible_compaction_counts_overflow_and_keeps_guards() {
                 (4, &draw),
                 (5, &counters),
                 (6, &params),
-                (7, &source),
+                (7, &gpu.buffer(&(0..12u32).collect::<Vec<_>>(), false)),
             ],
         );
         assert_eq!(
@@ -898,7 +816,10 @@ fn gpu_artifact_indexed_triangles_match_flat_and_reject_foreign_vertices() {
     let bound_vertices = gpu.buffer(&words[384..], false);
     // Index prefix of 5 words; the last triangle points outside the declared range.
     let mut index_words = vec![u32::MAX; 5];
-    indices[10] = padding - 1;
+    for i in &mut indices {
+        *i -= padding;
+    }
+    indices[10] = u32::MAX;
     index_words.extend(&indices);
     let bound_indices = gpu.buffer(&index_words, false);
     let run = |source: &wgpu::Buffer, index: &wgpu::Buffer, source_params: TriangleSourceParams| {
@@ -906,7 +827,7 @@ fn gpu_artifact_indexed_triangles_match_flat_and_reject_foreign_vertices() {
         let draw = gpu.buffer(&[12_u32, 1, 0, 0], false);
         let params = gpu.buffer(
             &[ArtifactTriangleParams {
-                vertex_capacity: 12,
+                corner_capacity: 12,
                 triangle_offset: 1,
                 source_triangle_start: 0,
                 output_triangle_count: 4,
@@ -934,12 +855,19 @@ fn gpu_artifact_indexed_triangles_match_flat_and_reject_foreign_vertices() {
         gpu.read::<u32>(&output)
     };
     let flat_source = gpu.buffer(&flat_vertices, false);
-    let flat = run(&flat_source, &flat_source, TriangleSourceParams::default());
+    let flat = run(
+        &flat_source,
+        &gpu.buffer(&(0..12u32).collect::<Vec<_>>(), false),
+        TriangleSourceParams {
+            vertex_end: 12,
+            ..Default::default()
+        },
+    );
     let indexed = run(
         &bound_vertices,
         &bound_indices,
         TriangleSourceParams {
-            index_mode: 1,
+            base_vertex: padding as i32,
             index_word_base: 5,
             vertex_word_base: 384,
             vertex_begin: padding,
@@ -969,7 +897,8 @@ fn gpu_artifact_indexed_visible_compaction_matches_flat() {
     let (vertices, indices) = indexed_fixture(padding);
     let words: Vec<u32> = vertices.iter().flatten().copied().collect();
     let bound_vertices = gpu.buffer(&words[384..], false);
-    let bound_indices = gpu.buffer(&indices, false);
+    let shifted: Vec<_> = indices.iter().map(|i| i + 5).collect();
+    let bound_indices = gpu.buffer(&shifted, false);
     let flat_source = gpu.buffer(&fixture_vertices(), false);
     let run = |source: &wgpu::Buffer, index: &wgpu::Buffer, source_params: TriangleSourceParams| {
         let output = gpu.buffer(&[0xdead_beef_u32; 6 * 20], false);
@@ -979,7 +908,7 @@ fn gpu_artifact_indexed_visible_compaction_matches_flat() {
             &[ArtifactVisibleTriangleParams {
                 view_matrix: identity,
                 proj_matrix: identity,
-                source_vertex_count: 12,
+                source_corner_count: 12,
                 source_triangle_start: 0,
                 source_triangle_count: 4,
                 triangle_offset: 1,
@@ -1017,12 +946,19 @@ fn gpu_artifact_indexed_visible_compaction_matches_flat() {
         triangles.sort();
         triangles
     };
-    let flat = run(&flat_source, &flat_source, TriangleSourceParams::default());
+    let flat = run(
+        &flat_source,
+        &gpu.buffer(&(0..12u32).collect::<Vec<_>>(), false),
+        TriangleSourceParams {
+            vertex_end: 12,
+            ..Default::default()
+        },
+    );
     let indexed = run(
         &bound_vertices,
         &bound_indices,
         TriangleSourceParams {
-            index_mode: 1,
+            base_vertex: -5,
             index_word_base: 0,
             vertex_word_base: 384,
             vertex_begin: padding,

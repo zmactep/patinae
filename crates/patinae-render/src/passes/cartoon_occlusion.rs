@@ -137,13 +137,12 @@ impl CartoonOcclusionPass {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         device: &wgpu::Device,
-        geometry: (&wgpu::Buffer, Option<&wgpu::Buffer>),
+        geometry: (&wgpu::Buffer, &wgpu::Buffer),
         vertex_count: u32,
         params: &wgpu::Buffer,
         clusters: &mut Option<CartoonClusters>,
     ) -> bool {
         let (vertices, indices) = geometry;
-        let indexed = u32::from(indices.is_some());
         let pipelines = &self.compute;
         let Some(pyramid) = self.pyramid.as_ref() else {
             return false;
@@ -226,7 +225,7 @@ impl CartoonOcclusionPass {
         let aabb_meta_buf = create_meta_buf(
             device,
             "patinae.cartoon.occlusion.aabb_meta",
-            [vertex_count, CARTOON_CLUSTER_VERTS, num_clusters, indexed],
+            [vertex_count, CARTOON_CLUSTER_VERTS, num_clusters, 0],
         );
         let cull_meta_buf = create_meta_buf(
             device,
@@ -246,7 +245,7 @@ impl CartoonOcclusionPass {
         let pull_meta_buf = create_meta_buf(
             device,
             "patinae.cartoon.occlusion.pull_meta",
-            [vertex_count, CARTOON_CLUSTER_VERTS, 0, indexed],
+            [vertex_count, CARTOON_CLUSTER_VERTS, 0, 0],
         );
 
         let aabb_bg = buffer_bind_group(
@@ -257,7 +256,7 @@ impl CartoonOcclusionPass {
                 (1, vertices),
                 (2, &boxes_buf),
                 (3, &aabb_meta_buf),
-                (4, indices.unwrap_or(vertices)),
+                (4, indices),
             ],
         );
         let classify_bg = create_classify_bind_group(
@@ -300,7 +299,7 @@ impl CartoonOcclusionPass {
                 (1, vertices),
                 (2, &visible_clusters_buf),
                 (3, &pull_meta_buf),
-                (4, indices.unwrap_or(vertices)),
+                (4, indices),
             ],
         );
 
@@ -597,6 +596,7 @@ fn create_depth_pyramid(
 
 #[cfg(test)]
 struct TestGeometry {
+    indices: wgpu::Buffer,
     vertices: wgpu::Buffer,
     count: u32,
     params: wgpu::Buffer,
@@ -627,8 +627,14 @@ impl TestGeometry {
             &layout.bind_group_layout,
             &[(0, &params)],
         );
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&(0..data.len() as u32).collect::<Vec<_>>()),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX,
+        });
         Self {
             vertices,
+            indices,
             count: data.len() as u32,
             params,
             bind_group,
@@ -639,7 +645,8 @@ impl TestGeometry {
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_bind_group(3, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw(0..self.count, 0..1);
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
     }
 
     fn prepare(
@@ -651,7 +658,7 @@ impl TestGeometry {
         pass.prepare_clusters(
             encoder,
             device,
-            (&self.vertices, None),
+            (&self.vertices, &self.indices),
             self.count,
             &self.params,
             &mut self.clusters,

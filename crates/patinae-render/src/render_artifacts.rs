@@ -7,10 +7,9 @@
 //!
 //! A snapshot is a command-scoped view of renderer state after `RenderState`
 //! has synchronized its scene store and representation buffers. The snapshot
-//! borrows geometry in its rendered layout. Version 4 exposes indexed triangles as
-//! StdVertices and TriangleIndices. Indexed draw counts count corners.
-//! Callers must not retain it across mutable renderer
-//! work, device recreation, or plugin command boundaries.
+//! borrows geometry in its rendered layout. Version 5 requires `StdVertices`
+//! and `Indices` for both triangle and line lists. Callers must not retain it
+//! across mutable renderer work, device recreation, or plugin commands.
 //!
 //! # Layout Version
 //!
@@ -44,11 +43,14 @@
 //!
 //! # Count Sources
 //!
-//! `element_count` is a direct count only when no count or indirect buffer is
-//! attached to a representation. `InstanceCount` buffers store one `u32` count.
-//! `IndirectDraw` buffers store one WebGPU draw-indirect record of four `u32`
-//! lanes. `max_element_count` remains the allocation capacity for validation
-//! and bounds checks even when a GPU-side count source is authoritative.
+//! Instance draws use `element_count` when neither an `InstanceCount` buffer
+//! (one `u32`) nor an `IndirectDraw` buffer (four words) is present.
+//! `max_element_count` bounds the number of instances.
+//!
+//! Mesh draws count indices, including repeated corners. An indirect count
+//! comes from the first word of the five-word `IndexedIndirectDraw` record
+//! and is bounded by `capacity`. Use the descriptor's `first_index` and signed
+//! `base_vertex` exactly once, even when several draws share an index range.
 
 use crate::picking::RepKind;
 
@@ -56,7 +58,7 @@ use crate::picking::RepKind;
 ///
 /// Bump this when a plugin-visible artifact role, stride, topology semantic,
 /// representation color slot, or count-source rule changes.
-pub const RENDER_ARTIFACT_LAYOUT_VERSION: u32 = 4;
+pub const RENDER_ARTIFACT_LAYOUT_VERSION: u32 = 5;
 
 /// Semantic role of a renderer-owned GPU buffer.
 ///
@@ -81,21 +83,21 @@ pub enum RenderArtifactBufferRole {
     StdVertices,
     InstanceCount,
     IndirectDraw,
-    TriangleIndices,
+    /// Unsigned 32-bit corner indices.
+    Indices,
+    /// Five words of indexed draw arguments, starting with the index count.
+    IndexedIndirectDraw,
 }
 
-/// Primitive topology represented by a render artifact.
-///
-/// Instance topologies reference renderer instance formats. Triangle lists group
-/// consecutive corners in threes, optionally reading each vertex through an index.
-/// Line lists group consecutive standard vertices in pairs.
+#[doc(inline)]
+pub use crate::representations::mesh::{CornerOwners, MeshTopology};
+
+/// Analytic primitive types in instance buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RenderArtifactPrimitiveTopology {
-    SphereInstances,
-    CylinderInstances,
-    LineInstances,
-    TriangleList,
-    LineList,
+pub enum RenderArtifactInstanceTopology {
+    Spheres,
+    Cylinders,
+    Lines,
 }
 
 /// Renderer GPU buffer plus neutral layout metadata.
@@ -130,13 +132,40 @@ impl<'a> RenderArtifactBufferRef<'a> {
     }
 }
 
-/// Window of absolute u32 indices into the geometry buffer.
+/// Source of the index count. Only the count is dynamic for an indirect draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderArtifactIndexCount {
+    Direct(u32),
+    Indirect { buffer: usize, capacity: u32 },
+}
+
+/// An index range with a signed base and an absolute vertex window.
+///
+/// Each index plus the base must lie in the declared half-open vertex range.
+/// Both offsets count elements in the original buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderArtifactIndexRange {
     pub index_buffer_index: usize,
     pub first_index: u32,
+    pub index_count: RenderArtifactIndexCount,
+    pub base_vertex: i32,
     pub first_vertex: u32,
     pub vertex_count: u32,
+    pub topology: MeshTopology,
+    pub owners: CornerOwners,
+}
+
+/// Geometry and count sources for one draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderArtifactDraw {
+    Instances {
+        topology: RenderArtifactInstanceTopology,
+        count: Option<usize>,
+        indirect: Option<usize>,
+        element_count: u64,
+        max_element_count: u64,
+    },
+    IndexedMesh(RenderArtifactIndexRange),
 }
 
 /// One displayed representation backed by renderer GPU artifacts.
@@ -148,13 +177,8 @@ pub struct RenderArtifactIndexRange {
 pub struct RenderArtifactRep {
     pub object_id: u32,
     pub rep_kind: RepKind,
-    pub topology: RenderArtifactPrimitiveTopology,
     pub geometry_buffer_index: usize,
-    pub indexing: Option<RenderArtifactIndexRange>,
-    pub count_buffer_index: Option<usize>,
-    pub indirect_buffer_index: Option<usize>,
-    pub element_count: u64,
-    pub max_element_count: u64,
+    pub draw: RenderArtifactDraw,
     pub atom_offset: u32,
     pub atom_count: u32,
     pub material_rgba: [f32; 4],
@@ -170,7 +194,6 @@ pub struct RenderArtifactRep {
 #[derive(Debug)]
 pub struct RenderArtifactSnapshot<'a> {
     pub layout_version: u32,
-    pub scene_generation: u64,
     pub scene_bounds_min: [f32; 3],
     pub scene_bounds_max: [f32; 3],
     pub cull_pass_initialized: bool,

@@ -9,9 +9,10 @@ use std::collections::HashMap;
 use patinae_mol::{AtomIndex, BondOrder, CoordSet, ObjectMolecule, RepMask};
 use patinae_settings::ResolvedSettings;
 
-use crate::picking::ObjectId;
-use crate::picking::RepKind;
+use crate::picking::{ObjectId, RepKind};
 use crate::render_input::{ColorLutEntry, RenderObjectInput, RepColorLutEntry, REP_COLOR_INHERIT};
+use crate::representations::representation_transparency;
+use crate::scene_store::{pack_alpha_override, ALPHA_NO_OVERRIDE};
 
 use super::{
     DisplayedMaterial, DisplayedObjectGeometry, DisplayedPrimitive, GeometryExportOptions,
@@ -136,30 +137,17 @@ pub(crate) fn material_for_atom(
         .get_atom(AtomIndex(atom_id))
         .map(|atom| &atom.repr);
 
-    let alpha_mul = match rep {
-        RepKind::Sphere => rep_alpha(
-            settings.sphere.transparency,
-            atom.and_then(|r| r.sphere_transparency),
-        ),
-        RepKind::Stick => rep_alpha(
-            settings.stick.transparency,
-            atom.and_then(|r| r.stick_transparency),
-        ),
-        RepKind::Cartoon => rep_alpha(
-            settings.cartoon.transparency,
-            atom.and_then(|r| r.cartoon_transparency),
-        ),
-        RepKind::Surface => rep_alpha(
-            settings.surface.transparency,
-            atom.and_then(|r| r.surface_transparency),
-        ),
-        RepKind::Mesh => (1.0 - settings.mesh.transparency.clamp(0.0, 1.0)).clamp(0.0, 1.0),
-        RepKind::Ribbon | RepKind::Line | RepKind::Dot => 1.0,
-        RepKind::Ellipsoid => rep_alpha(
-            settings.ellipsoid.transparency,
-            atom.and_then(|r| r.ellipsoid_transparency),
-        ),
-        _ => 1.0,
+    let atom_transparency = atom.and_then(|r| match rep {
+        RepKind::Sphere => r.sphere_transparency,
+        RepKind::Stick => r.stick_transparency,
+        RepKind::Cartoon => r.cartoon_transparency,
+        RepKind::Surface => r.surface_transparency,
+        RepKind::Ellipsoid => r.ellipsoid_transparency,
+        _ => None,
+    });
+    let alpha_mul = match pack_alpha_override(atom_transparency) {
+        ALPHA_NO_OVERRIDE => 1.0 - representation_transparency(rep, settings).clamp(0.0, 1.0),
+        alpha => f32::from(alpha) / 254.0,
     };
     rgba[3] = (rgba[3] * alpha_mul).clamp(0.0, 1.0);
     DisplayedMaterial {
@@ -417,16 +405,6 @@ fn unpack_rep_rgb8(packed: u32) -> [f32; 4] {
         ((packed >> 16) & 0xFF) as f32 / 255.0,
         1.0,
     ]
-}
-
-fn rep_alpha(fallback_transparency: f32, override_transparency: Option<f32>) -> f32 {
-    match override_transparency {
-        Some(t) => {
-            let alpha = (1.0 - t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            (alpha * 254.0).round().clamp(0.0, 254.0) / 254.0
-        }
-        None => (1.0 - fallback_transparency.clamp(0.0, 1.0)).clamp(0.0, 1.0),
-    }
 }
 
 fn requested_dots_per_atom_from_density(density: i32) -> u32 {

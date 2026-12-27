@@ -9,7 +9,6 @@
 //! - `RepKind`, `ObjectId`, `PickHit` for picking round-trips
 
 pub mod capture;
-#[allow(dead_code)]
 pub(crate) mod compute;
 mod context;
 pub mod frame;
@@ -24,7 +23,6 @@ pub(crate) mod postprocess;
 mod render_artifacts;
 mod render_input;
 mod render_state;
-#[allow(dead_code)]
 pub(crate) mod representations;
 pub mod scene_store;
 mod shader_source;
@@ -68,8 +66,9 @@ pub use picking::{
     ObjectId, PackedId, PickHit, PickOutcome, PickingMode, PickingStateKey, RenderConfig, RepKind,
 };
 pub use render_artifacts::{
-    RenderArtifactBufferRef, RenderArtifactBufferRole, RenderArtifactIndexRange,
-    RenderArtifactPrimitiveTopology, RenderArtifactRep, RenderArtifactSnapshot,
+    CornerOwners, MeshTopology, RenderArtifactBufferRef, RenderArtifactBufferRole,
+    RenderArtifactDraw, RenderArtifactIndexCount, RenderArtifactIndexRange,
+    RenderArtifactInstanceTopology, RenderArtifactRep, RenderArtifactSnapshot,
     RENDER_ARTIFACT_LAYOUT_VERSION,
 };
 pub use render_input::{

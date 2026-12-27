@@ -25,6 +25,20 @@ use crate::GpuMemoryUsage;
 use patinae_mol::DirtyFlags;
 use patinae_settings::ResolvedSettings;
 
+/// Object-level transparency shared by rendering, GPU snapshots, and displayed geometry export.
+#[inline]
+pub(crate) fn representation_transparency(kind: RepKind, settings: &ResolvedSettings) -> f32 {
+    match kind {
+        RepKind::Sphere => settings.sphere.transparency,
+        RepKind::Stick => settings.stick.transparency,
+        RepKind::Cartoon => settings.cartoon.transparency,
+        RepKind::Surface => settings.surface.transparency,
+        RepKind::Mesh => settings.mesh.transparency,
+        RepKind::Ellipsoid => settings.ellipsoid.transparency,
+        RepKind::None | RepKind::Line | RepKind::Dot | RepKind::Ribbon => 0.0,
+    }
+}
+
 /// Only scene sync owns its submissions and may wait for intermediate GPU results.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuildStage {
@@ -95,14 +109,17 @@ pub trait Representation: std::any::Any {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// Resident instance data available to command-scoped snapshots.
+    fn instance_buffers(&self) -> Option<&cullable::CullableBuffers> {
+        None
+    }
+
     /// Borrow the resident standard-vertex geometry in logical draw order.
     fn mesh_parts(&self) -> mesh::MeshParts<'_> {
         Box::new(std::iter::empty())
     }
 
-    /// Indexed triangles per instance, summed across draws without allocating
-    /// mesh parts. The pass scheduling heuristic excludes flat geometry, even
-    /// when its count is known, since its vertex workload differs.
+    /// Known triangle count for scheduling. GPU-only indirect counts stay on the device.
     fn indexed_triangle_count(&self) -> u64 {
         0
     }

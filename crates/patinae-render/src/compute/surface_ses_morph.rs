@@ -131,7 +131,7 @@ impl SurfaceSesMorphCompute {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_ses_morph.params"),
             contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("patinae.surface_ses_morph.bg"),
@@ -152,14 +152,9 @@ impl SurfaceSesMorphCompute {
             ],
         });
         SurfaceSesMorphInputs {
-            params_buf,
             bind_group,
             dims: params.dims,
         }
-    }
-
-    pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, inputs: &SurfaceSesMorphInputs) {
-        self.record(encoder, inputs, None);
     }
 
     pub(crate) fn record(
@@ -179,7 +174,6 @@ impl SurfaceSesMorphCompute {
 }
 
 pub struct SurfaceSesMorphInputs {
-    pub params_buf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     pub dims: [u32; 3],
 }

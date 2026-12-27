@@ -12,7 +12,7 @@
 //!
 //! Output: `Vec<ExtrudePointGpu>` + `Vec<RunDescriptor>`. The GPU
 //! `cartoon_extrude.wgsl` kernel takes those and emits the final
-//! `StdVertex` triangle list in a single dispatch.
+//! compact `StdVertex` buffer and triangle indices in a single dispatch.
 
 use bytemuck::{Pod, Zeroable};
 use lin_alg::f32::Vec3;
@@ -64,7 +64,7 @@ fn ss_from_u8(v: u8) -> SecondaryStructure {
     }
 }
 
-/// Convert `Vec<BackboneAtom>` extracted by `extract_retained_backbone` to
+/// Convert `Vec<BackboneAtom>` extracted by `extract_filtered_backbone` to
 /// segments split at `SEG_END` markers. Each segment is a continuous
 /// polymer run.
 pub fn segments_from_backbone_atoms(bb: &[BackboneAtom]) -> Vec<BackboneSegment> {
@@ -88,7 +88,7 @@ pub fn segments_from_backbone_atoms(bb: &[BackboneAtom]) -> Vec<BackboneSegment>
         }
     }
     // Flush trailing segment if it didn't end on a SEG_END marker (last atom
-    // of the buffer). `extract_retained_backbone` always sets SEG_END on the
+    // of the buffer). `extract_filtered_backbone` always sets SEG_END on the
     // last atom of each subchain, so this is a defensive fallback.
     if !current.is_empty() {
         segments.push(current);
@@ -339,7 +339,6 @@ fn normalize_safe_or_z(v: Vec3) -> Vec3 {
 // Round helix orientations.
 // ============================================================================
 
-#[allow(unused_assignments)]
 fn compute_round_helix_orientations(gps: &mut [GuidePoint], tv: &[Vec3]) {
     let n = gps.len();
     if n < 2 {
@@ -349,12 +348,11 @@ fn compute_round_helix_orientations(gps: &mut [GuidePoint], tv: &[Vec3]) {
     let mut v2: Option<usize> = None;
     let mut v3: Option<usize> = None;
     let mut v4: Option<usize> = None;
-    let mut v5: Option<usize> = None;
     let mut last = 0i32;
     let mut prev_center = Vec3::new(0.0, 0.0, 0.0);
 
     for a in 0..n {
-        v5 = v4;
+        let v5 = v4;
         v4 = v3;
         v3 = v2;
         v2 = v1;
@@ -408,7 +406,6 @@ fn compute_round_helix_orientations(gps: &mut [GuidePoint], tv: &[Vec3]) {
             v2 = None;
             v3 = None;
             v4 = None;
-            v5 = None;
             last = 0;
         }
 
@@ -429,8 +426,7 @@ fn compute_round_helix_orientations(gps: &mut [GuidePoint], tv: &[Vec3]) {
                     if a >= 3 {
                         gps[a - 3].orientation = normalize_safe_or_z(axis.cross(tv[a - 3]));
                     }
-                    if a >= 4 && i4 != usize::MAX {
-                        // Only apply to position v4 if v4 is set.
+                    if a >= 4 {
                         gps[a - 4].orientation = normalize_safe_or_z(axis.cross(tv[a - 4]));
                     }
                 }
@@ -830,8 +826,10 @@ pub struct RunDescriptor {
     pub sample_end: u32, // INCLUSIVE
     pub vertex_offset: u32,
     pub vertex_count: u32,
-    pub body_end: u32, // for Arrow runs: last body sample index (within run); 0 if no arrow
-    pub flags: u32,    // bit 0: has_arrow
+    /// Arrow body end, or shared ribbon index offset (MAX for a repeated draw).
+    pub body_end: u32,
+    /// Arrow flags, or vertex offset within a shared ribbon template.
+    pub flags: u32,
     pub compact_offset: u32,
 }
 
@@ -843,7 +841,7 @@ pub struct PipelineOutput {
     pub extrude_points: Vec<ExtrudePointGpu>,
     pub runs: Vec<RunDescriptor>,
     /// Triangle corner count, including oversized meshes rejected before GPU upload.
-    pub total_vertices: u64,
+    pub total_corners: u64,
     pub compact_vertex_count: u32,
 }
 
@@ -962,9 +960,9 @@ impl PipelineOutput {
 
         for mut part in partials {
             let sample_offset = output.extrude_points.len() as u32;
-            let vertex_offset = output.total_vertices;
-            output.total_vertices += part.total_vertices;
-            if output.total_vertices > u64::from(u32::MAX) {
+            let vertex_offset = output.total_corners;
+            output.total_corners += part.total_corners;
+            if output.total_corners > u64::from(u32::MAX) {
                 break;
             }
             let compact_offset = output.compact_vertex_count;
@@ -1033,9 +1031,9 @@ impl PipelineOutput {
             }
         };
 
-        let corner_offset = self.total_vertices;
-        self.total_vertices += corners;
-        if self.total_vertices > u64::from(u32::MAX) {
+        let corner_offset = self.total_corners;
+        self.total_corners += corners;
+        if self.total_corners > u64::from(u32::MAX) {
             return;
         }
         self.runs.push(RunDescriptor {
@@ -1049,6 +1047,16 @@ impl PipelineOutput {
             compact_offset: self.compact_vertex_count,
         });
         self.compact_vertex_count += compact as u32;
+    }
+}
+
+#[cfg(test)]
+fn loop_gp(x: f32, y: f32, atom_idx: u32) -> GuidePoint {
+    GuidePoint {
+        position: Vec3::new(x, y, 0.0),
+        orientation: Vec3::new(0.0, 0.0, 1.0),
+        ss_type: SecondaryStructure::Loop,
+        atom_idx,
     }
 }
 
@@ -1128,15 +1136,6 @@ mod tests {
             })
             .collect();
         assert_eq!(find_sheet_runs(&gps), vec![(0, 4)]);
-    }
-
-    fn loop_gp(x: f32, y: f32, atom_idx: u32) -> GuidePoint {
-        GuidePoint {
-            position: Vec3::new(x, y, 0.0),
-            orientation: Vec3::new(0.0, 0.0, 1.0),
-            ss_type: SecondaryStructure::Loop,
-            atom_idx,
-        }
     }
 
     fn assert_vec3_close(actual: Vec3, expected: Vec3) {
@@ -1261,7 +1260,7 @@ mod tests {
 }
 
 #[test]
-#[ignore = "requires a GPU; compares exported indexed vertices with flat extrusion"]
+#[ignore = "requires a GPU; compares exported indexed vertices with CPU expansion"]
 fn gpu_indexed_cartoon_preserves_every_corner() {
     use crate::compute::cartoon_extrude::{CartoonExtrudeCompute, ExtrudeParams};
     use crate::compute::{read_words, readback_buffer};
@@ -1280,6 +1279,13 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
         ..Default::default()
     };
     let mut output = PipelineOutput::default();
+    // A straight run along X with orientation Y has its circular profile in YZ.
+    let straight = [1., 2.].map(|x| ExtrudePoint {
+        position: Vec3::new(x, 2., 3.),
+        orientation: Vec3::new(0., 1., 0.),
+        atom_idx: 0,
+    });
+    output.append_run(&straight, CartoonType::Loop, &geom);
     for (shape, len) in [
         (CartoonType::Loop, 11),
         (CartoonType::Oval, 8),
@@ -1301,7 +1307,7 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
         output.append_run(&samples, shape, &geom);
     }
     let compact = output.compact_vertex_count;
-    let backbone = u32::try_from(output.total_vertices).unwrap();
+    let backbone = u32::try_from(output.total_corners).unwrap();
     let total = backbone + 3;
     let upload = |usage, contents: &[u8]| {
         ctx.device
@@ -1319,7 +1325,7 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
         wgpu::BufferUsages::STORAGE,
         bytemuck::cast_slice(&output.runs),
     );
-    let extrude = |indexed: bool| {
+    let extrude = |gpu_expand: bool| {
         let params = ExtrudeParams {
             n_runs: output.runs.len() as u32,
             corner_count: total,
@@ -1332,10 +1338,10 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
             loop_radius: geom.loop_radius,
             arrow_tip_scale: geom.arrow_tip_scale,
             backbone_vertex_count: backbone,
-            indexed: u32::from(indexed),
+            shared_indices: 0,
         };
         let uniform = upload(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&params));
-        let stored = if indexed { compact } else { backbone };
+        let stored = compact;
         let vertices = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: u64::from(stored + 3) * StdVertex::SIZE,
@@ -1353,29 +1359,38 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
         let indices = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: u64::from(total) * 4,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let bg =
             compute.make_bind_group(&ctx.device, &uniform, &points, &runs, &vertices, &indices);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        compute.dispatch(&mut encoder, &bg, total);
+        compute.dispatch(&mut encoder, &bg, total, false);
         ctx.queue.submit([encoder.finish()]);
         let staging = readback_buffer(&ctx.device, "cartoon corner comparison", total as usize * 6);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        if indexed {
-            use crate::representations::mesh::{CornerOwners, IndexWindow};
-            let window = IndexWindow {
-                buffer: &indices,
+        if gpu_expand {
+            use crate::representations::mesh::{
+                CornerOwners, IndexedDraw, MeshDraw, MeshPart, MeshTopology,
+            };
+            let window = IndexedDraw {
                 first_index: 0,
+                index_count: total,
+                base_vertex: 0,
                 first_vertex: 0,
-                vertex_count: (vertices.size() / StdVertex::SIZE) as u32,
+                vertex_count: stored + 3,
+            };
+            let mesh = MeshPart {
+                vertices: &vertices,
+                indices: &indices,
                 owners: CornerOwners::PerCorner,
+                topology: MeshTopology::Triangles,
+                draw: MeshDraw::Direct(window),
             };
             // Cross run and CPU-suffix boundaries in the range export.
             for first in (0..total).step_by(93) {
                 let count = (total - first).min(93);
-                let part = expand.expand(&ctx, &vertices, window, first, count);
+                let part = expand.expand(&ctx, mesh, window, first, count);
                 encoder.copy_buffer_to_buffer(
                     &part,
                     0,
@@ -1385,7 +1400,19 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
                 );
             }
         } else {
+            let ids = readback_buffer(&ctx.device, "cartoon indices", total as usize);
+            encoder.copy_buffer_to_buffer(&indices, 0, &ids, 0, indices.size());
             encoder.copy_buffer_to_buffer(&vertices, 0, &staging, 0, vertices.size());
+            ctx.queue.submit([encoder.finish()]);
+            let data = read_words(&ctx.device, &staging).unwrap();
+            let ids = read_words(&ctx.device, &ids).unwrap();
+            return ids
+                .into_iter()
+                .flat_map(|i| {
+                    assert!(i < compact + 3);
+                    data.as_chunks::<6>().0[i as usize]
+                })
+                .collect::<Vec<_>>();
         }
         ctx.queue.submit([encoder.finish()]);
         let words = read_words(&ctx.device, &staging).unwrap();
@@ -1394,6 +1421,23 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
     };
     let flat = extrude(false);
     let indexed = extrude(true);
+    // Check the production frame and local-to-world transform on the first ring.
+    for k in 0..geom.quality {
+        let angle = std::f32::consts::TAU * k as f32 / geom.quality as f32;
+        let expected = Vec3::new(
+            1.,
+            2. + geom.loop_radius * angle.cos(),
+            3. + geom.loop_radius * angle.sin(),
+        );
+        let start = k as usize * 6 * 6;
+        let pos = &indexed[start..start + 3];
+        let actual = Vec3::new(
+            f32::from_bits(pos[0]),
+            f32::from_bits(pos[1]),
+            f32::from_bits(pos[2]),
+        );
+        assert!((actual - expected).magnitude() < 1e-5, "ring vertex {k}");
+    }
     for (corner, (a, b)) in flat
         .as_chunks::<6>()
         .0

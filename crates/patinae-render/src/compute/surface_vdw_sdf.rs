@@ -146,12 +146,12 @@ impl SurfaceVdwSdfCompute {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_vdw_sdf.params"),
             contents: bytemuck::bytes_of(&args.params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let accel_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_vdw_sdf.accel_params"),
             contents: bytemuck::bytes_of(&args.accel_params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("patinae.surface_vdw_sdf.bg"),
@@ -184,21 +184,9 @@ impl SurfaceVdwSdfCompute {
             ],
         });
         SurfaceVdwSdfInputs {
-            params_buf,
-            accel_params_buf,
             bind_group,
             dims: args.params.dims,
         }
-    }
-
-    pub fn dispatch(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        scene_bg: &wgpu::BindGroup,
-        obj_dynamic_offset: u32,
-        inputs: &SurfaceVdwSdfInputs,
-    ) {
-        self.record(encoder, scene_bg, obj_dynamic_offset, inputs, None);
     }
 
     pub(crate) fn record(
@@ -233,8 +221,6 @@ pub struct SurfaceVdwSdfBuildArgs<'a> {
 }
 
 pub struct SurfaceVdwSdfInputs {
-    pub params_buf: wgpu::Buffer,
-    pub accel_params_buf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     pub dims: [u32; 3],
 }

@@ -1,6 +1,6 @@
-//! Expand indexed triangles for consumers of the flat StdVertex format.
+//! Expand indexed primitives for consumers of the flat StdVertex format.
 
-use crate::representations::mesh::{CornerOwners, IndexWindow, StdVertex};
+use crate::representations::mesh::{CornerOwners, IndexedDraw, MeshPart, MeshTopology, StdVertex};
 use crate::shader_source;
 use wgpu::util::DeviceExt;
 
@@ -15,9 +15,9 @@ pub(crate) struct TriangleExpand {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ExpandParams {
     first: u32,
-    vertex_base: u32,
+    binding_start: u32,
     face_owners: u32,
-    padding: u32,
+    base_vertex: i32,
 }
 
 /// Start a typed storage binding on both a device boundary and a whole
@@ -52,16 +52,20 @@ impl StorageWindow {
 }
 
 impl TriangleExpand {
-    /// Expand a whole-triangle subrange relative to this mesh part.
+    /// Expand a whole-primitive subrange relative to this draw.
     pub(crate) fn expand(
         &self,
         ctx: &crate::RenderContext,
-        vertices: &wgpu::Buffer,
-        window: IndexWindow<'_>,
+        part: MeshPart<'_>,
+        window: IndexedDraw,
         first: u32,
         count: u32,
     ) -> wgpu::Buffer {
-        debug_assert!(first.is_multiple_of(3) && count.is_multiple_of(3) && count > 0);
+        let lanes = match part.topology {
+            MeshTopology::Triangles => 3,
+            MeshTopology::Lines => 2,
+        };
+        debug_assert!(first.is_multiple_of(lanes) && count.is_multiple_of(lanes) && count > 0);
         let alignment = ctx.device.limits().min_storage_buffer_offset_alignment;
         let vertex_range = StorageWindow::new(
             window.first_vertex,
@@ -73,9 +77,9 @@ impl TriangleExpand {
         let index_range = StorageWindow::new(first_index, count, 4, alignment);
         let parameters = ExpandParams {
             first: first_index - index_range.base,
-            vertex_base: vertex_range.base,
-            face_owners: u32::from(matches!(window.owners, CornerOwners::Provoking)),
-            padding: 0,
+            binding_start: vertex_range.base,
+            face_owners: u32::from(matches!(part.owners, CornerOwners::Provoking)),
+            base_vertex: window.base_vertex,
         };
         let device = &ctx.device;
         let pipeline = self.pipeline.get_or_init(|| {
@@ -109,8 +113,8 @@ impl TriangleExpand {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let buffers = [
-            vertex_range.bind(vertices),
-            index_range.bind(window.buffer),
+            vertex_range.bind(part.vertices),
+            index_range.bind(part.indices),
             output.as_entire_buffer_binding(),
             offset.as_entire_buffer_binding(),
         ];
@@ -174,30 +178,39 @@ fn gpu_expand_unaligned_subrange_preserves_corner_bits() {
         .map(|i| [1, 2, i, 4 + i, 100 + i, 200 + i])
         .collect();
     let vertices = upload(bytemuck::cast_slice(&raw));
-    let mut indices = vec![0; 69];
-    indices.extend([37, 35, 36]);
-    let buffer = upload(&indices);
     let expand = TriangleExpand::default();
-    for owners in [CornerOwners::PerCorner, CornerOwners::Provoking] {
-        let window = IndexWindow {
-            buffer: &buffer,
-            first_index: 66,
-            first_vertex: 35,
-            vertex_count: 3,
-            owners,
-        };
-        let result = expand.expand(&ctx, &vertices, window, 3, 3);
-        let staging = readback_buffer(&ctx.device, "unaligned corners", 18);
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, result.size());
-        ctx.queue.submit([encoder.finish()]);
-        let actual = read_words(&ctx.device, &staging).unwrap();
-        let mut expected = [raw[37], raw[35], raw[36]];
-        if matches!(owners, CornerOwners::Provoking) {
-            for corner in &mut expected[1..] {
-                corner[4..].copy_from_slice(&raw[37][4..]);
+    for base_vertex in [0i32, 35, -5] {
+        let mut indices = vec![0; 69];
+        indices.extend([37, 35, 36].map(|i| (i - base_vertex) as u32));
+        let buffer = upload(&indices);
+        for owners in [CornerOwners::PerCorner, CornerOwners::Provoking] {
+            let window = IndexedDraw {
+                first_index: 66,
+                index_count: 6,
+                base_vertex,
+                first_vertex: 35,
+                vertex_count: 3,
+            };
+            let part = MeshPart {
+                topology: MeshTopology::Triangles,
+                vertices: &vertices,
+                indices: &buffer,
+                owners,
+                draw: crate::representations::mesh::MeshDraw::Direct(window),
+            };
+            let result = expand.expand(&ctx, part, window, 3, 3);
+            let staging = readback_buffer(&ctx.device, "unaligned corners", 18);
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, result.size());
+            ctx.queue.submit([encoder.finish()]);
+            let actual = read_words(&ctx.device, &staging).unwrap();
+            let mut expected = [raw[37], raw[35], raw[36]];
+            if matches!(owners, CornerOwners::Provoking) {
+                for corner in &mut expected[1..] {
+                    corner[4..].copy_from_slice(&raw[37][4..]);
+                }
             }
+            assert_eq!(actual.as_slice(), bytemuck::cast_slice::<_, u32>(&expected));
         }
-        assert_eq!(actual.as_slice(), bytemuck::cast_slice::<_, u32>(&expected));
     }
 }

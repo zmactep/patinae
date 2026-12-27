@@ -7,8 +7,8 @@
 //!                                  vertex range, body_end, flags)`
 //!   - `ExtrudeParams`     uniform : counts + tube profile `quality`
 //!
-//! Each invocation writes one triangle corner index. The designated owner of each
-//! shared vertex also evaluates its extrusion. Flat geometry uses one vertex per corner.
+//! Indexed ribbons build a quad per invocation. Mixed cartoon profiles
+//! dispatch per triangle corner, with one designated emitter per shared vertex.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -53,8 +53,8 @@ pub struct ExtrudeParams {
     /// Exact writable backbone prefix length. The final rounded-up workgroup
     /// must not overwrite CPU-authored nucleotide vertices that follow it.
     pub backbone_vertex_count: u32,
-    /// Nonzero when triangle corners address a compact vertex buffer.
-    pub indexed: u32,
+    /// Ribbon groups share relative index ranges when set.
+    pub shared_indices: u32,
 }
 
 impl ExtrudeParams {
@@ -81,7 +81,8 @@ impl ExtrudePointGpu {
 const _: () = assert!(std::mem::size_of::<ExtrudePointGpu>() == 32);
 
 pub struct CartoonExtrudeCompute {
-    pub pipeline: wgpu::ComputePipeline,
+    pipeline: wgpu::ComputePipeline,
+    ribbon: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
 
@@ -159,17 +160,20 @@ impl CartoonExtrudeCompute {
             ),
         });
 
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("patinae.cartoon_extrude.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("cs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let pipeline = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
 
         Self {
-            pipeline,
+            pipeline: pipeline("cs_main"),
+            ribbon: pipeline("cs_ribbon"),
             bind_group_layout,
         }
     }
@@ -216,14 +220,20 @@ impl CartoonExtrudeCompute {
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
         corner_count: u32,
+        ribbon: bool,
     ) {
-        let groups = corner_count.div_ceil(WORKGROUP);
+        let items = if ribbon {
+            corner_count / 6
+        } else {
+            corner_count
+        };
+        let groups = items.div_ceil(WORKGROUP);
         let (wg_x, wg_y) = super::split_1d_dispatch(groups);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("patinae.cartoon_extrude.dispatch"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if ribbon { &self.ribbon } else { &self.pipeline });
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
@@ -282,7 +292,7 @@ mod tests {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        pipeline.dispatch(&mut encoder, &bind_group, prefix);
+        pipeline.dispatch(&mut encoder, &bind_group, prefix, false);
         encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, sentinel.len() as u64);
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();

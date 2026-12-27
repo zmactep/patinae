@@ -62,9 +62,7 @@ struct DrawIndirectArgs {
 @group(0) @binding(4) var<storage, read> aabb_indices: array<u32>;
 
 fn cluster_vertex(corner: u32) -> StdVertex {
-    var vertex = corner;
-    if aabb_meta.w != 0u { vertex = aabb_indices[corner]; }
-    return aabb_verts[vertex];
+    return aabb_verts[aabb_indices[corner]];
 }
 
 @compute @workgroup_size(64)

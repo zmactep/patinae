@@ -175,12 +175,12 @@ impl SurfaceDensityCompute {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_density.params"),
             contents: bytemuck::bytes_of(&args.params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let accel_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("patinae.surface_density.accel_params"),
             contents: bytemuck::bytes_of(&args.accel_params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("patinae.surface_density.bg"),
@@ -213,22 +213,9 @@ impl SurfaceDensityCompute {
             ],
         });
         SurfaceDensityInputs {
-            params_buf,
-            accel_params_buf,
             bind_group,
             dims: args.params.dims,
         }
-    }
-
-    /// Record a single dispatch covering the full grid.
-    pub fn dispatch(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        scene_bg: &wgpu::BindGroup,
-        obj_dynamic_offset: u32,
-        inputs: &SurfaceDensityInputs,
-    ) {
-        self.record(encoder, scene_bg, obj_dynamic_offset, inputs, None);
     }
 
     pub(crate) fn record(
@@ -280,8 +267,6 @@ pub struct SurfaceDensityBuildArgs<'a> {
 
 /// Bag of GPU resources for one density dispatch.
 pub struct SurfaceDensityInputs {
-    pub params_buf: wgpu::Buffer,
-    pub accel_params_buf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     pub dims: [u32; 3],
 }

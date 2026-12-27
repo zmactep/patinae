@@ -42,8 +42,6 @@
 //! reverse (`2-k_local`) — otherwise winding flips and back-face culling eats
 //! the surface.
 
-use bytemuck::{Pod, Zeroable};
-
 /// Edge bitmask per case index. Bit `e` set ⇔ edge `e` is crossed.
 #[rustfmt::skip]
 pub const EDGE_TABLE: [u16; 256] = [
@@ -345,7 +343,7 @@ pub const TRI_TABLE: [[i8; 16]; 256] = [
 
 /// Cube edge → corner-pair lookup. `EDGE_VERTICES[e] = [a, b]` ⇒ edge `e`
 /// runs from corner `a` to corner `b`. The corner numbering in the WGSL
-/// classify shader must match this (see [`CORNER_OFFSETS`]).
+/// classify shader must match this (see the corner numbering above).
 pub const EDGE_VERTICES: [[u32; 2]; 12] = [
     [0, 1], // edge 0
     [1, 2], // edge 1
@@ -364,6 +362,7 @@ pub const EDGE_VERTICES: [[u32; 2]; 12] = [
 /// Voxel-corner → (dx, dy, dz) offset, in voxel units. Corner 0 is the
 /// reference voxel at `(x, y, z)`; the cube spans to corner 6 at
 /// `(x+1, y+1, z+1)`. Order matches [`EDGE_VERTICES`].
+#[cfg(test)]
 pub const CORNER_OFFSETS: [[u32; 3]; 8] = [
     [0, 0, 0], // 0
     [1, 0, 0], // 1
@@ -440,31 +439,6 @@ pub fn pack_for_gpu() -> Vec<u32> {
     out.extend(TRI_COUNT.iter().map(|&c| c as u32));
     debug_assert_eq!(out.len(), GpuMcTablesLayout::TOTAL_WORDS);
     out
-}
-
-/// POD wrapper — kept around so callers can move the table into a uniform
-/// buffer if they want push-constant-like access (currently we go through
-/// the storage buffer route, but this leaves the door open for future
-/// push-constants).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct GpuMcTablesHeader {
-    /// Layout version; bump when the WGSL binding layout changes.
-    pub version: u32,
-    /// Number of u32 words in the packed payload.
-    pub total_words: u32,
-    pub _pad: [u32; 2],
-}
-
-impl GpuMcTablesHeader {
-    pub const VERSION: u32 = 1;
-    pub fn current() -> Self {
-        Self {
-            version: Self::VERSION,
-            total_words: GpuMcTablesLayout::TOTAL_WORDS as u32,
-            _pad: [0; 2],
-        }
-    }
 }
 
 #[cfg(test)]

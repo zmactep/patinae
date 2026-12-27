@@ -1423,17 +1423,18 @@ mod tests {
 
     use super::*;
     use patinae_scene::{
-        GpuBatchCommand, GpuBindingType, GpuCacheStats, GpuCacheStatus, GpuCachedHandle, GpuColor,
-        GpuColorLoadOp, GpuColorOperations, GpuColorTargetState, GpuColorWriteMask,
-        GpuCompareFunction, GpuDepthLoadOp, GpuDepthOperations, GpuDepthStencilState,
-        GpuDeviceLimits, GpuExtent3d, GpuFace, GpuFragmentState, GpuFrontFace, GpuHandleKind,
-        GpuMultisampleState, GpuOrigin3d, GpuPrimitiveState, GpuPrimitiveTopology,
-        GpuRenderPassCommand, GpuRenderPassDescriptor, GpuRenderPipelineDescriptor,
-        GpuStorageTextureAccess, GpuStoreOp, GpuTexelCopyBufferLayout, GpuTexelCopyTextureInfo,
-        GpuTextureAspect, GpuTextureFormat, GpuTextureSampleType, GpuTextureViewDimension,
-        GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexState,
-        GpuVertexStepMode, RenderArtifactBufferDescriptor, RenderArtifactBufferRole,
-        RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor, RenderArtifactRepKind,
+        CornerOwners, GpuBatchCommand, GpuBindingType, GpuCacheStats, GpuCacheStatus,
+        GpuCachedHandle, GpuColor, GpuColorLoadOp, GpuColorOperations, GpuColorTargetState,
+        GpuColorWriteMask, GpuCompareFunction, GpuDepthLoadOp, GpuDepthOperations,
+        GpuDepthStencilState, GpuDeviceLimits, GpuExtent3d, GpuFace, GpuFragmentState,
+        GpuFrontFace, GpuHandleKind, GpuMultisampleState, GpuOrigin3d, GpuPrimitiveState,
+        GpuPrimitiveTopology, GpuRenderPassCommand, GpuRenderPassDescriptor,
+        GpuRenderPipelineDescriptor, GpuStorageTextureAccess, GpuStoreOp, GpuTexelCopyBufferLayout,
+        GpuTexelCopyTextureInfo, GpuTextureAspect, GpuTextureFormat, GpuTextureSampleType,
+        GpuTextureViewDimension, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
+        GpuVertexState, GpuVertexStepMode, MeshTopology, RenderArtifactBufferDescriptor,
+        RenderArtifactBufferRole, RenderArtifactDraw, RenderArtifactIndexCount,
+        RenderArtifactIndexRange, RenderArtifactRepDescriptor, RenderArtifactRepKind,
     };
     use patinae_settings::groups::RecentPickLimit;
     use std::collections::BTreeMap;
@@ -1492,7 +1493,7 @@ mod tests {
             decoded.recent_atoms.paths().collect::<Vec<_>>(),
             paths.iter().map(String::as_str).collect::<Vec<_>>()
         );
-        assert_eq!(RUNTIME_WIRE_VERSION, 25);
+        assert_eq!(RUNTIME_WIRE_VERSION, 26);
     }
 
     #[test]
@@ -1546,9 +1547,23 @@ mod tests {
             kind: GpuHandleKind::Buffer,
             generation: 1,
         };
+        let indices = GpuHandle {
+            id: handle.id + 1,
+            ..handle
+        };
+        let draw = RenderArtifactDraw::IndexedMesh(RenderArtifactIndexRange {
+            topology: MeshTopology::Triangles,
+            indices,
+            first_index: 3,
+            index_count: RenderArtifactIndexCount::Direct(6),
+            base_vertex: -2,
+            first_vertex: 0,
+            vertex_count: 10,
+            owners: CornerOwners::PerCorner,
+        });
         let snapshot = RenderArtifactSnapshotDescriptor {
             snapshot_id: 11,
-            layout_version: 1,
+            layout_version: 5,
             scene_generation: 42,
             scene_bounds_min: [-1.0, -2.0, -3.0],
             scene_bounds_max: [1.0, 2.0, 3.0],
@@ -1565,23 +1580,27 @@ mod tests {
                 buffer_binding_array: true,
                 storage_resource_binding_array: true,
             },
-            buffers: vec![RenderArtifactBufferDescriptor {
-                handle,
-                role: RenderArtifactBufferRole::StdVertices,
-                size: 240,
-                stride: 24,
-                element_count: 10,
-            }],
+            buffers: vec![
+                RenderArtifactBufferDescriptor {
+                    handle,
+                    role: RenderArtifactBufferRole::StdVertices,
+                    size: 240,
+                    stride: 24,
+                    element_count: 10,
+                },
+                RenderArtifactBufferDescriptor {
+                    handle: indices,
+                    role: RenderArtifactBufferRole::Indices,
+                    size: 36,
+                    stride: 4,
+                    element_count: 9,
+                },
+            ],
             reps: vec![RenderArtifactRepDescriptor {
                 object_id: 3,
                 rep_kind: RenderArtifactRepKind::Cartoon,
-                topology: RenderArtifactPrimitiveTopology::TriangleList,
                 geometry: handle,
-                indexing: None,
-                count: None,
-                indirect: None,
-                element_count: 10,
-                max_element_count: 10,
+                draw,
                 atom_offset: 20,
                 atom_count: 5,
                 material_rgba: [0.1, 0.2, 0.3, 1.0],
@@ -1595,6 +1614,7 @@ mod tests {
         match decoded {
             WireCommandRuntimeValue::RenderArtifactSnapshotOpened(snapshot) => {
                 assert_eq!(snapshot.snapshot_id, 11);
+                assert_eq!(snapshot.reps[0].draw, draw);
                 assert_eq!(snapshot.buffers[0].handle, handle);
                 assert_eq!(snapshot.reps[0].rep_kind, RenderArtifactRepKind::Cartoon);
                 assert_eq!(snapshot.scene_bounds_min, [-1.0, -2.0, -3.0]);

@@ -1841,7 +1841,7 @@ pub(super) fn instance_test_device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
 #[cfg(test)]
 fn drawn_mesh_parts(
     state: &RenderState,
-) -> impl Iterator<Item = (&wgpu::Buffer, &wgpu::Buffer, u32)> {
+) -> impl Iterator<Item = (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, u32)> {
     use crate::representations::mesh::MeshDraw;
 
     state
@@ -1851,10 +1851,10 @@ fn drawn_mesh_parts(
         .filter(|key| key.1 == RepKind::Mesh)
         .flat_map(|key| state.scene.reps[key].rep.mesh_parts())
         .map(|part| {
-            let MeshDraw::Indirect { buffer, capacity } = part.draw else {
+            let MeshDraw::Indirect { buffer, range } = part.draw else {
                 panic!("mesh edges must use indirect draws");
             };
-            (part.vertices, buffer, capacity)
+            (part.vertices, part.indices, buffer, range.index_count)
         })
 }
 
@@ -1864,24 +1864,35 @@ fn capture_mesh_in_edge_order(state: &mut RenderState) -> Vec<u8> {
     use crate::representations::mesh::StdVertex;
 
     let (device, queue) = (&state.ctx.device, &state.ctx.queue);
-    for (vertices, indirect, capacity) in drawn_mesh_parts(state) {
+    for (vertices, indices, indirect, capacity) in drawn_mesh_parts(state) {
         let n = read_indirect_count(device, queue, indirect, capacity).unwrap();
         assert_eq!(n % 2, 0, "LineList requires complete edges");
         if n == 0 {
             continue;
         }
-        let mut edges = read_buffer_range::<[StdVertex; 2]>(
+        let mut edges = read_buffer_range::<[u32; 2]>(
             device,
             queue,
-            vertices,
+            indices,
             0,
             n as usize / 2,
             "mesh parity edges",
         )
         .unwrap();
-        // Sort whole directed edges by their bits, preserving both vertices and all attributes.
-        edges.sort_unstable_by(|a, b| bytemuck::bytes_of(a).cmp(bytemuck::bytes_of(b)));
-        queue.write_buffer(vertices, 0, bytemuck::cast_slice(&edges));
+        let data = read_buffer_range::<StdVertex>(
+            device,
+            queue,
+            vertices,
+            0,
+            n as usize / 2,
+            "mesh parity vertices",
+        )
+        .unwrap();
+        // Sort directed edges by endpoint attributes independently of GPU emission order.
+        edges.sort_unstable_by_key(|edge| {
+            edge.map(|i| bytemuck::cast::<_, [u8; 24]>(data[i as usize]))
+        });
+        queue.write_buffer(indices, 0, bytemuck::cast_slice(&edges));
     }
     crate::capture::capture_synced_rgba(state).unwrap()
 }
@@ -1910,11 +1921,11 @@ fn gpu_nearest_opaque_mesh_edge_wins_in_both_orders() {
         .with_test_camera(10.0, 4.0, false, (0.0, 20.0))
         .with_flat_lighting();
     capture_rgba(&mut state, 64, 64, &frame, &input).unwrap();
-    let (vertices, draw_args) = {
+    let (vertices, indices, draw_args) = {
         let mut parts = drawn_mesh_parts(&state);
-        let (vertices, indirect, _) = parts.next().unwrap();
+        let (vertices, indices, indirect, _) = parts.next().unwrap();
         assert!(parts.next().is_none());
-        (vertices.clone(), indirect.clone())
+        (vertices.clone(), indices.clone(), indirect.clone())
     };
     let edge = |z, owner| {
         [-2.0, 2.0].map(|x| StdVertex {
@@ -1931,7 +1942,11 @@ fn gpu_nearest_opaque_mesh_edge_wins_in_both_orders() {
             .ctx
             .queue
             .write_buffer(&vertices, 0, bytemuck::cast_slice(edges));
-        let args = [edges.len() as u32 * 2, 1, 0, 0];
+        state
+            .ctx
+            .queue
+            .write_buffer(&indices, 0, bytemuck::cast_slice(&[0_u32, 1, 2, 3]));
+        let args = [edges.len() as u32 * 2, 1, 0, 0, 0];
         state
             .ctx
             .queue

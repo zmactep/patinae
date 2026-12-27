@@ -157,10 +157,6 @@ impl CullableBuffers {
         self.instance_size
     }
 
-    pub(crate) fn instance_capacity(&self) -> u64 {
-        self.instance_capacity
-    }
-
     pub(crate) fn raw_count_buffer(&self) -> Option<&wgpu::Buffer> {
         self.raw_count_buffer.as_ref()
     }
@@ -171,10 +167,6 @@ impl CullableBuffers {
 
     pub(crate) fn shadow_indirect_buffer(&self) -> Option<&wgpu::Buffer> {
         self.shadow_indirect_buffer.as_ref()
-    }
-
-    pub(crate) fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.cull_bind_group.as_ref()
     }
 
     pub(crate) fn cull_params_buffer(&self) -> &wgpu::Buffer {

@@ -1,7 +1,7 @@
 struct ConvertParams {
     view_matrix: mat4x4<f32>,
     proj_matrix: mat4x4<f32>,
-    source_vertex_count: u32,
+    source_corner_count: u32,
     source_triangle_start: u32,
     source_triangle_count: u32,
     triangle_offset: u32,
@@ -84,9 +84,9 @@ fn build_visible_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let active_vertex_count = min(draw_args[0], params.source_vertex_count) / 3u * 3u;
+    let active_corner_count = min(draw_args[0], params.source_corner_count) / 3u * 3u;
     let source_triangle_index = params.source_triangle_start + triangle_index;
-    if source_triangle_index >= active_vertex_count / 3u {
+    if source_triangle_index >= active_corner_count / 3u {
         return;
     }
 

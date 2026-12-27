@@ -1,8 +1,9 @@
 // Marching cubes — atomic-counter emit.
 //
 // One thread per voxel block of (1×1×1) — i.e. each invocation classifies
-// one cube of 8 corners. Triangles are written directly to a vertex buffer
-// at slots reserved via `atomicAdd(vertex_count, n)`.
+// one cube of 8 corners. The counter reserves an index range for each
+// cube. Exact tiled builds use the same range for temporary corners before
+// deduplicating across cubes on the GPU.
 //
 // **Convention.** A corner is *inside* when the field value compares true
 // against `iso` per `params.invert_inside`:
@@ -24,7 +25,7 @@ struct McParams {
     voxel_size: f32,
     dims: vec3<u32>,
     iso: f32,
-    max_vertices: u32,
+    max_indices: u32,
     invert_inside: u32,
     emit_lines:    u32,
     _pad1: u32,
@@ -56,6 +57,8 @@ struct Counts {
 @group(0) @binding(4) var<storage, read_write> counts: Counts;
 @group(0) @binding(6) var<storage, read_write> overflow_mask: atomic<u32>;
 @group(0) @binding(5) var<storage, read_write> vertices: array<StdVertex>;
+
+@group(0) @binding(7) var<storage, read_write> indices: array<u32>;
 
 fn sample_scalar(i: i32, j: i32, k: i32) -> f32 {
     let dx = i32(params.dims.x);
@@ -152,7 +155,7 @@ fn count_half(gid: vec3<u32>) {
     let n = mc_tables[TRI_COUNT_OFFSET + mask] * select(3u, 6u, params.emit_lines == 1u);
     if (n > 0u) {
         let old = atomicAdd(&counts.half, n);
-        if (old <= params.max_vertices && old + n > params.max_vertices) {
+        if (old <= params.max_indices && old + n > params.max_indices) {
             atomicOr(&overflow_mask, 2u);
         }
     }
@@ -174,16 +177,16 @@ fn cs_prepare_retry() {
 fn cs_budgeted(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mask = atomicLoad(&overflow_mask);
     let stride = select(1u, select(2u, 4u, (mask & 2u) != 0u), (mask & 1u) != 0u);
-    emit_cube(gid, stride);
+    emit_cube(gid, stride, false);
 }
 
 @compute @workgroup_size(4,4,4)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     count_half(gid);
-    emit_cube(gid, 1u);
+    emit_cube(gid, 1u, false);
 }
 
-fn emit_cube(gid: vec3<u32>, stride: u32) {
+fn emit_cube(gid: vec3<u32>, stride: u32, exact: bool) {
     let lo = gid * stride;
     let end = params.dims - 1u;
     if (any(lo >= end)) { return; }
@@ -234,22 +237,22 @@ fn emit_cube(gid: vec3<u32>, stride: u32) {
     let n_per_tri = select(3u, 6u, params.emit_lines == 1u);
 
     // Reserve up-front. Reject the whole voxel if it would overflow
-    // `max_vertices` — partial writes would leave garbage. Roll the
+    // `max_indices` — partial writes would leave garbage. Roll the
     // reservation back so the indirect draw never exceeds the allocated
     // vertex buffer even when many cubes race near the cap.
     let needed = n_tri * n_per_tri;
     let base_idx = atomicAdd(&counts.emitted, needed);
-    if (base_idx + needed > params.max_vertices) {
+    if (base_idx + needed > params.max_indices) {
         atomicOr(&overflow_mask, 1u);
         atomicSub(&counts.emitted, needed);
         return;
     }
 
-    // Permutation `[0,1, 1,2, 2,0]` maps a LineList vertex slot in `[0..6)`
-    // to a triangle vertex slot in `[0..3)`. Adjacent pairs form line
-    // segments: (0→1), (1→2), (2→0).
-    var line_permute: array<u32, 6> = array<u32, 6>(0u, 1u, 1u, 2u, 2u, 0u);
-
+    // A non-provoking corner can share any earlier vertex on the same
+    // cube edge. Keep each provoking vertex distinct for its owner pair.
+    var edge_vertex: array<u32, 12>;
+    let lines = params.emit_lines == 1u;
+    var next_vertex = select(base_idx, base_idx / 2u, lines);
     for (var t: u32 = 0u; t < n_tri; t = t + 1u) {
         // Pick a stable primary/secondary owner pair for this triangle from
         // the owners at the crossed edge endpoints. The fragment shader uses
@@ -303,27 +306,29 @@ fn emit_cube(gid: vec3<u32>, stride: u32) {
             secondary_owner = primary_owner;
         }
 
-        for (var slot: u32 = 0u; slot < n_per_tri; slot = slot + 1u) {
-            // In TriangleList mode `slot` indexes the triangle vertex
-            // directly; in LineList mode we map through `line_permute` so
-            // adjacent pairs (0,1)/(2,3)/(4,5) form the triangle's edges.
-            var tri_slot: u32 = slot;
-            if (params.emit_lines == 1u) {
-                tri_slot = line_permute[slot];
-            }
-            // Both field modes classify interior corners into the same mask.
-            // Reverse triangle winding in either mode; LineList edges are
-            // direction-agnostic.
-            var local: u32 = tri_slot;
-            if (params.emit_lines == 0u) {
-                local = 2u - tri_slot;
-            }
+        for (var slot = 0u; slot < 3u; slot++) {
+            let local = select(2u - slot, slot, lines);
             let edge_id_signed = i32(mc_tables[TRI_TABLE_OFFSET + case_idx * 16u + t * 3u + local]);
             if (edge_id_signed < 0 || edge_id_signed >= 12) {
                 continue;
             }
             let edge_id = u32(edge_id_signed);
-            let v_idx = base_idx + t * n_per_tri + slot;
+            let corner = base_idx + t * n_per_tri;
+            let v_idx = next_vertex;
+            if lines {
+                // Three vertices, with both endpoints of all three edges.
+                indices[corner + 2u * slot] = v_idx;
+                indices[corner + (2u * slot + 5u) % 6u] = v_idx;
+            } else if !exact {
+                let previous = edge_vertex[edge_id];
+                if slot != 0u && previous != 0u {
+                    indices[corner + slot] = previous - 1u;
+                    continue;
+                }
+                indices[corner + slot] = v_idx;
+                edge_vertex[edge_id] = v_idx + 1u;
+            }
+            next_vertex++;
             let normal = edge_grad[edge_id];
             let p = edge_pos[edge_id];
             vertices[v_idx].px = p.x;
@@ -338,5 +343,5 @@ fn emit_cube(gid: vec3<u32>, stride: u32) {
 
 @compute @workgroup_size(4,4,4)
 fn cs_exact(@builtin(global_invocation_id) gid: vec3<u32>) {
-    emit_cube(gid, 1u);
+    emit_cube(gid, 1u, true);
 }

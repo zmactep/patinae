@@ -4,12 +4,16 @@
 use wgpu::util::DeviceExt;
 
 use super::{
-    build_compute_scratch, create_vertex_buffer, PackedSurface, PendingDispatch, SurfaceFields,
-    SurfacePart, SurfaceRep, TileGeometry, TileRange,
+    build_compute_scratch, geometry::PackedSurface, PendingDispatch, SurfaceBatch, SurfaceFields,
+    SurfacePart, SurfaceRep,
 };
+use crate::compute::surface_mc::{create_counter_buffer, create_vertex_buffer, COUNTER_BYTES};
 use crate::compute::triangle_expand::StorageWindow;
 use crate::compute::{read_words, readback_buffer};
-use crate::representations::{mesh::StdVertex, BuildCtx};
+use crate::representations::{
+    mesh::{IndexedDraw, StdVertex},
+    BuildCtx,
+};
 
 /// Budget in full flat tiles and the threshold for using slot emission.
 /// The actual number of indexed slots also accounts for shared scratch.
@@ -40,22 +44,23 @@ fn indexed_slot_count(limit: u32) -> usize {
     let corners = u64::from(limit);
     let budget = EXACT_SLOT_COUNT as u64 * corners * StdVertex::SIZE;
     let scratch = crate::compute::surface_index::TileStream::scratch_bytes(limit);
-    let slot = corners * (StdVertex::SIZE + 4);
+    let slot = corners * (StdVertex::SIZE + 4) + COUNTER_BYTES;
     ((budget - scratch) / slot).min(EXACT_SLOT_COUNT as u64) as usize
 }
 
 #[test]
 fn indexed_staging_fits_flat_budget_at_tile_limits() {
-    for limit in [64, 4095, 65_536, 2_097_153, super::MAX_VERTICES] {
+    for limit in [64, 4095, 65_536, 2_097_153, super::MAX_INDICES] {
         let slots = indexed_slot_count(limit);
         assert!(slots > 0);
         let mut bytes = crate::compute::surface_index::TileStream::scratch_bytes(limit);
-        bytes += slots as u64 * u64::from(limit) * (StdVertex::SIZE + 4);
+        bytes += slots as u64 * (u64::from(limit) * (StdVertex::SIZE + 4) + COUNTER_BYTES);
         assert!(bytes <= EXACT_SLOT_COUNT as u64 * u64::from(limit) * StdVertex::SIZE);
     }
 }
 
 struct IndexedSlot {
+    counter: wgpu::Buffer,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
 }
@@ -64,27 +69,22 @@ struct IndexedSlot {
 ///
 /// Every batch is recorded into an own command buffer and submitted, then its counts are read
 /// back. The final copies are submitted as well, so the exact buffers are complete before
-/// anything recorded into `ctx.encoder` runs. A logical overflow or a failed readback restores
-/// the part for the regular path and clears `part.slot_emission`.
+/// anything recorded into `ctx.encoder` runs. On overflow or failed readback the entire
+/// part remains pending for regular emission.
 ///
 /// # Panics
 ///
 /// Panics if the GPU reports more emitted vertices than the logical limit or a count that is
 /// not a whole number of triangles; both violate the marching-cubes contract.
 fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &SurfaceFields) {
-    let pending: Vec<(usize, PendingDispatch)> = part
-        .chunks
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(index, chunk)| chunk.pending.take().map(|p| (index, p)))
-        .collect();
-    let Some(limit) = pending.iter().map(|(_, p)| p.mc_params.max_vertices).max() else {
+    let Some(limit) = part.pending.iter().map(|p| p.mc_params.max_indices).max() else {
         return;
     };
     let (device, queue) = (ctx.device, ctx.queue);
     let mc = &ctx.pipelines.surface_mc_compute;
-    let slots: Vec<_> = (0..indexed_slot_count(limit).min(pending.len()))
+    let slots: Vec<_> = (0..indexed_slot_count(limit).min(part.pending.len()))
         .map(|_| IndexedSlot {
+            counter: create_counter_buffer(device),
             vertices: create_vertex_buffer(device, limit),
             indices: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("patinae.surface.index_slot"),
@@ -105,22 +105,21 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
     let staging = readback_buffer(device, "patinae.surface.exact.counts", 2 * slots.len() + 1);
     let mask_offset = slots.len() as u64 * 8;
     let mut encoder = device.create_command_encoder(&Default::default());
-    let mut restored = false;
-    for batch in pending.chunks(slots.len()) {
+    for batch in part.pending.chunks(slots.len()) {
         {
             let mut sub = BuildCtx {
                 encoder: &mut encoder,
                 ..*ctx
             };
-            for (slot, (index, prep)) in batch.iter().enumerate() {
-                let draw = &part.chunks[*index].draw;
-                mc.reset_counter(queue, &draw.counter_buf);
-                sub.encoder.clear_buffer(&draw.counter_buf, 8, Some(4));
+            for (slot, prep) in batch.iter().enumerate() {
+                let counter = &slots[slot].counter;
+                sub.encoder.clear_buffer(counter, 0, None);
                 let scratch = build_compute_scratch(
                     device,
                     prep,
                     &stream.flat,
-                    &draw.counter_buf,
+                    &slots[slot].indices,
+                    counter,
                     fields,
                     &overflow,
                     &ctx.pipelines.surface_density_compute,
@@ -143,26 +142,14 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
                     device,
                     sub.encoder,
                     &stream,
-                    &draw.counter_buf,
+                    counter,
                     &slots[slot].vertices,
                     &slots[slot].indices,
                 );
-                sub.encoder.copy_buffer_to_buffer(
-                    &draw.counter_buf,
-                    8,
-                    &staging,
-                    (slot as u64) * 8 + 4,
-                    4,
-                );
                 sub.encoder
-                    .copy_buffer_to_buffer(&draw.counter_buf, 0, &draw.indirect_buf, 0, 4);
-                sub.encoder.copy_buffer_to_buffer(
-                    &draw.counter_buf,
-                    0,
-                    &staging,
-                    slot as u64 * 8,
-                    4,
-                );
+                    .copy_buffer_to_buffer(counter, 8, &staging, (slot as u64) * 8 + 4, 4);
+                sub.encoder
+                    .copy_buffer_to_buffer(counter, 0, &staging, slot as u64 * 8, 4);
             }
         }
         encoder.copy_buffer_to_buffer(&overflow, 0, &staging, mask_offset, 4);
@@ -172,35 +159,20 @@ fn emit_part_in_slots(part: &mut SurfacePart, ctx: &mut BuildCtx<'_>, fields: &S
         );
         queue.submit([finished.finish()]);
         let Some(counts) = read_words(device, &staging) else {
-            restored = true;
-            break;
+            part.batches.clear();
+            return;
         };
         if counts[slots.len() * 2] & 1 != 0 {
-            restored = true;
-            break;
+            part.batches.clear();
+            return;
         }
         // The readback already provides both exact sizes. Copy each slot once into
         // its final batch and retire it before the next group is emitted.
         let sizes = counts[..batch.len() * 2].as_chunks::<2>().0;
-        pack_tiles(part, ctx, &mut encoder, batch, sizes, &slots);
+        pack_tiles(&mut part.batches, ctx, &mut encoder, batch, sizes, &slots);
     }
     queue.submit([encoder.finish()]);
-    // Submitted copies keep their sources alive; release the slots before any reallocation.
-    drop(slots);
-    drop(stream);
-    if restored {
-        // Logical overflow keeps the semantics of the regular path: logical buffers and the
-        // shared coarser retry of the whole part.
-        part.batches.clear();
-        for (index, prep) in pending {
-            let chunk = &mut part.chunks[index];
-            chunk.draw.geometry =
-                TileGeometry::Flat(create_vertex_buffer(device, prep.mc_params.max_vertices));
-            chunk.draw.max_vertices = prep.mc_params.max_vertices;
-            chunk.pending = Some(prep);
-        }
-        part.slot_emission = false;
-    }
+    part.pending.clear();
 }
 
 impl SurfaceRep {
@@ -212,7 +184,7 @@ impl SurfaceRep {
             || !self
                 .parts
                 .iter()
-                .any(|part| part.slot_emission && part.chunks.iter().any(|c| c.pending.is_some()))
+                .any(|part| part.slot_emission && !part.pending.is_empty())
         {
             return false;
         }
@@ -220,8 +192,7 @@ impl SurfaceRep {
             .parts
             .iter()
             .filter(|part| part.slot_emission)
-            .flat_map(|part| &part.chunks)
-            .filter_map(|chunk| chunk.pending.as_ref())
+            .flat_map(|part| &part.pending)
             .fold(([0u32; 3], false), |(dims, ses), tile| {
                 (
                     SurfaceFields::extend_dims(dims, tile.dims),
@@ -232,11 +203,7 @@ impl SurfaceRep {
         for part in self.parts.iter_mut().filter(|part| part.slot_emission) {
             emit_part_in_slots(part, ctx, &fields);
         }
-        let regular_pending = self
-            .parts
-            .iter()
-            .flat_map(|p| &p.chunks)
-            .any(|c| c.pending.is_some());
+        let regular_pending = self.parts.iter().any(|part| !part.pending.is_empty());
         if regular_pending {
             return false;
         }
@@ -269,18 +236,17 @@ fn slot_emission_requires_enabled_triangles_large_objects_and_many_tiles() {
     ));
 }
 
-/// Pack each tile once, splitting draws only at device limits. Empty tiles
-/// keep their zero-capacity placeholder and do not claim a draw.
+/// Pack nonempty tiles once, splitting draws only at device limits.
 fn pack_tiles(
-    part: &mut SurfacePart,
+    batches: &mut Vec<SurfaceBatch>,
     ctx: &BuildCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
-    batch: &[(usize, PendingDispatch)],
+    batch: &[PendingDispatch],
     sizes: &[[u32; 2]],
     slots: &[IndexedSlot],
 ) {
-    for ((_, prep), &[corners, unique]) in batch.iter().zip(sizes) {
-        assert!(corners <= prep.mc_params.max_vertices && corners.is_multiple_of(3));
+    for (prep, &[corners, unique]) in batch.iter().zip(sizes) {
+        assert!(corners <= prep.mc_params.max_indices && corners.is_multiple_of(3));
         assert!(unique <= corners && (unique == 0) == (corners == 0));
     }
     let device = ctx.device;
@@ -291,6 +257,7 @@ fn pack_tiles(
         let end = start + layout.tiles;
         if layout.corners > 0 {
             let packed = PackedSurface::new(device, layout.vertices, layout.corners);
+            let mut tiles = Vec::with_capacity(layout.tiles);
             let mut vertex = 0;
             let mut index = 0;
             for slot in start..end {
@@ -298,11 +265,12 @@ fn pack_tiles(
                 if corners == 0 {
                     continue;
                 }
-                let range = TileRange {
-                    vertex,
-                    vertices,
-                    index,
-                    batch: part.batches.len(),
+                let range = IndexedDraw {
+                    first_vertex: vertex,
+                    vertex_count: vertices,
+                    first_index: index,
+                    index_count: corners,
+                    base_vertex: 0,
                 };
                 ctx.pipelines.surface_index_compute.rebase_tile(
                     device,
@@ -311,14 +279,15 @@ fn pack_tiles(
                     vertex,
                     corners,
                 );
-                slots[slot].copy_into(encoder, &packed, range, corners);
-                let draw = &mut part.chunks[batch[slot].0].draw;
-                draw.geometry = TileGeometry::Batch(range);
-                draw.max_vertices = corners;
+                slots[slot].copy_into(encoder, &packed, range);
+                tiles.push(range);
                 vertex += vertices;
                 index += corners;
             }
-            part.batches.push(packed);
+            batches.push(SurfaceBatch {
+                mesh: packed,
+                tiles,
+            });
         }
         start = end;
     }
@@ -329,22 +298,21 @@ impl IndexedSlot {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         packed: &PackedSurface,
-        range: TileRange,
-        corners: u32,
+        range: IndexedDraw,
     ) {
         encoder.copy_buffer_to_buffer(
             &self.indices,
             0,
             &packed.indices,
-            u64::from(range.index) * 4,
-            u64::from(corners) * 4,
+            u64::from(range.first_index) * 4,
+            u64::from(range.index_count) * 4,
         );
         encoder.copy_buffer_to_buffer(
             &self.vertices,
             0,
             &packed.vertices,
-            u64::from(range.vertex) * StdVertex::SIZE,
-            u64::from(range.vertices) * StdVertex::SIZE,
+            u64::from(range.first_vertex) * StdVertex::SIZE,
+            u64::from(range.vertex_count) * StdVertex::SIZE,
         );
     }
 }

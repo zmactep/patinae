@@ -9,7 +9,7 @@
 //! - `SurfaceMode::Mesh` → `RepKind::Mesh`. Wireframe of the same
 //!   isosurface. Reads `settings.mesh.*` (own quality / solvent /
 //!   transparency). MC kernel runs with `emit_lines = 1`, output =
-//!   LineList (6 vertices per triangle, edge permutation
+//!   LineList (6 indices per triangle, edge permutation
 //!   `[0,1, 1,2, 2,0]`).
 //!
 //! Both modes share the entire compute machinery (density / SDF / morph
@@ -21,7 +21,7 @@
 //! sets `needs_dispatch = true`. `dispatch_compute_build()` records the
 //! producer chain (SAS density OR vdW SDF + SES morph) followed by the
 //! marching-cubes pass into the shared encoder, then copies the atomic
-//! vertex counter into byte 0 of the indirect args.
+//! index counter into byte 0 of the indirect args.
 //!
 //! Picking semantics: `atom_id = owner` — the atom whose
 //! vdW sphere is nearest to the voxel that emitted the triangle/line.
@@ -33,7 +33,7 @@ mod geometry;
 pub mod mc_tables;
 mod tiled_build;
 use crate::representations::mesh::{MeshParts, MeshTopology, StdVertex};
-use geometry::{PackedSurface, TileGeometry, TileRange};
+use geometry::{RegularDraw, SurfaceBatch};
 
 use bytemuck::Pod;
 use patinae_settings::{ResolvedSettings, SurfaceMode as SettingSurfaceMode};
@@ -42,9 +42,7 @@ use wgpu::util::DeviceExt;
 use crate::compute::surface_density::{
     DensityParams, SurfaceAccelParams, SurfaceDensityCompute, SurfaceDensityInputs,
 };
-use crate::compute::surface_mc::{
-    create_counter_buffer, create_vertex_buffer, McParams, SurfaceMcInputs,
-};
+use crate::compute::surface_mc::{create_counter_buffer, McParams, SurfaceMcInputs};
 use crate::compute::surface_ses_morph::{
     stencil_radius_voxels, MorphParams, SurfaceSesMorphCompute, SurfaceSesMorphInputs,
 };
@@ -57,7 +55,7 @@ use crate::pipelines::surface::{SurfaceParams, SurfaceParamsLayout};
 use crate::render_input::{RenderObjectInput, SceneLod};
 use crate::representations::surface::constants::{SAS_ALPHA, SAS_ISO};
 use crate::representations::{BuildCtx, Representation};
-use patinae_mol::{Atom, AtomIndex, DirtyFlags, RepMask};
+use patinae_mol::{Atom, AtomIndex, DirtyFlags, ObjectMolecule, RepMask};
 
 /// Mode flag for `SurfaceRep` — selects between solid triangulated
 /// surface and wireframe mesh. Mirrors `CartoonMode` (Cartoon/Ribbon).
@@ -66,7 +64,7 @@ pub enum SurfaceMode {
     /// Solid isosurface — TriangleList rendering. Reads
     /// `settings.surface.*`.
     Surface,
-    /// Wireframe isomesh — LineList rendering, 6 verts per MC triangle.
+    /// Wireframe isomesh — LineList rendering, 6 indices per MC triangle.
     /// Reads `settings.mesh.*` (own quality / transparency / solvent).
     Mesh,
 }
@@ -85,6 +83,13 @@ impl SurfaceMode {
         }
     }
 
+    fn vertex_capacity(self, corners: u32) -> u32 {
+        match self {
+            Self::Surface => corners,
+            Self::Mesh => corners / 2,
+        }
+    }
+
     fn emit_lines(self) -> u32 {
         u32::from(self.topology() == MeshTopology::Lines)
     }
@@ -98,7 +103,7 @@ const MAX_DIM: u32 = 192;
 const MAX_SURFACE_VOXELS: u64 = 1_500_000;
 const MAX_ACCEL_CELLS: u64 = 4_000_000;
 const SURFACE_ACCEL_SUPPORT_FACTOR: f32 = 1.5;
-const MAX_VERTICES: u32 = 4_000_000;
+const MAX_INDICES: u32 = 4_000_000;
 const SURFACE_TILE_TRIGGER_VOXEL_SIZE: f32 = 3.0;
 const SURFACE_TILE_CORE_SPAN: f32 = 180.0;
 
@@ -131,23 +136,13 @@ pub struct SurfaceRep {
     exact_enabled: bool,
 }
 
+#[derive(Default)]
 struct SurfacePart {
-    batches: Vec<PackedSurface>,
-    chunks: Vec<SurfaceDrawChunk>,
-    /// Tiles of this part are emitted by `try_build_in_slots` into exact-size buffers.
+    pending: Vec<PendingDispatch>,
+    draws: Vec<RegularDraw>,
+    batches: Vec<SurfaceBatch>,
+    /// Eligible for exact-size emission during scene sync.
     slot_emission: bool,
-}
-
-struct SurfaceDrawChunk {
-    draw: DrawResources,
-    pending: Option<PendingDispatch>,
-}
-
-struct DrawResources {
-    geometry: TileGeometry,
-    counter_buf: wgpu::Buffer,
-    indirect_buf: wgpu::Buffer,
-    max_vertices: u32,
 }
 
 struct SurfaceComputeScratch {
@@ -193,9 +188,7 @@ struct BuildSignature {
 impl SurfaceRep {
     fn record_geometry<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         for part in &self.parts {
-            for chunk in &part.chunks {
-                chunk.record(&part.batches, pass);
-            }
+            part.record(pass);
         }
     }
 
@@ -237,19 +230,10 @@ impl SurfaceRep {
 
     /// The Hi-Z pass is worthwhile for fully tiled surfaces of at least a million triangles.
     pub(crate) fn is_large_occluder(&self) -> bool {
-        let mut corners = 0u64;
-        for part in &self.parts {
-            if !part.slot_emission {
-                return false;
-            }
-            for chunk in &part.chunks {
-                if chunk.pending.is_some() {
-                    return false;
-                }
-                corners += u64::from(chunk.draw.max_vertices);
-            }
-        }
-        corners >= 3_000_000
+        self.parts
+            .iter()
+            .all(|part| part.slot_emission && part.pending.is_empty())
+            && self.indexed_triangle_count() >= 1_000_000
     }
 
     pub fn ensure_render_bind_group(
@@ -949,8 +933,9 @@ fn build_producer_inputs(
 fn make_indirect_buf(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("patinae.surface.indirect"),
-        contents: bytemuck::cast_slice(&[0_u32, 1, 0, 0]),
+        contents: bytemuck::cast_slice(&[0_u32, 1, 0, 0, 0]),
         usage: wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC,
     })
@@ -975,10 +960,6 @@ fn surface_settings_hash(
     h.write_u32(rep_mode as u32);
     h.write_u8(budget_coarsened as u8);
     h.finish()
-}
-
-fn has_surface_draw_chunks(parts: &[SurfacePart]) -> bool {
-    parts.iter().any(|part| !part.chunks.is_empty())
 }
 
 fn surface_geometry_invalidating_dirty() -> DirtyFlags {
@@ -1020,10 +1001,6 @@ fn surface_parts_hash(parts: &[Vec<SurfaceBuildPrep>]) -> u64 {
     h.finish()
 }
 
-struct DrawAllocArgs {
-    max_vertices: u32,
-}
-
 fn create_retry_dispatch_args(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patinae.surface.retry_args"),
@@ -1033,31 +1010,129 @@ fn create_retry_dispatch_args(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
-fn allocate_draw_resources(device: &wgpu::Device, args: DrawAllocArgs) -> DrawResources {
-    let max_vertices = args.max_vertices;
-    // A zero logical size is the placeholder of exact slot emission; keep a valid 1-vertex buffer.
-    let vertex_buf = create_vertex_buffer(device, max_vertices.max(1));
-    let counter_buf = create_counter_buffer(device);
-    let indirect_buf = make_indirect_buf(device);
+fn max_indices_for_tile(
+    mode: SurfaceMode,
+    prep: &SurfaceBuildPrep,
+    ses: Option<&ObjectMolecule>,
+    probe: f32,
+) -> u32 {
+    let tile = make_surface_tile_geom(
+        prep.bbox_min,
+        prep.dims,
+        prep.voxel_size,
+        prep.emit_core_min,
+        prep.emit_core_max,
+    );
+    tile_corner_capacity(mode, tile, &prep.atoms, ses, probe, prep.max_radius)
+}
 
-    DrawResources {
-        geometry: TileGeometry::Flat(vertex_buf),
-        counter_buf,
-        indirect_buf,
-        max_vertices,
+/// An SES sample can be inside only within an atom's vdW radius plus the
+/// probe (the morph includes the center). Bound those samples by one Z span
+/// per XY column. This only sizes buffers, with no field readback or change
+/// to the GPU classification. Restrict the work to small, untiled grids.
+fn ses_corner_bound(
+    tile: SurfaceTileGeom,
+    atoms: &[SurfaceAccelAtom],
+    molecule: &ObjectMolecule,
+    probe: f32,
+    max_radius: f32,
+) -> u64 {
+    let reach = max_radius + probe;
+    let [nx, ny, nz] = tile.dims;
+    let step = tile.voxel_size;
+    // Round outwards, including the error of constructing world positions
+    // and computing distances in f32 on the device.
+    let scale = tile
+        .bbox_min
+        .into_iter()
+        .map(f32::abs)
+        .fold(reach, f32::max)
+        + MAX_DIM as f32 * step;
+    let margin = probe + 32.0 * f32::EPSILON * scale + 1e-4;
+    let radius = (max_radius + margin) / step;
+    if tile.emit_core_min != [0; 3]
+        || tile.emit_core_max != tile.dims.map(|n| n - 1)
+        || !radius.is_finite()
+        || atoms.len() as f32 * (2.0 * radius + 1.0).powi(2) > (nx * ny * nz) as f32
+    {
+        return u64::MAX;
+    }
+    let mut spans = vec![(nz, 0); (nx * ny) as usize];
+    for atom in atoms {
+        let Some(source) = molecule.get_atom(AtomIndex(atom.local_id)) else {
+            return u64::MAX;
+        };
+        let radius = (source.effective_vdw() + margin) / step;
+        let [x, y, z] = std::array::from_fn(|i| (atom.pos[i] - tile.bbox_min[i]) / step);
+        let range = |center: f32, n: u32| {
+            (center - radius).ceil() as u32..=((center + radius).floor() as u32).min(n - 1)
+        };
+        for i in range(x, nx) {
+            let r2 = radius * radius - (i as f32 - x).powi(2);
+            for j in range(y, ny) {
+                let dz2 = r2 - (j as f32 - y).powi(2);
+                if dz2 < 0.0 {
+                    continue;
+                }
+                let dz = dz2.sqrt();
+                let lo = (z - dz).ceil() as u32;
+                let hi = ((z + dz).floor() as u32).min(nz - 1);
+                if lo <= hi {
+                    let span = &mut spans[(i * ny + j) as usize];
+                    span.0 = span.0.min(lo);
+                    span.1 = span.1.max(hi);
+                }
+            }
+        }
+    }
+    let mut triangles = 0u64;
+    let width = ny as usize;
+    for (left, right) in spans
+        .chunks_exact(width)
+        .zip(spans[width..].chunks_exact(width))
+    {
+        for (a, b) in left.windows(2).zip(right.windows(2)) {
+            let cell = [a[0], a[1], b[0], b[1]];
+            let lo = cell.into_iter().map(|s| s.0).min().unwrap();
+            let hi = cell.into_iter().map(|s| s.1).max().unwrap();
+            if lo > hi {
+                continue;
+            }
+            // Five triangles per interior cube. At each end only one
+            // face can be inside, with at most one triangle per inside corner.
+            triangles += u64::from(hi - lo) * 5;
+            for (start, end) in cell {
+                triangles += u64::from(start == lo) + u64::from(end == hi);
+            }
+        }
+    }
+    triangles * 3
+}
+
+#[test]
+fn ses_column_ends_bound_all_single_face_cases() {
+    for (mask, &triangles) in mc_tables::TRI_COUNT.iter().enumerate() {
+        assert!(triangles <= 5);
+        if mask & 0x0f == 0 || mask & 0xf0 == 0 {
+            assert!(u32::from(triangles) <= mask.count_ones());
+        }
     }
 }
 
-fn max_vertices_for_tile(mode: SurfaceMode, prep: &SurfaceBuildPrep) -> u32 {
-    max_vertices_for_tile_geom(mode, prep.dims, prep.emit_core_min, prep.emit_core_max)
-}
-
-fn max_vertices_for_tile_geom(
+fn tile_corner_capacity(
     mode: SurfaceMode,
-    dims: [u32; 3],
-    emit_core_min: [u32; 3],
-    emit_core_max: [u32; 3],
+    tile: SurfaceTileGeom,
+    atoms: &[SurfaceAccelAtom],
+    ses: Option<&ObjectMolecule>,
+    probe: f32,
+    max_radius: f32,
 ) -> u32 {
+    let SurfaceTileGeom {
+        dims,
+        emit_core_min,
+        emit_core_max,
+        ..
+    } = tile;
     let per_cube = match mode {
         SurfaceMode::Surface => 6u64,
         SurfaceMode::Mesh => 12u64,
@@ -1071,10 +1146,19 @@ fn max_vertices_for_tile_geom(
         .into_iter()
         .map(|n| u64::from((n - 1).div_ceil(4)))
         .product();
-    let worst_coarse_vertices = coarse_cubes * (if mode == SurfaceMode::Mesh { 30 } else { 15 });
+    let worst_coarse_indices = coarse_cubes * (if mode == SurfaceMode::Mesh { 30 } else { 15 });
+    // On large grids the hard cap already limits the draw. Walking every
+    // atom's footprint there can cost more than the rest of tile planning.
+    let bound = match (mode, ses) {
+        (SurfaceMode::Surface, Some(molecule)) if cubes * per_cube < u64::from(MAX_INDICES) => {
+            ses_corner_bound(tile, atoms, molecule, probe, max_radius)
+        }
+        _ => u64::MAX,
+    };
     (cubes * per_cube)
-        .max(worst_coarse_vertices)
-        .clamp(64, u64::from(MAX_VERTICES)) as u32
+        .min(bound)
+        .max(worst_coarse_indices)
+        .clamp(64, u64::from(MAX_INDICES)) as u32
 }
 
 /// Consecutive producer/MC passes in the same encoder reuse these textures.
@@ -1119,6 +1203,7 @@ fn build_compute_scratch(
     device: &wgpu::Device,
     pending: &PendingDispatch,
     vertices: &wgpu::Buffer,
+    indices: &wgpu::Buffer,
     counter: &wgpu::Buffer,
     fields: &SurfaceFields,
     overflow: &wgpu::Buffer,
@@ -1144,6 +1229,7 @@ fn build_compute_scratch(
         &fields.field,
         &fields.owner,
         vertices,
+        indices,
         counter,
         overflow,
     );
@@ -1176,18 +1262,18 @@ fn build_compute_scratch(
 impl Representation for SurfaceRep {
     fn mesh_parts(&self) -> MeshParts<'_> {
         let topology = self.mode.topology();
-        Box::new(self.parts.iter().flat_map(move |part| {
-            part.chunks
+        Box::new(
+            self.parts
                 .iter()
-                .map(move |chunk| chunk.buffers(&part.batches, topology))
-        }))
+                .flat_map(move |part| part.mesh_parts(topology)),
+        )
     }
 
     fn indexed_triangle_count(&self) -> u64 {
         self.parts
             .iter()
             .flat_map(|part| &part.batches)
-            .map(PackedSurface::triangle_count)
+            .map(|batch| u64::from(batch.mesh.index_count / 3))
             .sum()
     }
 
@@ -1205,21 +1291,15 @@ impl Representation for SurfaceRep {
     ) {
         let s = input.object_settings.as_ref().unwrap_or(settings);
         // Mode dispatch — Surface reads s.surface.*, Mesh reads s.mesh.*.
-        let (transparency, quality, solvent_accessible, solvent_radius) = match self.mode {
+        let (quality, solvent_accessible, solvent_radius) = match self.mode {
             SurfaceMode::Surface => (
-                s.surface.transparency,
                 s.surface.quality,
                 s.surface.solvent,
                 s.surface.solvent_radius,
             ),
-            SurfaceMode::Mesh => (
-                s.mesh.transparency,
-                s.mesh.quality,
-                s.mesh.solvent,
-                s.mesh.solvent_radius,
-            ),
+            SurfaceMode::Mesh => (s.mesh.quality, s.mesh.solvent, s.mesh.solvent_radius),
         };
-        let transparency = transparency.clamp(0.0, 1.0);
+        let transparency = super::representation_transparency(self.kind(), s).clamp(0.0, 1.0);
         let alpha_mul = 1.0 - transparency;
         let (color_smoothing, color_smoothing_threshold) = match self.mode {
             SurfaceMode::Surface => (
@@ -1264,7 +1344,7 @@ impl Representation for SurfaceRep {
         );
         let reuse_geometry = can_reuse_surface_geometry(
             dirty,
-            has_surface_draw_chunks(&self.parts),
+            !self.parts.is_empty(),
             self.last_build,
             settings_hash,
         );
@@ -1327,17 +1407,10 @@ impl Representation for SurfaceRep {
         }
         self.last_build = Some(sig);
 
-        for (part_index, tiles) in part_preps.iter().enumerate() {
-            if part_index >= self.parts.len() {
-                self.parts.push(SurfacePart {
-                    batches: Vec::new(),
-                    chunks: Vec::new(),
-                    slot_emission: false,
-                });
-            }
-
-            let part = &mut self.parts[part_index];
-            part.batches.clear();
+        self.parts
+            .resize_with(part_preps.len(), SurfacePart::default);
+        for (part, tiles) in self.parts.iter_mut().zip(&part_preps) {
+            part.pending.clear();
             // Decided once per build; allocation here and emission later read the same flag.
             let slot_emission = tiled_build::uses_slot_emission(
                 self.exact_enabled,
@@ -1345,7 +1418,6 @@ impl Representation for SurfaceRep {
                 input.molecule.atom_count(),
                 tiles.len(),
             );
-            part.slot_emission = slot_emission;
             let build_accel = |prep: &SurfaceBuildPrep| build_surface_accel(prep, probe_radius);
             #[cfg(not(target_arch = "wasm32"))]
             let accels: Vec<_> = if slot_emission {
@@ -1356,21 +1428,13 @@ impl Representation for SurfaceRep {
             };
             #[cfg(target_arch = "wasm32")]
             let accels: Vec<_> = tiles.iter().map(build_accel).collect();
-            for (tile_index, (prep, accel)) in tiles.iter().zip(accels).enumerate() {
-                let max_vertices = max_vertices_for_tile(self.mode, prep);
-                // Physical size decides: exact buffers are smaller than the logical limit.
-                let need_realloc = slot_emission
-                    || part
-                        .chunks
-                        .get(tile_index)
-                        .and_then(|chunk| chunk.draw.geometry.flat())
-                        .is_none_or(|buffer| {
-                            buffer.size() < u64::from(max_vertices) * StdVertex::SIZE
-                        });
-                let alloc = DrawAllocArgs {
-                    max_vertices: if slot_emission { 0 } else { max_vertices },
-                };
-
+            for (prep, accel) in tiles.iter().zip(accels) {
+                let max_indices = max_indices_for_tile(
+                    self.mode,
+                    prep,
+                    is_ses.then_some(input.molecule),
+                    probe_radius,
+                );
                 let dims = prep.dims;
                 let bbox_min = prep.bbox_min;
                 let voxel_size = prep.voxel_size;
@@ -1385,7 +1449,7 @@ impl Representation for SurfaceRep {
                     voxel_size,
                     dims,
                     iso,
-                    max_vertices,
+                    max_indices,
                     invert_inside,
                     emit_lines: self.mode.emit_lines(),
                     _pad1: 0,
@@ -1405,25 +1469,16 @@ impl Representation for SurfaceRep {
                     accel,
                 };
 
-                if tile_index >= part.chunks.len() {
-                    let draw = allocate_draw_resources(device, alloc);
-                    part.chunks.push(SurfaceDrawChunk {
-                        draw,
-                        pending: Some(pending),
-                    });
-                } else if need_realloc {
-                    let draw = allocate_draw_resources(device, alloc);
-                    part.chunks[tile_index] = SurfaceDrawChunk {
-                        draw,
-                        pending: Some(pending),
-                    };
-                } else {
-                    part.chunks[tile_index].pending = Some(pending);
-                }
+                part.pending.push(pending);
             }
-            part.chunks.truncate(tiles.len());
+            if slot_emission {
+                part.slot_emission = true;
+                part.draws.clear();
+                part.batches.clear();
+            } else {
+                part.prepare_regular(device, self.mode);
+            }
         }
-        self.parts.truncate(part_preps.len());
         self.needs_dispatch = true;
     }
 
@@ -1440,12 +1495,12 @@ impl Representation for SurfaceRep {
         usage.add(buffer_usage(&self.render_params_buffer));
         for part in &self.parts {
             for batch in &part.batches {
-                batch.account(&mut usage);
+                batch.mesh.account(&mut usage);
             }
-            for chunk in &part.chunks {
-                chunk.draw.geometry.account(&mut usage);
-                usage.add(buffer_usage(&chunk.draw.counter_buf));
-                usage.add(buffer_usage(&chunk.draw.indirect_buf));
+            for draw in &part.draws {
+                draw.mesh.account(&mut usage);
+                usage.add(buffer_usage(&draw.counter_buf));
+                usage.add(buffer_usage(&draw.indirect_buf));
             }
         }
         usage
@@ -1485,11 +1540,7 @@ impl Representation for SurfaceRep {
         let ses_morph_compute = &ctx.pipelines.surface_ses_morph_compute;
         let mc_compute = &ctx.pipelines.surface_mc_compute;
 
-        let mut pending = self
-            .parts
-            .iter()
-            .flat_map(|p| &p.chunks)
-            .filter_map(|c| c.pending.as_ref());
+        let mut pending = self.parts.iter().flat_map(|p| &p.pending);
         let Some(first) = pending.next() else {
             self.needs_dispatch = false;
             return false;
@@ -1502,33 +1553,22 @@ impl Representation for SurfaceRep {
         });
         let fields = SurfaceFields::new(ctx.device, dims, ses);
         for part in &mut self.parts {
-            if part.slot_emission && part.chunks.iter().any(|chunk| chunk.pending.is_some()) {
-                // The exact step did not run for this build: regular path at the logical reserve.
-                for chunk in &mut part.chunks {
-                    if let Some(pending) = &chunk.pending {
-                        chunk.draw.geometry = TileGeometry::Flat(create_vertex_buffer(
-                            ctx.device,
-                            pending.mc_params.max_vertices,
-                        ));
-                        chunk.draw.max_vertices = pending.mc_params.max_vertices;
-                    }
-                }
-                part.slot_emission = false;
+            if part.pending.is_empty() {
+                continue;
+            }
+            if part.slot_emission {
+                part.prepare_regular(ctx.device, self.mode);
             }
             let overflow = make_storage_buffer(ctx.device, "patinae.surface.overflow", &[0u32]);
             let mut deferred = Vec::new();
-            for chunk in &mut part.chunks {
-                let Some(pending) = chunk.pending.take() else {
-                    continue;
-                };
-                let draw = &chunk.draw;
+            for (pending, draw) in part.pending.drain(..).zip(&part.draws) {
                 mc_compute.reset_counter(ctx.queue, &draw.counter_buf);
+                let mesh = &draw.mesh;
                 let scratch = build_compute_scratch(
                     ctx.device,
                     &pending,
-                    draw.geometry
-                        .flat()
-                        .expect("regular marching cubes writes flat vertices"),
+                    &mesh.vertices,
+                    &mesh.indices,
                     &draw.counter_buf,
                     &fields,
                     &overflow,
@@ -1605,6 +1645,7 @@ pub(crate) fn budget_estimates(
         .collect();
     let mut estimates = Vec::with_capacity(2);
     estimates.push(surface_estimate(
+        input.molecule,
         &atom_sets,
         s,
         mode,
@@ -1614,6 +1655,7 @@ pub(crate) fn budget_estimates(
     let coarsened = coarsened_voxel_size(requested);
     if coarsened > requested * 1.001 {
         estimates.push(surface_estimate(
+            input.molecule,
             &atom_sets,
             s,
             mode,
@@ -1625,6 +1667,7 @@ pub(crate) fn budget_estimates(
 }
 
 fn surface_estimate(
+    molecule: &ObjectMolecule,
     atom_sets: &[SurfaceAtomSet],
     settings: &ResolvedSettings,
     mode: SurfaceMode,
@@ -1647,14 +1690,16 @@ fn surface_estimate(
             probe_radius,
             requested_voxel_size,
             |tile, atoms| {
-                let vertex_bytes = u64::from(max_vertices_for_tile_geom(
+                let corners = tile_corner_capacity(
                     mode,
-                    tile.dims,
-                    tile.emit_core_min,
-                    tile.emit_core_max,
-                ))
-                .saturating_mul(StdVertex::SIZE);
-                let chunk_bytes = vertex_bytes.saturating_add(20).saturating_add(16);
+                    tile,
+                    &atoms,
+                    (!settings.surface.solvent).then_some(molecule),
+                    probe_radius,
+                    atom_set.max_radius,
+                );
+                let vertex_bytes = u64::from(mode.vertex_capacity(corners)) * StdVertex::SIZE;
+                let chunk_bytes = vertex_bytes + u64::from(corners) * 4 + 20 + 20;
                 capacity_bytes = capacity_bytes.saturating_add(chunk_bytes);
                 field_dims = SurfaceFields::extend_dims(field_dims, tile.dims);
                 let extent = tile.dims.map(|n| (n - 1) as f32 * tile.voxel_size);
@@ -2046,13 +2091,13 @@ mod tests {
                 );
                 let mut encoder = device.create_command_encoder(&Default::default());
                 if let Some(inputs) = density_inputs {
-                    density.dispatch(&mut encoder, &scene, 0, &inputs);
+                    density.record(&mut encoder, &scene, 0, &inputs, None);
                 }
                 if let Some(inputs) = sdf_inputs {
-                    sdf_compute.dispatch(&mut encoder, &scene, 0, &inputs);
+                    sdf_compute.record(&mut encoder, &scene, 0, &inputs, None);
                 }
                 if let Some(inputs) = morph_inputs {
-                    morph.dispatch(&mut encoder, &inputs);
+                    morph.record(&mut encoder, &inputs, None);
                 }
                 queue.submit([encoder.finish()]);
                 if dispatch_dims != dims {
@@ -2156,8 +2201,9 @@ mod tests {
                         }
                     }
                 }
-                let max_vertices = dims.iter().product::<u32>() * 15;
-                let vertices = create_vertex_buffer(&device, max_vertices);
+                let max_indices = dims.iter().product::<u32>() * 15;
+                let mesh = geometry::PackedSurface::new(&device, max_indices, max_indices);
+                let vertices = &mesh.vertices;
                 let counter = create_counter_buffer(&device);
                 let iso = if is_ses { 0.0 } else { SAS_ISO };
                 let params = McParams {
@@ -2165,7 +2211,7 @@ mod tests {
                     voxel_size: voxel,
                     dims,
                     iso,
-                    max_vertices,
+                    max_indices,
                     invert_inside: u32::from(is_ses),
                     emit_lines: 0,
                     _pad1: 0,
@@ -2179,7 +2225,8 @@ mod tests {
                     params,
                     &field_view,
                     &owner_view,
-                    &vertices,
+                    vertices,
+                    &mesh.indices,
                     &counter,
                     &make_storage_buffer(&device, "oracle.overflow", &[0u32]),
                 );
@@ -2192,18 +2239,26 @@ mod tests {
                         .try_into()
                         .unwrap(),
                 );
-                assert!(count > 0 && count <= max_vertices);
+                assert!(count > 0 && count <= max_indices);
                 let bytes = read_gpu_buffer(
                     &device,
                     &queue,
-                    &vertices,
+                    vertices,
                     u64::from(count) * StdVertex::SIZE,
                 );
-                let gpu: Vec<StdVertex> = bytes
+                let raw: Vec<StdVertex> = bytes
                     .as_chunks::<24>()
                     .0
                     .iter()
                     .map(|b| bytemuck::pod_read_unaligned(b))
+                    .collect();
+                let corner_indices =
+                    read_gpu_buffer(&device, &queue, &mesh.indices, u64::from(count) * 4);
+                let gpu: Vec<_> = corner_indices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| raw[u32::from_le_bytes(*b) as usize])
                     .collect();
                 assert!(gpu
                     .iter()
@@ -2269,7 +2324,7 @@ mod tests {
                             bounds.emit_core_min[0] = if left { 0 } else { split - start };
                             bounds.emit_core_max[0] = if left { split } else { 24 };
                             if left {
-                                bounds.max_vertices = limit;
+                                bounds.max_indices = limit;
                             }
                             let (_, sdf, mask) = build_producer_inputs(
                                 &device,
@@ -2292,14 +2347,19 @@ mod tests {
                             let mask = mask.unwrap();
                             sdf_compute.record(&mut encoder, &scene, 0, &sdf, None);
                             morph.record(&mut encoder, &mask, None);
-                            let verts = create_vertex_buffer(&device, bounds.max_vertices);
+                            let verts = geometry::PackedSurface::new(
+                                &device,
+                                bounds.max_indices,
+                                bounds.max_indices,
+                            );
                             let counts = create_counter_buffer(&device);
                             let inputs = mc.build_inputs(
                                 &device,
                                 bounds,
                                 &field_view,
                                 &owner_view,
-                                &verts,
+                                &verts.vertices,
+                                &verts.indices,
                                 &counts,
                                 &overflow,
                             );
@@ -2327,16 +2387,20 @@ mod tests {
                             let bytes = read_gpu_buffer(
                                 &device,
                                 &queue,
-                                &verts,
+                                &verts.vertices,
                                 u64::from(emitted) * StdVertex::SIZE,
                             );
-                            points.extend(
-                                bytes
-                                    .as_chunks::<24>()
-                                    .0
-                                    .iter()
-                                    .map(|b| bytemuck::pod_read_unaligned::<StdVertex>(b).position),
+                            let indices = read_gpu_buffer(
+                                &device,
+                                &queue,
+                                &verts.indices,
+                                u64::from(emitted) * 4,
                             );
+                            let raw = bytes.as_chunks::<24>().0;
+                            points.extend(indices.as_chunks::<4>().0.iter().map(|b| {
+                                let i = u32::from_le_bytes(*b) as usize;
+                                bytemuck::pod_read_unaligned::<StdVertex>(&raw[i]).position
+                            }));
                         }
                         assert_eq!(points.len(), reference.len());
                         assert_closed_mesh(&points, voxel * 1e-4);
@@ -2423,8 +2487,8 @@ mod tests {
                 &morph,
             );
             let mut ses_encoder = device.create_command_encoder(&Default::default());
-            sdf_compute.dispatch(&mut ses_encoder, &scene, 0, &sdf_inputs.unwrap());
-            morph.dispatch(&mut ses_encoder, &morph_inputs.unwrap());
+            sdf_compute.record(&mut ses_encoder, &scene, 0, &sdf_inputs.unwrap(), None);
+            morph.record(&mut ses_encoder, &morph_inputs.unwrap(), None);
             queue.submit([ses_encoder.finish()]);
             let ses_bytes = read_gpu_texture(&device, &queue, &field, 8, dims);
             for k in 0..dims[2] {
@@ -2470,7 +2534,7 @@ mod tests {
                 &morph,
             );
             let mut encoder = device.create_command_encoder(&Default::default());
-            density.dispatch(&mut encoder, &scene, 0, &inputs.unwrap());
+            density.record(&mut encoder, &scene, 0, &inputs.unwrap(), None);
             queue.submit([encoder.finish()]);
             let bytes = read_gpu_texture(&device, &queue, &field, 8, dims);
             let owner_bytes = read_gpu_texture(&device, &queue, &owner, 4, dims);
@@ -2617,17 +2681,17 @@ mod tests {
         let tiles = prepare_surface_builds_from_atom_set(&atom_set, 1.4, 1.0);
         let capacities: Vec<u32> = tiles
             .iter()
-            .map(|tile| max_vertices_for_tile(SurfaceMode::Surface, tile))
+            .map(|tile| max_indices_for_tile(SurfaceMode::Surface, tile, None, 0.0))
             .collect();
 
         assert!(capacities.len() > 1);
-        assert!(capacities.iter().all(|&capacity| capacity <= MAX_VERTICES));
+        assert!(capacities.iter().all(|&capacity| capacity <= MAX_INDICES));
         assert!(
             capacities
                 .iter()
                 .map(|&capacity| capacity as u64)
                 .sum::<u64>()
-                > MAX_VERTICES as u64
+                > MAX_INDICES as u64
         );
     }
 
@@ -2726,7 +2790,7 @@ mod tests {
         let tiles = prepare_surface_builds_from_atom_set(&atom_set, 1.4, 1.0);
 
         assert_eq!(tiles.len(), 1);
-        assert!(max_vertices_for_tile(SurfaceMode::Surface, &tiles[0]) <= MAX_VERTICES);
+        assert!(max_indices_for_tile(SurfaceMode::Surface, &tiles[0], None, 0.0) <= MAX_INDICES);
     }
 
     #[test]
@@ -2925,10 +2989,6 @@ struct Grid3D {
 
 #[cfg(test)]
 impl Grid3D {
-    pub fn voxel_count(&self) -> usize {
-        (self.dims[0] * self.dims[1] * self.dims[2]) as usize
-    }
-
     pub fn position(&self, i: u32, j: u32, k: u32) -> [f32; 3] {
         [
             self.bbox_min[0] + self.voxel_size * i as f32,

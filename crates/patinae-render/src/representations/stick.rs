@@ -257,31 +257,6 @@ impl StickRep {
         }
     }
 
-    pub fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.gpu.cull_bind_group()
-    }
-
-    pub fn instance_capacity_count(&self) -> u32 {
-        self.gpu.instance_capacity_count()
-    }
-
-    pub(crate) fn export_instances(
-        &self,
-    ) -> Option<(
-        &wgpu::Buffer,
-        Option<&wgpu::Buffer>,
-        Option<&wgpu::Buffer>,
-        u32,
-    )> {
-        let buffer = self.gpu.compacted_instance_buffer()?;
-        Some((
-            buffer,
-            self.gpu.raw_count_buffer(),
-            self.gpu.indirect_buffer(),
-            self.gpu.instance_capacity_count(),
-        ))
-    }
-
     /// Upper bound on raw instances written by the build kernel. Used by
     /// `dispatch_cull` to size the cull dispatch.
     pub fn cull_upper_bound(&self) -> Option<u32> {
@@ -407,6 +382,10 @@ impl StickRep {
 }
 
 impl Representation for StickRep {
+    fn instance_buffers(&self) -> Option<&CullableBuffers> {
+        Some(&self.gpu)
+    }
+
     fn kind(&self) -> RepKind {
         RepKind::Stick
     }
@@ -424,7 +403,7 @@ impl Representation for StickRep {
         let valence_enabled = s.stick.valence;
         // Per-bond perpendicular offset for the split-cylinder valence join.
         let valence_scale_factor = radius * 1.5 * s.stick.valence_scale;
-        let stick_transparency = s.stick.transparency.clamp(0.0, 1.0);
+        let stick_transparency = super::representation_transparency(self.kind(), s).clamp(0.0, 1.0);
         let alpha_mul = 1.0 - stick_transparency;
         let bond_count = input.molecule.bonds().count() as u32;
         let bond_count_changed = self.last_bond_count != Some(bond_count);

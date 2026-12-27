@@ -5,7 +5,11 @@ use patinae_scene::{
     GpuHandle, GpuShaderStages,
 };
 
-use super::layout::EMPTY_STORAGE_BYTES;
+use super::layout::{
+    ArtifactTriangle, BvhBuffers, PrimitiveBuffers, PrimitiveCounts, EMPTY_STORAGE_BYTES,
+};
+use crate::bvh::BvhNode;
+use crate::primitive::{GpuCapsule, GpuCylinder, GpuSphere};
 
 pub(super) fn storage_bytes_for<T>(count: u32, label: &str) -> Result<u64, String> {
     let element_size = std::mem::size_of::<T>() as u64;
@@ -23,14 +27,64 @@ pub(super) fn storage_bytes_for_device<T>(
     checked_storage_buffer_size(bytes, limits, label)
 }
 
-pub(super) fn checked_storage_bytes(
-    elements: u64,
-    stride: u64,
+fn storage_buffer<T>(
+    viewer: &mut dyn ViewerLike,
     label: &str,
-) -> Result<u64, String> {
-    elements
-        .checked_mul(stride)
-        .ok_or_else(|| format!("{label} binding size overflow"))
+    count: u32,
+    limits: &GpuDeviceLimits,
+) -> Result<GpuHandle, String> {
+    let size = storage_bytes_for_device::<T>(count, limits, label)?;
+    create_buffer(viewer, label, size, storage_usage(), None)
+}
+
+pub(super) fn create_primitive_buffers(
+    viewer: &mut dyn ViewerLike,
+    counts: PrimitiveCounts,
+    limits: &GpuDeviceLimits,
+) -> Result<PrimitiveBuffers, String> {
+    Ok(PrimitiveBuffers {
+        spheres: storage_buffer::<GpuSphere>(
+            viewer,
+            "ray.artifact.spheres",
+            counts.spheres,
+            limits,
+        )?,
+        cylinders: storage_buffer::<GpuCylinder>(
+            viewer,
+            "ray.artifact.cylinders",
+            counts.cylinders,
+            limits,
+        )?,
+        capsules: storage_buffer::<GpuCapsule>(
+            viewer,
+            "ray.artifact.capsules",
+            counts.capsules,
+            limits,
+        )?,
+        triangles: storage_buffer::<ArtifactTriangle>(
+            viewer,
+            "ray.artifact.triangles",
+            counts.triangles,
+            limits,
+        )?,
+    })
+}
+
+pub(super) fn create_bvh_buffers(
+    viewer: &mut dyn ViewerLike,
+    node_count: u32,
+    primitive_count: u32,
+    limits: &GpuDeviceLimits,
+) -> Result<BvhBuffers, String> {
+    Ok(BvhBuffers {
+        nodes: storage_buffer::<BvhNode>(viewer, "ray.artifact.bvh_nodes", node_count, limits)?,
+        indices: storage_buffer::<u32>(
+            viewer,
+            "ray.artifact.bvh_indices",
+            primitive_count,
+            limits,
+        )?,
+    })
 }
 
 pub(super) fn checked_storage_buffer_size(
@@ -138,13 +192,10 @@ pub(super) fn buffer_entry(
 }
 
 #[cfg(test)]
-use super::layout::ArtifactTriangle;
-
-#[cfg(test)]
 use crate::primitive::GpuTriangle;
 
 #[cfg(test)]
-use super::{fixture_limits, GpuCapsule, GpuCylinder, GpuSphere};
+use super::fixture_limits;
 
 #[test]
 fn typed_storage_buffers_keep_one_element_for_empty_arrays() {

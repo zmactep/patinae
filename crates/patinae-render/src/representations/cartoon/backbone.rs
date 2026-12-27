@@ -24,6 +24,7 @@
 //! numeric codes and skip NucleicRibbon residues. `parallel_transport`
 //! still runs and gives a stable frame for the nucleic tube.
 
+use super::utils::normalize_safe;
 use bytemuck::{Pod, Zeroable};
 use patinae_mol::{AtomIndex, CoordSet, ObjectMolecule, ResidueView, SecondaryStructure};
 
@@ -57,10 +58,6 @@ pub struct BackboneAtom {
     pub flags: u32,
 }
 
-impl BackboneAtom {
-    pub const SIZE: u64 = std::mem::size_of::<Self>() as u64;
-}
-
 const _: () = assert!(std::mem::size_of::<BackboneAtom>() == 32);
 
 /// Extract one [`BackboneAtom`] per eligible polymer residue, walking polymer
@@ -68,27 +65,6 @@ const _: () = assert!(std::mem::size_of::<BackboneAtom>() == 32);
 ///
 /// A `(resv_next - resv_prev).abs() > gap_cutoff` jump within the same
 /// polymer subchain promotes the boundary to a chain break.
-pub fn extract_backbone(
-    molecule: &ObjectMolecule,
-    coord_set: &CoordSet,
-    gap_cutoff: i32,
-) -> Vec<BackboneAtom> {
-    extract_retained_backbone(molecule, coord_set, gap_cutoff)
-}
-
-/// Extract retained backbone samples for cartoon and ribbon.
-///
-/// This builds the same retained backbone superset for both modes. Per-mode
-/// visibility is handled by the scene atom LUT in WGSL.
-pub fn extract_retained_backbone(
-    molecule: &ObjectMolecule,
-    coord_set: &CoordSet,
-    gap_cutoff: i32,
-) -> Vec<BackboneAtom> {
-    extract_filtered_backbone(molecule, coord_set, gap_cutoff, &|_| true)
-}
-
-/// Filters source residues before chain smoothing and geometry generation.
 pub(crate) fn extract_filtered_backbone(
     molecule: &ObjectMolecule,
     coord_set: &CoordSet,
@@ -185,19 +161,18 @@ pub(crate) fn extract_filtered_backbone(
     //    to a helix terminus toward the helix orientation. This prevents the
     //    cross-section frame from rotating abruptly at the helix exit.
     enforce_orientation_consistency(&mut out);
-    let helix_locked = compute_round_helix_orientations(&mut out);
+    let mut locked = compute_round_helix_orientations(&mut out);
     // refine_normals (4 steps) runs BEFORE flatten_sheet_positions so sheet
     // ENDPOINTS get their orientations Gram-Schmidt'd and greedy-selected
     // against neighbours. Without this, endpoint orient may be near-tangent
     // (raw CA→O on a pleated strand), GPU finalize_frames falls back to an
     // arbitrary direction and the rectangle profile twists ~90° along the
     // strand. Also catches micro-flips on pleated CA→O via Step 3 greedy.
-    refine_normals(&mut out, &helix_locked);
+    refine_normals(&mut out, &locked);
     flatten_sheet_positions(&mut out, FLAT_CYCLES);
-    let sheet_locked = flatten_sheet_orientations(&out);
-    let mut locked = helix_locked.clone();
-    for (i, s) in sheet_locked.iter().enumerate() {
-        locked[i] = locked[i] || *s;
+    // Preserve the local sheet orientations computed during flattening.
+    for (lock, atom) in locked.iter_mut().zip(&out) {
+        *lock |= atom.flags & flags::SS_MASK == SecondaryStructure::Sheet as u32;
     }
     parallel_transport_non_helix(&mut out, &locked);
     smooth_ss_boundary_orientations(&mut out);
@@ -451,23 +426,23 @@ fn compute_round_helix_orientations(bb: &mut [BackboneAtom]) -> Vec<bool> {
                     // direction vectors,
                     if let (Some(i2), Some(i3)) = (win[1], win[2]) {
                         let mut t0 = if a <= seg_end {
-                            normalize_safe_vec(positions[i2] - positions[a])
+                            normalize_safe(positions[i2] - positions[a])
                         } else {
                             Vec3::new(0.0, 0.0, 0.0)
                         };
-                        let t1 = normalize_safe_vec(positions[i3] - positions[i2]);
+                        let t1 = normalize_safe(positions[i3] - positions[i2]);
                         t0 += t1;
                         if let Some(i4) = win[3] {
-                            t0 += normalize_safe_vec(positions[i4] - positions[i3]);
+                            t0 += normalize_safe(positions[i4] - positions[i3]);
                         }
                         if let (Some(i4), Some(i5)) = (win[3], win[4]) {
-                            t0 += normalize_safe_vec(positions[i5] - positions[i4]);
+                            t0 += normalize_safe(positions[i5] - positions[i4]);
                         }
-                        let axis = normalize_safe_vec(t0);
+                        let axis = normalize_safe(t0);
                         if axis.magnitude_squared() > 1e-8 {
                             for &maybe in &win[1..5] {
                                 if let Some(idx) = maybe {
-                                    let o = normalize_safe_vec(axis.cross(tv[idx]));
+                                    let o = normalize_safe(axis.cross(tv[idx]));
                                     if o.magnitude_squared() > 1e-8 {
                                         bb[idx].orientation = [o.x, o.y, o.z];
                                         locked[idx] = true;
@@ -504,11 +479,11 @@ fn compute_round_helix_orientations(bb: &mut [BackboneAtom]) -> Vec<bool> {
                 let center = (positions[i1] + positions[i4]) * 0.2130
                     + (positions[i2] + positions[i3]) * 0.2870;
                 if centers_seen > 0 {
-                    let axis = normalize_safe_vec(prev_center - center);
+                    let axis = normalize_safe(prev_center - center);
                     if axis.magnitude_squared() > 1e-8 {
                         // Set orientations for the 3 newest residues (i1, i2, i3).
                         for &idx in &[i1, i2, i3] {
-                            let o = normalize_safe_vec(axis.cross(tv[idx]));
+                            let o = normalize_safe(axis.cross(tv[idx]));
                             if o.magnitude_squared() > 1e-8 {
                                 bb[idx].orientation = [o.x, o.y, o.z];
                                 locked[idx] = true;
@@ -519,7 +494,7 @@ fn compute_round_helix_orientations(bb: &mut [BackboneAtom]) -> Vec<bool> {
                         if centers_seen == 1 {
                             for &maybe in &[win[3], win[4]] {
                                 if let Some(idx) = maybe {
-                                    let o = normalize_safe_vec(axis.cross(tv[idx]));
+                                    let o = normalize_safe(axis.cross(tv[idx]));
                                     if o.magnitude_squared() > 1e-8 {
                                         bb[idx].orientation = [o.x, o.y, o.z];
                                         locked[idx] = true;
@@ -544,19 +519,19 @@ fn compute_round_helix_orientations(bb: &mut [BackboneAtom]) -> Vec<bool> {
                     win[0] = None;
                     if centers_seen < 2 {
                         if let (Some(i2), Some(i3)) = (win[1], win[2]) {
-                            let t1 = normalize_safe_vec(positions[i3] - positions[i2]);
+                            let t1 = normalize_safe(positions[i3] - positions[i2]);
                             let mut t0 = t1;
                             if let Some(i4) = win[3] {
-                                t0 += normalize_safe_vec(positions[i4] - positions[i3]);
+                                t0 += normalize_safe(positions[i4] - positions[i3]);
                             }
                             if let (Some(i4), Some(i5)) = (win[3], win[4]) {
-                                t0 += normalize_safe_vec(positions[i5] - positions[i4]);
+                                t0 += normalize_safe(positions[i5] - positions[i4]);
                             }
-                            let axis = normalize_safe_vec(t0);
+                            let axis = normalize_safe(t0);
                             if axis.magnitude_squared() > 1e-8 {
                                 for &maybe in &win[1..5] {
                                     if let Some(idx) = maybe {
-                                        let o = normalize_safe_vec(axis.cross(tv[idx]));
+                                        let o = normalize_safe(axis.cross(tv[idx]));
                                         if o.magnitude_squared() > 1e-8 {
                                             bb[idx].orientation = [o.x, o.y, o.z];
                                             locked[idx] = true;
@@ -575,30 +550,6 @@ fn compute_round_helix_orientations(bb: &mut [BackboneAtom]) -> Vec<bool> {
         seg_start = seg_end + 1;
     }
 
-    locked
-}
-
-/// Walk each contiguous β-sheet run and mark every member residue as
-/// "locked" so downstream `parallel_transport_non_helix` skips them. This
-/// function is intentionally read-only on orientations — the actual
-/// orientation flattening is performed inside `flatten_sheet_positions`,
-/// which iterates 4 cycles of (3-window Laplacian) + (orthogonalize against
-/// the locally-recomputed tangent). A previous version of this function
-/// also overwrote orientations with the strand's GLOBAL mean projected onto
-/// each residue's local tangent — that introduced a visible twist on curved
-/// strands (the projected direction rotates with the tangent, giving a
-/// small per-residue rotation around the chain that adds up across the
-/// strand). The local orthogonalisation in `flatten_sheet_positions` does
-/// not have that drift because every cycle re-uses the residue's own
-/// tangent.
-fn flatten_sheet_orientations(bb: &[BackboneAtom]) -> Vec<bool> {
-    let n = bb.len();
-    let mut locked = vec![false; n];
-    for (i, atom) in bb.iter().enumerate() {
-        if (atom.flags & flags::SS_MASK) == 2 {
-            locked[i] = true;
-        }
-    }
     locked
 }
 
@@ -666,7 +617,7 @@ fn flatten_sheet_positions(bb: &mut [BackboneAtom], cycles: u32) {
                 }
                 // Re-orthogonalise orientations against the new tangents.
                 for b in 1..run_len - 1 {
-                    let tangent = normalize_safe_vec(new_pos[b + 1] - new_pos[b - 1]);
+                    let tangent = normalize_safe(new_pos[b + 1] - new_pos[b - 1]);
                     let removed = new_orient[b] - tangent * new_orient[b].dot(tangent);
                     let l = removed.magnitude();
                     if l > 1e-6 {
@@ -729,7 +680,7 @@ fn refine_normals(bb: &mut [BackboneAtom], helix_locked: &[bool]) {
         } else {
             Vec3::new(0.0, 0.0, 1.0)
         };
-        normalize_safe_vec(d)
+        normalize_safe(d)
     };
 
     // Forward chain direction: `nv[i] = normalize(positions[i+1] - positions[i])`.
@@ -739,11 +690,11 @@ fn refine_normals(bb: &mut [BackboneAtom], helix_locked: &[bool]) {
         if i == 0 || seg_end[i - 1] {
             // Fall back to forward chord at chain start.
             if i + 1 < n && !seg_end[i] {
-                return normalize_safe_vec(positions[i + 1] - positions[i]);
+                return normalize_safe(positions[i + 1] - positions[i]);
             }
             return Vec3::new(0.0, 0.0, 1.0);
         }
-        normalize_safe_vec(positions[i] - positions[i - 1])
+        normalize_safe(positions[i] - positions[i - 1])
     };
 
     // Step 1: orthogonalise interior orientations against tangent.
@@ -840,13 +791,13 @@ fn refine_normals(bb: &mut [BackboneAtom], helix_locked: &[bool]) {
         } else {
             curr + t0_norm
         };
-        let candidate = normalize_safe_vec(candidate);
+        let candidate = normalize_safe(candidate);
         if candidate.magnitude_squared() < 1e-8 {
             continue;
         }
         let blend = (2.0 * (-0.10 - dp)).clamp(0.0, 1.0);
         let blended = curr * (1.0 - blend) + candidate * blend;
-        let bn = normalize_safe_vec(blended);
+        let bn = normalize_safe(blended);
         if bn.magnitude_squared() > 1e-8 {
             orient[i] = bn;
         }
@@ -855,15 +806,6 @@ fn refine_normals(bb: &mut [BackboneAtom], helix_locked: &[bool]) {
     // Write all interior orientations back to `bb`.
     for i in 1..n - 1 {
         bb[i].orientation = [orient[i].x, orient[i].y, orient[i].z];
-    }
-}
-
-fn normalize_safe_vec(v: lin_alg::f32::Vec3) -> lin_alg::f32::Vec3 {
-    let l = v.magnitude();
-    if l > 1e-6 {
-        v / l
-    } else {
-        lin_alg::f32::Vec3::new(0.0, 0.0, 0.0)
     }
 }
 
@@ -1165,7 +1107,7 @@ mod tests {
     fn extracts_one_atom_per_eligible_ca() {
         let mol = make_protein("p", "A", 1, 5, true);
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
         assert_eq!(bb.len(), 5);
     }
 
@@ -1173,7 +1115,7 @@ mod tests {
     fn extracts_hidden_rep_residues_for_retained_geometry() {
         let mol = make_protein("p", "A", 1, 3, false);
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
         assert_eq!(bb.len(), 3);
     }
 
@@ -1181,7 +1123,7 @@ mod tests {
     fn first_atom_marked_seg_start_last_marked_seg_end() {
         let mol = make_protein("p", "A", 1, 4, true);
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
         assert_eq!(bb.len(), 4);
         assert!(bb[0].flags & flags::SEG_START != 0);
         assert!(bb[3].flags & flags::SEG_END != 0);
@@ -1205,7 +1147,7 @@ mod tests {
         }
         let mol = b.build();
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
         assert_eq!(bb.len(), 6);
 
         // First run: 0..=2.
@@ -1335,7 +1277,7 @@ mod tests {
 
         let mol = make_protein_with_ss(&ss);
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
 
         assert_eq!(bb.len(), 25, "one BackboneAtom per eligible residue");
 
@@ -1395,7 +1337,7 @@ mod tests {
         }
         let mol = b.build();
         let coord = mol.current_coord_set().expect("coord set").clone();
-        let bb = extract_backbone(&mol, &coord, 10);
+        let bb = extract_filtered_backbone(&mol, &coord, 10, &|_| true);
         assert_eq!(bb.len(), 5);
         // Chain A starts/ends.
         assert!(bb[0].flags & flags::SEG_START != 0);

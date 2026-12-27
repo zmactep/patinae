@@ -136,40 +136,37 @@ impl RenderState {
         mut visitor: impl FnMut(Vec<StdVertex>, u32) -> Result<(), GeometryExportError>,
     ) -> Result<(), GeometryExportError> {
         let ctx = &self.ctx;
-        let (count, indexing) = match part.draw {
-            MeshDraw::Direct { count, indexing } => (count, indexing),
-            MeshDraw::Indirect { buffer, capacity } => (
-                read_indirect_count(&ctx.device, &ctx.queue, buffer, capacity)?,
-                None,
-            ),
-        };
         let limits = ctx.device.limits();
         let capacity = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size)
             / StdVertex::SIZE;
         let step = (TRACE_MESH_READBACK_VERTICES as u64).min(capacity) as u32 / 6 * 6;
-        for first in (0..count).step_by(step as usize) {
-            let len = (count - first).min(step);
-            let expanded;
-            let (source, offset) = if let Some(window) = indexing {
-                expanded =
-                    self.geometry
-                        .triangle_expand
-                        .expand(ctx, part.vertices, window, first, len);
-                (&expanded, 0)
-            } else {
-                (part.vertices, first)
-            };
-            let vertices = read_buffer_range(
-                &ctx.device,
-                &ctx.queue,
-                source,
-                offset as usize,
-                len as usize,
-                "patinae.export.mesh_vertices",
-            )?;
-            visitor(vertices, count)?;
+        let ranges = part.draw.ranges();
+        let total = match part.draw {
+            MeshDraw::Indirect { buffer, range } => {
+                read_indirect_count(&ctx.device, &ctx.queue, buffer, range.index_count)?
+            }
+            _ => ranges.iter().map(|range| range.index_count).sum(),
+        };
+        for &range in ranges {
+            let count = range.index_count.min(total);
+            for first in (0..count).step_by(step as usize) {
+                let len = (count - first).min(step);
+                let expanded = self
+                    .geometry
+                    .triangle_expand
+                    .expand(ctx, part, range, first, len);
+                let vertices = read_buffer_range(
+                    &ctx.device,
+                    &ctx.queue,
+                    &expanded,
+                    0,
+                    len as usize,
+                    "patinae.export.mesh_vertices",
+                )?;
+                visitor(vertices, total)?;
+            }
         }
         Ok(())
     }

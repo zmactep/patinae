@@ -51,7 +51,7 @@ struct ExtrudeParams {
     // Exact GPU-authored prefix. The same buffer may have CPU-authored
     // nucleotide vertices immediately after this range.
     backbone_vertex_count: u32,
-    indexed: u32,
+    shared_indices: u32,
 };
 
 struct ExtrudePoint {
@@ -67,8 +67,8 @@ struct RunDescriptor {
     sample_end: u32,        // INCLUSIVE
     vertex_offset: u32,
     vertex_count: u32,
-    body_end: u32,          // body sample count (within run); 0 if no arrow
-    flags: u32,
+    body_end: u32,          // arrow body end or shared ribbon template offset
+    flags: u32,             // arrow flags or vertex offset within ribbon template
     compact_offset: u32,
 };
 
@@ -467,7 +467,6 @@ fn emit_sheet_cap_vertex(
 
 // ============================================================================
 // A compact vertex has one designated emitting corner. All corners write indices.
-// The flat entry uses exactly the same position, normal, and ownership formulas.
 struct Corner {
     vertex: u32,
     emit: bool,
@@ -535,35 +534,70 @@ fn find_run_for_vertex(corner: u32) -> u32 {
     return lo;
 }
 
+// Uniform ribbons have six corners per body quad and two triangle fans
+// totalling another q quads. Evaluate only the designated vertices, using
+// exactly the same profile and normal calculations as a cartoon loop.
+@compute @workgroup_size(64)
+fn cs_ribbon(@builtin(global_invocation_id) gid: vec3<u32>,
+             @builtin(num_workgroups) nwg: vec3<u32>) {
+    let quad = gid.x + gid.y * nwg.x * 64u;
+    if quad >= params.corner_count / 6u { return; }
+    let corner = quad * 6u;
+    let run = runs[find_run_for_vertex(corner)];
+    let local = corner - run.vertex_offset;
+    let templated = params.shared_indices != 0u;
+    let write_indices = !templated || run.body_end != 0xffffffffu;
+    let face = select(corner, run.body_end + local, templated);
+    let base = select(run.compact_offset, run.flags, templated);
+    let q = params.quality;
+    if local >= (run.sample_end - run.sample_start) * q * 6u {
+        for (var v = 0u; v < 6u; v++) {
+            let m = tube_corner(run, local + v);
+            let dst = run.compact_offset + m.vertex;
+            if write_indices { indices[face + v] = base + m.vertex; }
+            if m.emit { emit_tube_vertex(run, local + v, false, dst); }
+        }
+        return;
+    }
+    let first = tube_corner(run, local);
+    let a = run.compact_offset + first.vertex;
+    if write_indices {
+        let k = quad % q;
+        let i = base + first.vertex;
+        let j = i - k + (k + 1u) % q;
+        indices[face] = i;
+        indices[face + 1u] = i + q;
+        indices[face + 2u] = j + q;
+        indices[face + 3u] = i;
+        indices[face + 4u] = j + q;
+        indices[face + 5u] = j;
+    }
+    if first.emit { emit_tube_vertex(run, local, false, a); }
+    emit_tube_vertex(run, local + 1u, false, a + q);
+}
+
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>,
            @builtin(num_workgroups) nwg: vec3<u32>) {
     let corner = gid.x + gid.y * nwg.x * 64u;
     if corner >= params.corner_count { return; }
     if corner >= params.backbone_vertex_count {
-        if params.indexed != 0u {
-            indices[corner] = params.compact_backbone_count + (corner - params.backbone_vertex_count);
-        }
+        indices[corner] = params.compact_backbone_count + (corner - params.backbone_vertex_count);
         return;
     }
     let r = find_run_for_vertex(corner);
     if r >= params.n_runs {
-        // Valid runs cover the entire backbone. A flat sentinel dispatch can
-        // have no runs; its corners are degenerate and there is no index stream.
-        if params.indexed == 0u { vertices[corner] = make_degen(); }
+        vertices[corner] = make_degen();
         return;
     }
     let run = runs[r];
     let local_vidx = corner - run.vertex_offset;
-    var out_idx = corner;
-    if params.indexed != 0u {
-        var mapped: Corner;
-        if run.car_type <= SS_OVAL { mapped = tube_corner(run, local_vidx); }
-        else { mapped = sheet_corner(run, local_vidx); }
-        out_idx = run.compact_offset + mapped.vertex;
-        indices[corner] = out_idx;
-        if !mapped.emit { return; }
-    }
+    var mapped: Corner;
+    if run.car_type <= SS_OVAL { mapped = tube_corner(run, local_vidx); }
+    else { mapped = sheet_corner(run, local_vidx); }
+    let out_idx = run.compact_offset + mapped.vertex;
+    indices[corner] = out_idx;
+    if !mapped.emit { return; }
 
     switch run.car_type {
         case 0u: { emit_tube_vertex(run, local_vidx, false, out_idx); } // Loop

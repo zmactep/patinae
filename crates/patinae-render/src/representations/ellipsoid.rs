@@ -268,14 +268,6 @@ impl EllipsoidRep {
         }
     }
 
-    pub fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.gpu.cull_bind_group()
-    }
-
-    pub fn instance_capacity_count(&self) -> u32 {
-        self.gpu.instance_capacity_count()
-    }
-
     pub fn cull_upper_bound(&self) -> Option<u32> {
         if self.last_entry_count == 0 {
             None
@@ -351,7 +343,7 @@ impl Representation for EllipsoidRep {
     ) {
         let s = input.object_settings.as_ref().unwrap_or(settings);
         let scale = s.ellipsoid.scale;
-        let transparency = s.ellipsoid.transparency.clamp(0.0, 1.0);
+        let transparency = super::representation_transparency(self.kind(), s).clamp(0.0, 1.0);
         let prob = probability_factor(s.ellipsoid.probability);
         let alpha_mul = 1.0 - transparency;
 

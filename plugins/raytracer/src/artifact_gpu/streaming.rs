@@ -4,18 +4,14 @@ use patinae_scene::GpuDeviceLimits;
 use super::batch::TriangleBuildWindow;
 use super::dispatch::{self, RayOutputLayout};
 use super::layout::{
-    ArtifactTriangle, BvhBuffers, BvhBuildInput, FinalizeStreamingMetadataParams, PrimitiveBuffers,
-    PrimitiveCounts, RaytraceDispatchInput, MAX_ENCODED_PRIMITIVE_INDEX,
+    ArtifactTriangle, BvhBuildInput, BvhShape, FinalizeStreamingMetadataParams, PrimitiveCounts,
+    RaytraceDispatchInput, MAX_ENCODED_PRIMITIVE_INDEX,
 };
 use super::reps::ArtifactPlan;
-use super::resources::{
-    checked_storage_buffer_size, checked_storage_bytes, create_buffer, storage_bytes_for_device,
-    storage_usage,
-};
+use super::resources::{self, storage_bytes_for_device};
 use super::{batch, bvh, metadata, visibility, RaytraceArtifactOutput};
 use crate::bvh::BvhNode;
 use crate::gpu::RaytraceParams;
-use crate::primitive::{GpuCapsule, GpuCylinder, GpuSphere};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ArtifactRayPlan {
@@ -23,54 +19,43 @@ pub(super) enum ArtifactRayPlan {
     StreamingFallback,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct StreamingChunkShape {
-    pub(super) triangle_capacity: u32,
-    pub(super) primitive_capacity: u32,
-    pub(super) bvh_node_capacity: u32,
+struct StreamingChunkShape {
+    counts: PrimitiveCounts,
+    primitive_capacity: u32,
+    bvh: BvhShape,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct StreamingTriangleBudget {
-    pub(super) direct_triangle_count: u32,
-    pub(super) skipped_direct_triangle_count: u32,
-    pub(super) visible_triangle_capacity: u32,
-    pub(super) include_direct_triangles: bool,
+struct StreamingTriangleBudget {
+    direct_triangle_count: u32,
+    skipped_direct_triangle_count: u32,
+    visible_triangle_capacity: u32,
+    include_direct_triangles: bool,
 }
 
 pub(super) fn choose_artifact_ray_plan(
     plan: &ArtifactPlan<'_>,
     limits: &GpuDeviceLimits,
 ) -> ArtifactRayPlan {
-    if single_triangle_storage_fits(plan, limits) {
+    if storage_bytes_for_device::<ArtifactTriangle>(
+        plan.counts.triangles,
+        limits,
+        "ray artifact triangles",
+    )
+    .is_ok()
+    {
         ArtifactRayPlan::SingleGlobal
     } else {
         ArtifactRayPlan::StreamingFallback
     }
 }
 
-pub(super) fn single_triangle_storage_fits(
-    plan: &ArtifactPlan<'_>,
-    limits: &GpuDeviceLimits,
-) -> bool {
-    storage_bytes_for_device::<ArtifactTriangle>(
-        plan.triangle_count,
-        limits,
-        "ray artifact triangles",
-    )
-    .is_ok()
-}
-
-pub(super) fn choose_streaming_chunk_shape(
+fn choose_streaming_chunk_shape(
     plan: &ArtifactPlan<'_>,
     limits: &GpuDeviceLimits,
     max_dispatch_dimension: u32,
 ) -> Result<StreamingChunkShape, String> {
-    let has_triangle_source = plan
-        .triangle_reps
-        .iter()
-        .any(|rep| rep.source_triangle_count() > 0);
-    if !has_triangle_source {
+    if plan.counts.triangles == 0 {
         return Err("streaming ray fallback requires triangle artifacts".to_string());
     }
 
@@ -82,16 +67,13 @@ pub(super) fn choose_streaming_chunk_shape(
     let mut candidate = u32::try_from(max_by_triangle_bytes.min(u64::from(u32::MAX)))
         .unwrap_or(u32::MAX)
         .clamp(1, MAX_ENCODED_PRIMITIVE_INDEX);
-    let analytic_count = plan
-        .sphere_count
-        .checked_add(plan.cylinder_count)
-        .and_then(|count| count.checked_add(plan.capsule_count))
-        .ok_or_else(|| "streaming ray analytic primitive count overflow".to_string())?;
 
     while candidate > 0 {
-        let primitive_capacity = analytic_count
-            .checked_add(candidate)
-            .ok_or_else(|| "streaming ray primitive capacity overflow".to_string())?;
+        let counts = PrimitiveCounts {
+            triangles: candidate,
+            ..plan.counts
+        };
+        let primitive_capacity = counts.primitive_count()?;
         if storage_bytes_for_device::<ArtifactTriangle>(
             candidate,
             limits,
@@ -100,22 +82,14 @@ pub(super) fn choose_streaming_chunk_shape(
         .is_ok()
         {
             let shape = bvh::bvh_shape_for(primitive_capacity)?;
-            let bvh_nodes_ok = checked_storage_buffer_size(
-                checked_storage_bytes(
-                    u64::from(shape.node_count),
-                    std::mem::size_of::<BvhNode>() as u64,
-                    "streaming ray BVH nodes",
-                )?,
+            let bvh_nodes_ok = storage_bytes_for_device::<BvhNode>(
+                shape.node_count,
                 limits,
                 "streaming ray BVH nodes",
             )
             .is_ok();
-            let bvh_indices_ok = checked_storage_buffer_size(
-                checked_storage_bytes(
-                    u64::from(primitive_capacity),
-                    std::mem::size_of::<u32>() as u64,
-                    "streaming ray BVH indices",
-                )?,
+            let bvh_indices_ok = storage_bytes_for_device::<u32>(
+                primitive_capacity,
                 limits,
                 "streaming ray BVH indices",
             )
@@ -125,9 +99,9 @@ pub(super) fn choose_streaming_chunk_shape(
                 && dispatch::dispatch_grid_for(candidate, max_dispatch_dimension).is_ok();
             if bvh_nodes_ok && bvh_indices_ok && dispatch_ok {
                 return Ok(StreamingChunkShape {
-                    triangle_capacity: candidate,
+                    counts,
                     primitive_capacity,
-                    bvh_node_capacity: shape.node_count,
+                    bvh: shape,
                 });
             }
         }
@@ -150,120 +124,30 @@ pub(super) fn raytrace_streamed_artifacts(
     let chunk_shape = choose_streaming_chunk_shape(plan, device_limits, max_dispatch_dimension)?;
     let mut batch_commands = Vec::new();
 
-    let sphere_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.spheres",
-        storage_bytes_for_device::<GpuSphere>(
-            plan.sphere_count,
-            device_limits,
-            "streaming ray spheres",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let cylinder_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.cylinders",
-        storage_bytes_for_device::<GpuCylinder>(
-            plan.cylinder_count,
-            device_limits,
-            "streaming ray cylinders",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let capsule_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.capsules",
-        storage_bytes_for_device::<GpuCapsule>(
-            plan.capsule_count,
-            device_limits,
-            "streaming ray capsules",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let triangle_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.triangle_chunk",
-        storage_bytes_for_device::<ArtifactTriangle>(
-            chunk_shape.triangle_capacity,
-            device_limits,
-            "streaming ray triangle chunk",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let primitive_buffers = PrimitiveBuffers {
-        spheres: sphere_buffer,
-        cylinders: cylinder_buffer,
-        capsules: capsule_buffer,
-        triangles: triangle_buffer,
-    };
+    let triangle_capacity = chunk_shape.counts.triangles;
+    let triangle_budget = streaming_triangle_budget(plan, triangle_capacity)?;
+    let primitive_buffers =
+        resources::create_primitive_buffers(viewer, chunk_shape.counts, device_limits)?;
     super::set_profile_scope(&mut batch_commands, super::PROFILE_SCOPE_PRIMITIVE_BUILD);
-    batch::build_spheres(
+    batch::build_instances(
         viewer,
         plan,
-        plan.color_lut,
-        sphere_buffer,
+        primitive_buffers,
         max_dispatch_dimension,
         &mut batch_commands,
     )?;
-    batch::build_cylinders(
+    let bvh_buffers = resources::create_bvh_buffers(
         viewer,
-        plan,
-        plan.color_lut,
-        cylinder_buffer,
-        max_dispatch_dimension,
-        &mut batch_commands,
+        chunk_shape.bvh.node_count,
+        chunk_shape.primitive_capacity,
+        device_limits,
     )?;
-    batch::build_capsules(
+    // All surface windows append to the same output range and share counter zero.
+    let visibility = visibility::create_surface_visibility_counters(
         viewer,
-        plan,
-        plan.color_lut,
-        capsule_buffer,
-        max_dispatch_dimension,
-        &mut batch_commands,
+        plan.surface_rep_count.min(1),
+        device_limits,
     )?;
-
-    let bvh_node_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.bvh_nodes",
-        checked_storage_buffer_size(
-            checked_storage_bytes(
-                u64::from(chunk_shape.bvh_node_capacity),
-                std::mem::size_of::<BvhNode>() as u64,
-                "streaming ray BVH nodes",
-            )?,
-            device_limits,
-            "streaming ray BVH nodes",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let bvh_index_buffer = create_buffer(
-        viewer,
-        "ray.artifact.streaming.bvh_indices",
-        checked_storage_buffer_size(
-            checked_storage_bytes(
-                u64::from(chunk_shape.primitive_capacity),
-                std::mem::size_of::<u32>() as u64,
-                "streaming ray BVH indices",
-            )?,
-            device_limits,
-            "streaming ray BVH indices",
-        )?,
-        storage_usage(),
-        None,
-    )?;
-    let bvh_buffers = BvhBuffers {
-        nodes: bvh_node_buffer,
-        indices: bvh_index_buffer,
-    };
-
-    let visibility = visibility::create_surface_visibility_counters(viewer, plan, device_limits)?;
-    let triangle_budget = streaming_triangle_budget(plan, chunk_shape.triangle_capacity)?;
-    let source_stats = streaming_source_stats(plan)?;
     if triangle_budget.skipped_direct_triangle_count > 0 {
         log::warn!(
             "native GPU artifact streaming fallback skipped {} direct triangles to reserve reusable triangle capacity for visible surfaces",
@@ -271,55 +155,34 @@ pub(super) fn raytrace_streamed_artifacts(
         );
     }
     let active_counts = PrimitiveCounts {
-        spheres: plan.sphere_count,
-        cylinders: plan.cylinder_count,
-        capsules: plan.capsule_count,
         triangles: triangle_budget.direct_triangle_count,
+        ..plan.counts
     };
     let primitive_metadata = metadata::create_primitive_metadata(
         viewer,
         "ray.artifact.streaming.primitive_metadata",
         active_counts,
-        chunk_shape.triangle_capacity,
+        triangle_capacity,
         device_limits,
     )?;
-    let leaf_dispatch_args = if visibility.is_some() {
-        Some(metadata::create_dispatch_indirect_args(
-            viewer,
-            "ray.artifact.streaming.bvh_leaf_dispatch_args",
-        )?)
-    } else {
-        None
-    };
-
     let mut direct_offset = 0_u32;
     let mut surface_window_count = 0_u32;
-    let mut reset_visible_counter = true;
+    let mut triangles = batch::TriangleBuilder::new(
+        plan,
+        primitive_buffers.triangles,
+        visibility.as_ref(),
+        params,
+        max_dispatch_dimension,
+    );
     for rep in &plan.triangle_reps {
         if rep.visibility_counter_index.is_none() {
             if !triangle_budget.include_direct_triangles {
                 continue;
             }
-            let source_total = rep.source_triangle_count();
-            batch::build_triangle_window(
+            triangles.record(
                 viewer,
-                batch::TriangleWindowBuildInput {
-                    plan,
-                    rep,
-                    color_lut: plan.color_lut,
-                    triangle_buffer,
-                    visibility_counter_buffer: None,
-                    ray_params: params,
-                    window: TriangleBuildWindow {
-                        source_triangle_start: 0,
-                        source_triangle_count: source_total,
-                        triangle_offset: direct_offset,
-                        output_triangle_count: rep.triangle_count,
-                        counter_index: None,
-                        reset_counter: false,
-                    },
-                    max_dispatch_dimension,
-                },
+                rep,
+                TriangleBuildWindow::full(rep, direct_offset),
                 &mut batch_commands,
             )?;
             direct_offset = direct_offset
@@ -329,34 +192,22 @@ pub(super) fn raytrace_streamed_artifacts(
         }
 
         let mut source_start = 0_u32;
-        let source_total = rep.source_triangle_count();
+        let source_total = rep.triangle_count;
         while source_start < source_total {
             let remaining = source_total - source_start;
-            let source_count = remaining.min(chunk_shape.triangle_capacity);
-            batch::build_triangle_window(
+            let source_count = remaining.min(triangle_capacity);
+            triangles.record(
                 viewer,
-                batch::TriangleWindowBuildInput {
-                    plan,
-                    rep,
-                    color_lut: plan.color_lut,
-                    triangle_buffer,
-                    visibility_counter_buffer: visibility
-                        .as_ref()
-                        .map(|visibility| (visibility.counter_buffer, visibility.counter_bytes)),
-                    ray_params: params,
-                    window: TriangleBuildWindow {
-                        source_triangle_start: source_start,
-                        source_triangle_count: source_count,
-                        triangle_offset: triangle_budget.direct_triangle_count,
-                        output_triangle_count: triangle_budget.visible_triangle_capacity,
-                        counter_index: Some(0),
-                        reset_counter: reset_visible_counter,
-                    },
-                    max_dispatch_dimension,
+                rep,
+                TriangleBuildWindow {
+                    source_triangle_start: source_start,
+                    source_triangle_count: source_count,
+                    triangle_offset: triangle_budget.direct_triangle_count,
+                    output_triangle_count: triangle_budget.visible_triangle_capacity,
+                    counter_index: Some(0),
                 },
                 &mut batch_commands,
             )?;
-            reset_visible_counter = false;
             source_start = source_start
                 .checked_add(source_count)
                 .ok_or_else(|| "streaming ray source window overflow".to_string())?;
@@ -366,9 +217,11 @@ pub(super) fn raytrace_streamed_artifacts(
         }
     }
 
-    if let Some(visibility) = &visibility {
-        let leaf_dispatch_args = leaf_dispatch_args
-            .ok_or_else(|| "streaming ray missing BVH leaf dispatch args".to_string())?;
+    let leaf_dispatch_args = if let Some(visibility) = &visibility {
+        let leaf_dispatch_args = metadata::create_dispatch_indirect_args(
+            viewer,
+            "ray.artifact.streaming.bvh_leaf_dispatch_args",
+        )?;
         metadata::finalize_streaming_metadata(
             viewer,
             metadata::FinalizeStreamingMetadataInput {
@@ -390,16 +243,11 @@ pub(super) fn raytrace_streamed_artifacts(
             },
             &mut batch_commands,
         )?;
-    }
-
-    let capacity_counts = PrimitiveCounts {
-        spheres: plan.sphere_count,
-        cylinders: plan.cylinder_count,
-        capsules: plan.capsule_count,
-        triangles: chunk_shape.triangle_capacity,
+        Some(leaf_dispatch_args)
+    } else {
+        None
     };
-    let primitive_count = capacity_counts.primitive_count()?;
-    let bvh_shape = bvh::bvh_shape_for(primitive_count)?;
+
     bvh::build_bvh(
         viewer,
         BvhBuildInput {
@@ -407,7 +255,7 @@ pub(super) fn raytrace_streamed_artifacts(
             bvh: bvh_buffers,
             metadata: primitive_metadata,
             leaf_dispatch_args,
-            shape: &bvh_shape,
+            shape: &chunk_shape.bvh,
             max_dispatch_dimension,
         },
         &mut batch_commands,
@@ -423,15 +271,15 @@ pub(super) fn raytrace_streamed_artifacts(
                 "direct_capacity"
             },
             batch_commands.len(),
-            source_stats.surface_rep_count,
+            plan.surface_rep_count,
             surface_window_count,
-            source_stats.direct_source_triangles,
-            source_stats.surface_source_triangles,
+            plan.direct_triangle_count(),
+            plan.surface_triangle_count,
             triangle_budget.direct_triangle_count,
             triangle_budget.visible_triangle_capacity,
-            chunk_shape.triangle_capacity,
-            primitive_count,
-            bvh_shape.node_count
+            triangle_capacity,
+            chunk_shape.primitive_capacity,
+            chunk_shape.bvh.node_count
         ),
     );
 
@@ -441,9 +289,9 @@ pub(super) fn raytrace_streamed_artifacts(
             params,
             primitives: primitive_buffers,
             bvh: bvh_buffers,
-            counts: capacity_counts,
+            counts: chunk_shape.counts,
             metadata: primitive_metadata,
-            bvh_node_count: bvh_shape.node_count,
+            bvh_node_count: chunk_shape.bvh.node_count,
             max_dispatch_dimension,
         },
         &mut batch_commands,
@@ -468,64 +316,12 @@ pub(super) fn raytrace_streamed_artifacts(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StreamingSourceStats {
-    direct_source_triangles: u32,
-    surface_source_triangles: u32,
-    surface_rep_count: u32,
-}
-
-fn streaming_source_stats(plan: &ArtifactPlan<'_>) -> Result<StreamingSourceStats, String> {
-    let mut stats = StreamingSourceStats {
-        direct_source_triangles: 0,
-        surface_source_triangles: 0,
-        surface_rep_count: 0,
-    };
-    for rep in &plan.triangle_reps {
-        if rep.visibility_counter_index.is_some() {
-            stats.surface_source_triangles = stats
-                .surface_source_triangles
-                .checked_add(rep.source_triangle_count())
-                .ok_or_else(|| {
-                    "streaming ray surface source triangle count overflow".to_string()
-                })?;
-            stats.surface_rep_count = stats
-                .surface_rep_count
-                .checked_add(1)
-                .ok_or_else(|| "streaming ray surface rep count overflow".to_string())?;
-        } else {
-            stats.direct_source_triangles = stats
-                .direct_source_triangles
-                .checked_add(rep.source_triangle_count())
-                .ok_or_else(|| "streaming ray direct source triangle count overflow".to_string())?;
-        }
-    }
-    Ok(stats)
-}
-
-fn direct_triangle_count(plan: &ArtifactPlan<'_>) -> Result<u32, String> {
-    plan.triangle_reps
-        .iter()
-        .filter(|rep| rep.visibility_counter_index.is_none())
-        .try_fold(0_u32, |count, rep| {
-            count
-                .checked_add(rep.triangle_count)
-                .ok_or_else(|| "streaming ray direct triangle count overflow".to_string())
-        })
-}
-
-fn has_visible_surface_triangles(plan: &ArtifactPlan<'_>) -> bool {
-    plan.triangle_reps
-        .iter()
-        .any(|rep| rep.visibility_counter_index.is_some())
-}
-
-pub(super) fn streaming_triangle_budget(
+fn streaming_triangle_budget(
     plan: &ArtifactPlan<'_>,
     triangle_capacity: u32,
 ) -> Result<StreamingTriangleBudget, String> {
-    let requested_direct_triangle_count = direct_triangle_count(plan)?;
-    let has_visible_surfaces = has_visible_surface_triangles(plan);
+    let requested_direct_triangle_count = plan.direct_triangle_count();
+    let has_visible_surfaces = plan.surface_rep_count > 0;
     let include_direct_triangles =
         !has_visible_surfaces || requested_direct_triangle_count < triangle_capacity;
     if requested_direct_triangle_count > triangle_capacity && !has_visible_surfaces {
@@ -561,12 +357,13 @@ use super::layout::{COLOR_LUT_STRIDE, STD_VERTEX_STRIDE};
 
 #[cfg(test)]
 use patinae_scene::{
-    RenderArtifactBufferDescriptor, RenderArtifactBufferRole, RenderArtifactPrimitiveTopology,
+    CornerOwners, MeshTopology, RenderArtifactBufferDescriptor, RenderArtifactBufferRole,
+    RenderArtifactDraw, RenderArtifactIndexCount, RenderArtifactIndexRange,
     RenderArtifactRepDescriptor, RenderArtifactRepKind, RenderArtifactSnapshotDescriptor,
 };
 
 #[cfg(test)]
-use super::{fixture_limits, handle, plan, scene_atoms_descriptor, triangles};
+use super::{fixture_limits, handle, plan, scene_atoms_descriptor};
 
 #[test]
 fn planner_selects_streaming_fallback_for_reported_3j3q_surface_capacity() {
@@ -593,31 +390,39 @@ fn planner_selects_streaming_fallback_for_reported_3j3q_surface_capacity() {
             RenderArtifactBufferDescriptor {
                 handle: handle(11),
                 role: RenderArtifactBufferRole::StdVertices,
-                size: source_vertices * STD_VERTEX_STRIDE,
+                size: source_triangles / 2 * STD_VERTEX_STRIDE,
                 stride: STD_VERTEX_STRIDE,
-                element_count: source_vertices,
+                element_count: source_triangles / 2,
             },
+            super::index_descriptor(111, source_vertices),
+            super::indexed_args_descriptor(12),
         ],
         reps: vec![RenderArtifactRepDescriptor {
             object_id: 1,
             rep_kind: RenderArtifactRepKind::Surface,
-            topology: RenderArtifactPrimitiveTopology::TriangleList,
             geometry: handle(11),
-            count: None,
-            indirect: Some(handle(12)),
-            element_count: 0,
-            max_element_count: source_vertices,
+            draw: RenderArtifactDraw::IndexedMesh(RenderArtifactIndexRange {
+                topology: MeshTopology::Triangles,
+                indices: handle(111),
+                first_index: 0,
+                first_vertex: 0,
+                base_vertex: 0,
+                vertex_count: (source_triangles / 2) as u32,
+                index_count: RenderArtifactIndexCount::Indirect {
+                    buffer: handle(12),
+                    capacity: (source_vertices) as u32,
+                },
+                owners: CornerOwners::Provoking,
+            }),
             atom_offset: 5,
             atom_count: 8,
             material_rgba: [0.5, 0.5, 0.5, 1.0],
             transparency: 0.5,
-            indexing: None,
         }],
     };
-    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
-    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+    let plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
 
-    assert_eq!(plan.triangle_count, source_triangles as u32);
+    assert_eq!(plan.counts.triangles, source_triangles as u32);
     assert_eq!(
         choose_artifact_ray_plan(&plan, &limits),
         ArtifactRayPlan::StreamingFallback
@@ -626,19 +431,20 @@ fn planner_selects_streaming_fallback_for_reported_3j3q_surface_capacity() {
         choose_streaming_chunk_shape(&plan, &limits, limits.max_compute_workgroups_per_dimension)
             .expect("streaming chunk shape");
 
-    assert!(shape.triangle_capacity < plan.triangle_count);
+    assert!(shape.counts.triangles < plan.counts.triangles);
     assert!(
-        u64::from(shape.triangle_capacity) * std::mem::size_of::<ArtifactTriangle>() as u64
+        u64::from(shape.counts.triangles) * std::mem::size_of::<ArtifactTriangle>() as u64
             <= limits.max_storage_buffer_binding_size
     );
 }
 
-#[test]
-fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
-    let direct_triangles = 64_u64;
-    let surface_triangles = 64_u64;
+#[cfg(test)]
+fn mixed_triangle_snapshot(
+    direct_triangles: u64,
+    surface_triangles: u64,
+) -> RenderArtifactSnapshotDescriptor {
     let limits = fixture_limits(4_294_967_296, 2_147_483_647);
-    let snapshot = RenderArtifactSnapshotDescriptor {
+    RenderArtifactSnapshotDescriptor {
         snapshot_id: 1,
         layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
         scene_generation: 7,
@@ -669,125 +475,78 @@ fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
                 stride: STD_VERTEX_STRIDE,
                 element_count: surface_triangles * 3,
             },
+            super::index_descriptor(111, direct_triangles * 3),
+            super::index_descriptor(112, surface_triangles * 3),
+            super::indexed_args_descriptor(13),
         ],
         reps: vec![
             RenderArtifactRepDescriptor {
                 object_id: 1,
                 rep_kind: RenderArtifactRepKind::Cartoon,
-                topology: RenderArtifactPrimitiveTopology::TriangleList,
                 geometry: handle(11),
-                count: None,
-                indirect: None,
-                element_count: direct_triangles * 3,
-                max_element_count: direct_triangles * 3,
+                draw: RenderArtifactDraw::IndexedMesh(RenderArtifactIndexRange {
+                    topology: MeshTopology::Triangles,
+                    indices: handle(111),
+                    first_index: 0,
+                    first_vertex: 0,
+                    base_vertex: 0,
+                    vertex_count: (direct_triangles * 3) as u32,
+                    index_count: RenderArtifactIndexCount::Direct((direct_triangles * 3) as u32),
+                    owners: CornerOwners::PerCorner,
+                }),
                 atom_offset: 5,
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.0,
-                indexing: None,
             },
             RenderArtifactRepDescriptor {
                 object_id: 1,
                 rep_kind: RenderArtifactRepKind::Surface,
-                topology: RenderArtifactPrimitiveTopology::TriangleList,
                 geometry: handle(12),
-                count: None,
-                indirect: Some(handle(13)),
-                element_count: 0,
-                max_element_count: surface_triangles * 3,
+                draw: RenderArtifactDraw::IndexedMesh(RenderArtifactIndexRange {
+                    topology: MeshTopology::Triangles,
+                    indices: handle(112),
+                    first_index: 0,
+                    first_vertex: 0,
+                    base_vertex: 0,
+                    vertex_count: (surface_triangles * 3) as u32,
+                    index_count: RenderArtifactIndexCount::Indirect {
+                        buffer: handle(13),
+                        capacity: (surface_triangles * 3) as u32,
+                    },
+                    owners: CornerOwners::Provoking,
+                }),
                 atom_offset: 5,
                 atom_count: 8,
                 material_rgba: [0.5, 0.5, 0.5, 1.0],
                 transparency: 0.5,
-                indexing: None,
             },
         ],
-    };
-    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
-    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+    }
+}
+
+#[test]
+fn streaming_chunk_uses_storage_limit_not_largest_source_rep() {
+    let direct_triangles = 64;
+    let snapshot = mixed_triangle_snapshot(direct_triangles, 64);
+    let limits = snapshot.device_limits;
+    let plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
 
     let shape =
         choose_streaming_chunk_shape(&plan, &limits, limits.max_compute_workgroups_per_dimension)
             .expect("streaming chunk shape");
-    let budget = streaming_triangle_budget(&plan, shape.triangle_capacity).expect("budget");
+    let budget = streaming_triangle_budget(&plan, shape.counts.triangles).expect("budget");
 
-    assert!(shape.triangle_capacity > direct_triangles as u32);
+    assert!(shape.counts.triangles > direct_triangles as u32);
     assert!(budget.include_direct_triangles);
     assert!(budget.visible_triangle_capacity > 0);
 }
 
 #[test]
 fn streaming_budget_reserves_surface_capacity_when_direct_fills_chunk() {
-    let direct_triangles = 64_u64;
-    let surface_triangles = 64_u64;
-    let limits = fixture_limits(4_294_967_296, 2_147_483_647);
-    let snapshot = RenderArtifactSnapshotDescriptor {
-        snapshot_id: 1,
-        layout_version: patinae_render::RENDER_ARTIFACT_LAYOUT_VERSION,
-        scene_generation: 7,
-        scene_bounds_min: [0.0, 0.0, 0.0],
-        scene_bounds_max: [1.0, 1.0, 1.0],
-        cull_pass_initialized: true,
-        device_limits: limits,
-        buffers: vec![
-            RenderArtifactBufferDescriptor {
-                handle: handle(10),
-                role: RenderArtifactBufferRole::SceneColorLut,
-                size: 64,
-                stride: COLOR_LUT_STRIDE,
-                element_count: 1,
-            },
-            scene_atoms_descriptor(90, 16),
-            RenderArtifactBufferDescriptor {
-                handle: handle(11),
-                role: RenderArtifactBufferRole::StdVertices,
-                size: direct_triangles * 3 * STD_VERTEX_STRIDE,
-                stride: STD_VERTEX_STRIDE,
-                element_count: direct_triangles * 3,
-            },
-            RenderArtifactBufferDescriptor {
-                handle: handle(12),
-                role: RenderArtifactBufferRole::StdVertices,
-                size: surface_triangles * 3 * STD_VERTEX_STRIDE,
-                stride: STD_VERTEX_STRIDE,
-                element_count: surface_triangles * 3,
-            },
-        ],
-        reps: vec![
-            RenderArtifactRepDescriptor {
-                object_id: 1,
-                rep_kind: RenderArtifactRepKind::Cartoon,
-                topology: RenderArtifactPrimitiveTopology::TriangleList,
-                geometry: handle(11),
-                count: None,
-                indirect: None,
-                element_count: direct_triangles * 3,
-                max_element_count: direct_triangles * 3,
-                atom_offset: 5,
-                atom_count: 8,
-                material_rgba: [0.5, 0.5, 0.5, 1.0],
-                transparency: 0.0,
-                indexing: None,
-            },
-            RenderArtifactRepDescriptor {
-                object_id: 1,
-                rep_kind: RenderArtifactRepKind::Surface,
-                topology: RenderArtifactPrimitiveTopology::TriangleList,
-                geometry: handle(12),
-                count: None,
-                indirect: Some(handle(13)),
-                element_count: 0,
-                max_element_count: surface_triangles * 3,
-                atom_offset: 5,
-                atom_count: 8,
-                material_rgba: [0.5, 0.5, 0.5, 1.0],
-                transparency: 0.5,
-                indexing: None,
-            },
-        ],
-    };
-    let mut plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
-    triangles::prepare_triangle_gpu_metadata(&mut plan).expect("surface metadata");
+    let direct_triangles = 64;
+    let snapshot = mixed_triangle_snapshot(direct_triangles, 64);
+    let plan = plan::plan_artifact_primitives(&snapshot).expect("plan");
 
     let budget =
         streaming_triangle_budget(&plan, direct_triangles as u32).expect("surface-first budget");

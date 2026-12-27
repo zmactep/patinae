@@ -926,8 +926,10 @@ pub enum RenderArtifactBufferRole {
     StdVertices,
     InstanceCount,
     IndirectDraw,
-    /// Absolute u32 indices into the associated StdVertices buffer.
-    TriangleIndices,
+    /// Unsigned 32-bit corner indices.
+    Indices,
+    /// Five words of indexed draw arguments, starting with the index count.
+    IndexedIndirectDraw,
 }
 
 /// Displayed representation kind for renderer artifact snapshots.
@@ -945,14 +947,26 @@ pub enum RenderArtifactRepKind {
     Other,
 }
 
-/// Primitive topology represented by renderer artifact buffers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RenderArtifactPrimitiveTopology {
-    SphereInstances,
-    CylinderInstances,
-    LineInstances,
-    TriangleList,
-    LineList,
+/// Analytic primitive types in instance buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderArtifactInstanceTopology {
+    Spheres,
+    Cylinders,
+    Lines,
+}
+
+/// Group consecutive indices into triangles or line segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeshTopology {
+    Triangles,
+    Lines,
+}
+
+/// Source of the owner and flags for each corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CornerOwners {
+    PerCorner,
+    Provoking,
 }
 
 /// Renderer-owned buffer exposed as a command-scoped GPU handle.
@@ -965,35 +979,49 @@ pub struct RenderArtifactBufferDescriptor {
     pub element_count: u64,
 }
 
-/// The draw reads corner indices starting at `first_index`. Each absolute index
-/// lies in `first_vertex..first_vertex + vertex_count` of the geometry buffer.
-/// For surfaces the first corner carries both atom owners of the triangle.
+/// Source of the index count. Only the count is dynamic for an indirect draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderArtifactIndexCount {
+    Direct(u32),
+    Indirect { buffer: GpuHandle, capacity: u32 },
+}
+
+/// An index range with a signed base and an absolute vertex window.
+///
+/// Each index plus the base must lie in the declared half-open vertex range.
+/// Both offsets count elements in the original buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderArtifactIndexRange {
     pub indices: GpuHandle,
     pub first_index: u32,
+    pub index_count: RenderArtifactIndexCount,
+    pub base_vertex: i32,
     pub first_vertex: u32,
     pub vertex_count: u32,
+    pub topology: MeshTopology,
+    pub owners: CornerOwners,
 }
 
-/// One displayed representation in a render artifact snapshot.
-///
-/// `element_count` is the direct draw/dispatch count when no count or indirect
-/// buffer is present. `max_element_count` is the backing capacity. If `count`
-/// or `indirect` is present, that buffer is authoritative for GPU-side culling
-/// or draw count and `element_count` may be zero.
+/// Geometry and count sources for one draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderArtifactDraw {
+    Instances {
+        topology: RenderArtifactInstanceTopology,
+        count: Option<GpuHandle>,
+        indirect: Option<GpuHandle>,
+        element_count: u64,
+        max_element_count: u64,
+    },
+    IndexedMesh(RenderArtifactIndexRange),
+}
+
+/// One draw in display order. Several draws may share geometry and indices.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderArtifactRepDescriptor {
     pub object_id: u32,
     pub rep_kind: RenderArtifactRepKind,
-    pub topology: RenderArtifactPrimitiveTopology,
     pub geometry: GpuHandle,
-    #[serde(default)]
-    pub indexing: Option<RenderArtifactIndexRange>,
-    pub count: Option<GpuHandle>,
-    pub indirect: Option<GpuHandle>,
-    pub element_count: u64,
-    pub max_element_count: u64,
+    pub draw: RenderArtifactDraw,
     pub atom_offset: u32,
     pub atom_count: u32,
     pub material_rgba: [f32; 4],

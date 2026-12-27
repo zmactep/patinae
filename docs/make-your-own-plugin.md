@@ -975,21 +975,43 @@ ctx.viewer
     .map_err(CmdError::execution)?;
 ```
 
-Artifact layout v4 exposes renderer buffers through command-scoped GPU handles.
-Check the layout version before interpreting the descriptors. Instance draws
-use roles such as `SphereInstances`, `StickInstances`, and `LineInstances`.
-The `count` or `indirect` buffer supplies the draw count when present.
-Otherwise use `element_count`.
+Artifact layout v5 requires runtime wire 26. Rebuild all dynamic plugins
+against the matching SDK. The host rejects a mismatched SDK at load time.
+The C ABI remains at 8. Check `layout_version` before reading any descriptor
+and reject unknown versions. Close the snapshot after use. GPU handles are
+command-scoped and must not be cached across commands or renderer updates.
 
-For a triangle list, `geometry` refers to 24-byte `StdVertices`. When
-`indexing` is absent, consecutive triples form triangles. When it is present,
-read `element_count` unsigned 32-bit corners from `indexing.indices` (role
-`TriangleIndices`), beginning at `first_index`. Each index is absolute in the
-geometry buffer and lies in `first_vertex..first_vertex + vertex_count`.
-Several draws can share a buffer. Use the specified ranges when binding or
-reading a draw. For indexed surfaces, all three corners use the first
-corner's atom owner and flags. Cartoon and ribbon preserve each corner's
-attributes. Close the snapshot after use. Its handles expire with the command.
+Each entry in `reps` describes one draw in display order. Match on `draw`.
+
+- `RenderArtifactDraw::Instances` carries a topology of `Spheres`, `Cylinders`
+  or `Lines`. The `geometry` handle refers to the corresponding instance
+  buffer. Use the `count` or `indirect` buffer when present, otherwise
+  `element_count`. Respect `max_element_count`.
+- `RenderArtifactDraw::IndexedMesh(range)` always uses two buffers.
+  `geometry` holds 24-byte `StdVertices` and `range.indices` holds 4-byte
+  unsigned `Indices`. Check the roles, strides and physical sizes. Each
+  triangle consumes three indices and each line segment consumes two.
+  The `topology` field selects `MeshTopology::Triangles` or `MeshTopology::Lines`.
+
+`RenderArtifactIndexCount::Direct(n)` supplies the exact index count.
+`Indirect { buffer, capacity }` supplies a 20-byte `IndexedIndirectDraw`
+record with index count, instance count, first index, signed base vertex and
+first instance, in that order. Only the first word is dynamic. Use the
+descriptor for offsets and apply them once. Validate the count against
+`capacity` and require a whole number of primitives. Capacity can include
+unused space.
+
+Offsets and counts are in elements. For corner `i`, compute
+`indices[first_index + i] + base_vertex` in signed, widened arithmetic.
+The result must lie in the absolute half-open window
+`first_vertex..first_vertex + vertex_count`. Check both buffer ranges for
+overflow and out-of-bounds access. Several draws can reuse the same index
+range with different bases. Process every draw independently.
+
+With `CornerOwners::PerCorner`, use each vertex's own `group_id` and `flags`.
+With `CornerOwners::Provoking`, use the first indexed vertex's owner and
+flags for the entire primitive. Positions and normals always come from
+the individual vertices. This preserves ownership on shared surface edges.
 
 The portable GPU runtime is exposed through `ViewerLike` methods such as
 `gpu_device_limits_for_plugins`, `gpu_create_buffer`, `gpu_write_buffer`,

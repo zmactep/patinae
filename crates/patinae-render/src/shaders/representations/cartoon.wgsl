@@ -129,9 +129,7 @@ fn vs_pull_reverse(
         out.world_pos = vec3<f32>(0.0, 0.0, 0.0);
         return out;
     }
-    var vertex = vid;
-    if pull_meta.w != 0u { vertex = pull_indices[vid]; }
-    let v = pull_verts[vertex];
+    let v = pull_verts[pull_indices[vid]];
     return cartoon_vs_out(vec3<f32>(v.px, v.py, v.pz), v.normal_oct, v.group_id, v.flags);
 }
 

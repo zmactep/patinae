@@ -5,6 +5,7 @@ pub(crate) const EDGE_DETECT: &str = include_str!("shaders/edge_detect.wgsl");
 pub(crate) const COMPOSITE: &str = include_str!("shaders/composite.wgsl");
 pub(crate) const STANDALONE_DOWNSAMPLE: &str = include_str!("shaders/downsample_texture.wgsl");
 
+const ARTIFACT_INSTANCE: &str = include_str!("shaders/artifacts/instance.wgsl");
 const ARTIFACT_COLOR: &str = include_str!("shaders/artifacts/color.wgsl");
 const ARTIFACT_TRIANGLE_STORAGE: &str = include_str!("shaders/artifacts/triangle_storage.wgsl");
 const ARTIFACT_STD_VERTEX: &str = include_str!("shaders/artifacts/std_vertex.wgsl");
@@ -23,6 +24,7 @@ const ARTIFACT_RAYTRACE_OUTPUT_BUFFER: &str =
     include_str!("shaders/artifacts/raytrace_output_buffer.wgsl");
 pub(crate) const ARTIFACT_DOWNSAMPLE: &str = include_str!("shaders/artifacts/downsample.wgsl");
 
+const INCLUDE_ARTIFACT_INSTANCE: &str = "// {{INCLUDE_ARTIFACT_INSTANCE}}";
 const INCLUDE_ARTIFACT_COLOR: &str = "// {{INCLUDE_ARTIFACT_COLOR}}";
 const INCLUDE_ARTIFACT_TRIANGLE: &str = "// {{INCLUDE_ARTIFACT_TRIANGLE}}";
 const INCLUDE_ARTIFACT_STD_VERTEX: &str = "// {{INCLUDE_ARTIFACT_STD_VERTEX}}";
@@ -62,6 +64,7 @@ pub(crate) fn artifact_raytrace_output_buffer() -> String {
 
 fn expand_artifact(source: &str) -> String {
     source
+        .replace(INCLUDE_ARTIFACT_INSTANCE, ARTIFACT_INSTANCE)
         .replace(INCLUDE_ARTIFACT_COLOR, ARTIFACT_COLOR)
         .replace(INCLUDE_ARTIFACT_TRIANGLE, ARTIFACT_TRIANGLE_STORAGE)
         .replace(INCLUDE_ARTIFACT_STD_VERTEX, ARTIFACT_STD_VERTEX)

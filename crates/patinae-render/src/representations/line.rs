@@ -148,31 +148,6 @@ impl LineRep {
         self.line_width_px == 1.0
     }
 
-    pub fn cull_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.gpu.cull_bind_group()
-    }
-
-    pub fn instance_capacity_count(&self) -> u32 {
-        self.gpu.instance_capacity_count()
-    }
-
-    pub(crate) fn export_instances(
-        &self,
-    ) -> Option<(
-        &wgpu::Buffer,
-        Option<&wgpu::Buffer>,
-        Option<&wgpu::Buffer>,
-        u32,
-    )> {
-        let buffer = self.gpu.compacted_instance_buffer()?;
-        Some((
-            buffer,
-            self.gpu.raw_count_buffer(),
-            self.gpu.indirect_buffer(),
-            self.gpu.instance_capacity_count(),
-        ))
-    }
-
     pub fn cull_upper_bound(&self) -> Option<u32> {
         self.last_bond_count.map(|n| n.saturating_mul(3))
     }
@@ -198,6 +173,10 @@ impl LineRep {
 }
 
 impl Representation for LineRep {
+    fn instance_buffers(&self) -> Option<&CullableBuffers> {
+        Some(&self.gpu)
+    }
+
     fn kind(&self) -> RepKind {
         RepKind::Line
     }

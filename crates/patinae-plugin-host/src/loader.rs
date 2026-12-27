@@ -73,8 +73,8 @@ use patinae_scene::{
     GpuTextureSampleType, GpuTextureUsage, GpuTextureViewDescriptor, GpuTextureViewDimension,
     GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexState, GpuVertexStepMode,
     KeyBindings, RenderArtifactBufferDescriptor, RenderArtifactBufferRole,
-    RenderArtifactPrimitiveTopology, RenderArtifactRepDescriptor, RenderArtifactRepKind,
-    RenderArtifactSnapshotDescriptor, Session, ViewerLike,
+    RenderArtifactRepDescriptor, RenderArtifactRepKind, RenderArtifactSnapshotDescriptor, Session,
+    ViewerLike,
 };
 use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue, SideEffectCategory};
 use serde::{de::DeserializeOwned, Serialize};
@@ -2141,7 +2141,7 @@ struct HostCommandRuntimeState<'a> {
     streams: Vec<HostTraceGeometryStream>,
     gpu_handles: GpuHandleRegistry,
     gpu_cache: SharedGpuPluginCache,
-    snapshots: Vec<HostRenderArtifactSnapshot>,
+    open_snapshot_ids: Vec<u64>,
     next_stream_id: u64,
     next_snapshot_id: u64,
 }
@@ -2170,7 +2170,7 @@ impl<'a> HostCommandRuntimeState<'a> {
             streams: Vec::new(),
             gpu_handles: GpuHandleRegistry::new(),
             gpu_cache,
-            snapshots: Vec::new(),
+            open_snapshot_ids: Vec::new(),
             next_stream_id: 1,
             next_snapshot_id: 1,
         }
@@ -2448,140 +2448,60 @@ impl<'a> HostCommandRuntimeState<'a> {
             .wrapping_add(self.viewer.movie().generation().rotate_left(2));
         let mut captured = None;
         self.viewer.visit_render_artifacts(&mut |snapshot| {
-            let buffers = snapshot
-                .buffers
-                .iter()
-                .map(|buffer| HostRenderArtifactBuffer {
-                    role: map_render_artifact_buffer_role(buffer.role),
-                    buffer: buffer.buffer.clone(),
+            // The command registry owns the handles. Only the ID is needed for close.
+            let mut buffer_descriptors = Vec::with_capacity(snapshot.buffers.len());
+            for buffer in snapshot.buffers {
+                let role = map_render_artifact_buffer_role(buffer.role);
+                let handle = self.gpu_handles.insert_buffer(
+                    buffer.buffer.clone(),
+                    buffer.size,
+                    render_artifact_buffer_usage(role),
+                );
+                buffer_descriptors.push(RenderArtifactBufferDescriptor {
+                    handle,
+                    role,
                     size: buffer.size,
                     stride: buffer.stride,
                     element_count: buffer.element_count,
-                })
-                .collect();
-            let reps = snapshot
-                .reps
-                .iter()
-                .copied()
-                .map(|rep| HostRenderArtifactRep {
+                });
+            }
+
+            let mut rep_descriptors = Vec::with_capacity(snapshot.reps.len());
+            let handle = |index: usize| {
+                buffer_descriptors
+                    .get(index)
+                    .map(|d| d.handle)
+                    .ok_or_else(|| format!("render artifact referenced missing buffer {index}"))
+            };
+            for rep in snapshot.reps {
+                rep_descriptors.push(RenderArtifactRepDescriptor {
                     object_id: rep.object_id,
                     rep_kind: map_render_artifact_rep_kind(rep.rep_kind),
-                    topology: map_render_artifact_topology(rep.topology),
-                    geometry_buffer_index: rep.geometry_buffer_index,
-                    indexing: rep.indexing,
-                    count_buffer_index: rep.count_buffer_index,
-                    indirect_buffer_index: rep.indirect_buffer_index,
-                    element_count: rep.element_count,
-                    max_element_count: rep.max_element_count,
+                    geometry: handle(rep.geometry_buffer_index)?,
+                    draw: map_render_artifact_draw(rep.draw, handle)?,
                     atom_offset: rep.atom_offset,
                     atom_count: rep.atom_count,
                     material_rgba: rep.material_rgba,
                     transparency: rep.transparency,
-                })
-                .collect();
-            captured = Some(HostRenderArtifactSnapshot {
-                id: snapshot_id,
+                });
+            }
+
+            captured = Some(RenderArtifactSnapshotDescriptor {
+                snapshot_id,
                 layout_version: snapshot.layout_version,
                 scene_generation,
                 scene_bounds_min: snapshot.scene_bounds_min,
                 scene_bounds_max: snapshot.scene_bounds_max,
                 cull_pass_initialized: snapshot.cull_pass_initialized,
-                buffers,
-                reps,
+                device_limits: limits,
+                buffers: buffer_descriptors,
+                reps: rep_descriptors,
             });
             Ok(())
         })?;
-
-        let snapshot = captured
+        let descriptor = captured
             .ok_or_else(|| "renderer did not provide a render artifact snapshot".to_string())?;
-        let mut buffer_descriptors = Vec::with_capacity(snapshot.buffers.len());
-        for buffer in &snapshot.buffers {
-            let handle = self.gpu_handles.insert_buffer(
-                buffer.buffer.clone(),
-                buffer.size,
-                render_artifact_buffer_usage(buffer.role),
-            );
-            buffer_descriptors.push(RenderArtifactBufferDescriptor {
-                handle,
-                role: buffer.role,
-                size: buffer.size,
-                stride: buffer.stride,
-                element_count: buffer.element_count,
-            });
-        }
-
-        let mut rep_descriptors = Vec::with_capacity(snapshot.reps.len());
-        for rep in &snapshot.reps {
-            let geometry = buffer_descriptors
-                .get(rep.geometry_buffer_index)
-                .ok_or_else(|| {
-                    "render artifact rep referenced missing geometry buffer".to_string()
-                })?
-                .handle;
-            let count = rep
-                .count_buffer_index
-                .map(|index| {
-                    buffer_descriptors
-                        .get(index)
-                        .map(|descriptor| descriptor.handle)
-                        .ok_or_else(|| {
-                            "render artifact rep referenced missing count buffer".to_string()
-                        })
-                })
-                .transpose()?;
-            let indirect = rep
-                .indirect_buffer_index
-                .map(|index| {
-                    buffer_descriptors
-                        .get(index)
-                        .map(|descriptor| descriptor.handle)
-                        .ok_or_else(|| {
-                            "render artifact rep referenced missing indirect buffer".to_string()
-                        })
-                })
-                .transpose()?;
-            rep_descriptors.push(RenderArtifactRepDescriptor {
-                object_id: rep.object_id,
-                rep_kind: rep.rep_kind,
-                topology: rep.topology,
-                geometry,
-                indexing: rep
-                    .indexing
-                    .map(|range| {
-                        let buffer = buffer_descriptors
-                            .get(range.index_buffer_index)
-                            .ok_or("render artifact rep referenced missing index buffer")?;
-                        Ok::<_, String>(patinae_scene::RenderArtifactIndexRange {
-                            indices: buffer.handle,
-                            first_index: range.first_index,
-                            first_vertex: range.first_vertex,
-                            vertex_count: range.vertex_count,
-                        })
-                    })
-                    .transpose()?,
-                count,
-                indirect,
-                element_count: rep.element_count,
-                max_element_count: rep.max_element_count,
-                atom_offset: rep.atom_offset,
-                atom_count: rep.atom_count,
-                material_rgba: rep.material_rgba,
-                transparency: rep.transparency,
-            });
-        }
-
-        let descriptor = RenderArtifactSnapshotDescriptor {
-            snapshot_id,
-            layout_version: snapshot.layout_version,
-            scene_generation: snapshot.scene_generation,
-            scene_bounds_min: snapshot.scene_bounds_min,
-            scene_bounds_max: snapshot.scene_bounds_max,
-            cull_pass_initialized: snapshot.cull_pass_initialized,
-            device_limits: limits,
-            buffers: buffer_descriptors,
-            reps: rep_descriptors,
-        };
-        self.snapshots.push(snapshot);
+        self.open_snapshot_ids.push(snapshot_id);
         Ok(WireCommandRuntimeValue::RenderArtifactSnapshotOpened(
             descriptor,
         ))
@@ -2593,11 +2513,11 @@ impl<'a> HostCommandRuntimeState<'a> {
     ) -> Result<WireCommandRuntimeValue, String> {
         self.ensure_requirement(CommandRuntimeRequirements::RENDER_ARTIFACTS)?;
         let index = self
-            .snapshots
+            .open_snapshot_ids
             .iter()
-            .position(|snapshot| snapshot.id == snapshot_id)
+            .position(|&id| id == snapshot_id)
             .ok_or_else(|| format!("render artifact snapshot {snapshot_id} was not open"))?;
-        self.snapshots.swap_remove(index);
+        self.open_snapshot_ids.swap_remove(index);
         Ok(WireCommandRuntimeValue::RenderArtifactSnapshotClosed)
     }
 
@@ -3898,41 +3818,6 @@ impl<'a> HostCommandRuntimeState<'a> {
 struct HostTraceGeometryStream {
     id: u64,
     chunks: VecDeque<Vec<u8>>,
-}
-
-struct HostRenderArtifactSnapshot {
-    id: u64,
-    layout_version: u32,
-    scene_generation: u64,
-    scene_bounds_min: [f32; 3],
-    scene_bounds_max: [f32; 3],
-    cull_pass_initialized: bool,
-    buffers: Vec<HostRenderArtifactBuffer>,
-    reps: Vec<HostRenderArtifactRep>,
-}
-
-struct HostRenderArtifactBuffer {
-    role: RenderArtifactBufferRole,
-    buffer: wgpu::Buffer,
-    size: u64,
-    stride: u64,
-    element_count: u64,
-}
-
-struct HostRenderArtifactRep {
-    object_id: u32,
-    rep_kind: RenderArtifactRepKind,
-    topology: RenderArtifactPrimitiveTopology,
-    geometry_buffer_index: usize,
-    indexing: Option<patinae_render::RenderArtifactIndexRange>,
-    count_buffer_index: Option<usize>,
-    indirect_buffer_index: Option<usize>,
-    element_count: u64,
-    max_element_count: u64,
-    atom_offset: u32,
-    atom_count: u32,
-    material_rgba: [f32; 4],
-    transparency: f32,
 }
 
 #[derive(Clone)]

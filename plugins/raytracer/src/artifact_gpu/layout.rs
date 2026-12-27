@@ -32,7 +32,7 @@ const _: () = assert!(std::mem::size_of::<ArtifactTriangle>() == 80);
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct ArtifactTriangleParams {
-    pub(super) vertex_capacity: u32,
+    pub(super) corner_capacity: u32,
     pub(super) triangle_offset: u32,
     pub(super) source_triangle_start: u32,
     pub(super) output_triangle_count: u32,
@@ -48,14 +48,12 @@ const _: () = assert!(std::mem::size_of::<ArtifactTriangleParams>() == 64);
 /// How a triangle shader reads corners. Mirrors `TriangleSource` in
 /// `shaders/artifacts/std_vertex.wgsl`.
 ///
-/// `index_mode == 0` reads corner `c` as vertex `c`. Otherwise corner `c` reads
-/// `triangle_indices[index_word_base + c]`, a vertex index that must lie in
-/// `[vertex_begin, vertex_end)`. Vertex words are addressed relative to the
-/// bound geometry range, which starts at word `vertex_word_base`.
+/// Add the signed base to each raw index before validating the absolute
+/// vertex window. The storage binding starts at word `vertex_word_base`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub(super) struct TriangleSourceParams {
-    pub(super) index_mode: u32,
+    pub(super) base_vertex: i32,
     pub(super) index_word_base: u32,
     pub(super) vertex_word_base: u32,
     pub(super) vertex_begin: u32,
@@ -72,7 +70,7 @@ const _: () = assert!(std::mem::size_of::<TriangleSourceParams>() == 32);
 pub(super) struct ArtifactVisibleTriangleParams {
     pub(super) view_matrix: [[f32; 4]; 4],
     pub(super) proj_matrix: [[f32; 4]; 4],
-    pub(super) source_vertex_count: u32,
+    pub(super) source_corner_count: u32,
     pub(super) source_triangle_start: u32,
     pub(super) source_triangle_count: u32,
     pub(super) triangle_offset: u32,
@@ -91,41 +89,15 @@ const _: () = assert!(std::mem::size_of::<ArtifactVisibleTriangleParams>() == 20
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ArtifactSphereParams {
+pub(super) struct ArtifactInstanceParams {
     pub(super) instance_capacity: u32,
-    pub(super) sphere_offset: u32,
+    pub(super) output_offset: u32,
     pub(super) atom_offset: u32,
     pub(super) rep_slot: u32,
     pub(super) transparency: f32,
+    pub(super) line_radius: f32,
     pub(super) dispatch_width: u32,
     pub(super) _pad0: u32,
-    pub(super) _pad1: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ArtifactCylinderParams {
-    pub(super) instance_capacity: u32,
-    pub(super) cylinder_offset: u32,
-    pub(super) atom_offset: u32,
-    pub(super) rep_slot: u32,
-    pub(super) transparency: f32,
-    pub(super) radius: f32,
-    pub(super) dispatch_width: u32,
-    pub(super) _pad0: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ArtifactCapsuleParams {
-    pub(super) instance_capacity: u32,
-    pub(super) capsule_offset: u32,
-    pub(super) atom_offset: u32,
-    pub(super) rep_slot: u32,
-    pub(super) transparency: f32,
-    pub(super) dispatch_width: u32,
-    pub(super) _pad0: u32,
-    pub(super) _pad1: u32,
 }
 
 #[repr(C)]
@@ -203,7 +175,7 @@ pub(super) struct PrimitiveBuffers {
     pub(super) triangles: GpuHandle,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct PrimitiveCounts {
     pub(super) spheres: u32,
     pub(super) cylinders: u32,
