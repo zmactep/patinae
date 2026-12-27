@@ -37,6 +37,14 @@ impl RepColorDefaults {
             ellipsoid: settings.ellipsoid.color,
         }
     }
+
+    fn cartoon_for(&self, atom: &Atom) -> ColorValue {
+        if AtomColorTarget::NUCLEIC_CARTOON.applies_to(atom.state.flags) {
+            ColorResolver::inherited(self.cartoon_nucleic, self.cartoon)
+        } else {
+            self.cartoon
+        }
+    }
 }
 
 /// Resolves molecular color values to final RGBA values.
@@ -156,8 +164,17 @@ impl<'a> ColorResolver<'a> {
         self.resolve_layers(atom, assigned, global, ColorValue::ELEMENT)
     }
 
+    fn resolve_backbone_color(
+        &self,
+        atom: &Atom,
+        assigned: ColorValue,
+        global: ColorValue,
+    ) -> [f32; 4] {
+        self.resolve_layers(atom, assigned, global, ColorValue::CHAIN)
+    }
+
     pub fn resolve_cartoon_with_default(&self, atom: &Atom, global: ColorValue) -> [f32; 4] {
-        self.resolve_layers(atom, atom.repr.colors.cartoon, global, ColorValue::CHAIN)
+        self.resolve_backbone_color(atom, atom.repr.colors.cartoon, global)
     }
 
     pub fn resolve_cartoon_with_defaults(
@@ -165,12 +182,25 @@ impl<'a> ColorResolver<'a> {
         atom: &Atom,
         defaults: &RepColorDefaults,
     ) -> [f32; 4] {
-        let global = if AtomColorTarget::NUCLEIC_CARTOON.applies_to(atom.state.flags) {
-            Self::inherited(defaults.cartoon_nucleic, defaults.cartoon)
+        self.resolve_cartoon_with_default(atom, defaults.cartoon_for(atom))
+    }
+
+    #[cfg(feature = "render-bridge")]
+    pub(crate) fn resolve_backbone_colors(
+        &self,
+        atom: &Atom,
+        defaults: &RepColorDefaults,
+    ) -> ([f32; 4], [f32; 4]) {
+        let colors = &atom.repr.colors;
+        let global = defaults.cartoon_for(atom);
+        let cartoon = self.resolve_cartoon_with_default(atom, global);
+        // Avoid a second palette lookup per atom when the two layers agree.
+        let ribbon = if colors.ribbon == colors.cartoon && defaults.ribbon == global {
+            cartoon
         } else {
-            defaults.cartoon
+            self.resolve_backbone_color(atom, colors.ribbon, defaults.ribbon)
         };
-        self.resolve_cartoon_with_default(atom, global)
+        (cartoon, ribbon)
     }
 
     fn resolve_by_residue_type(&self, atom: &Atom) -> Color {

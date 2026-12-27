@@ -21,6 +21,7 @@ use patinae_settings::ResolvedSettings;
 
 use super::backbone::{flags as bb_flags, BackboneAtom};
 use super::utils::{is_helix, normalize_safe, smooth};
+use super::CartoonMode;
 use crate::compute::cartoon_extrude::ExtrudePointGpu;
 use crate::render_input::SceneLod;
 
@@ -194,19 +195,35 @@ pub fn from_lod(lod: SceneLod) -> (PipelineSettings, GeomSettings) {
     (p, g)
 }
 
-pub fn from_resolved_settings(
+pub(super) fn from_resolved_settings(
     settings: &ResolvedSettings,
     lod: SceneLod,
+    mode: CartoonMode,
 ) -> (PipelineSettings, GeomSettings) {
     let (mut p, mut g) = from_lod(lod);
     let c = &settings.cartoon;
 
-    if c.sampling > 0 {
-        p.sampling = (c.sampling as u32).max(1);
+    // Apply only the active representation's overrides to the shared LOD defaults.
+    let (sampling, power, power_b, throw, radius) = match mode {
+        CartoonMode::Cartoon => (c.sampling, c.power, c.power_b, c.throw, c.loop_radius),
+        CartoonMode::Ribbon => {
+            g.uniform_tube = true;
+            let r = &settings.ribbon;
+            (r.sampling, r.power, r.power_b, r.throw, r.radius)
+        }
+    };
+    if sampling > 0 {
+        p.sampling = sampling as u32;
     }
-    p.power_a = c.power.max(0.0);
-    p.power_b = c.power_b.max(0.0);
-    p.throw_factor = c.throw.max(0.0);
+    if radius > 0.0 {
+        g.loop_radius = radius;
+    }
+    p.power_a = power.max(0.0);
+    p.power_b = power_b.max(0.0);
+    p.throw_factor = throw.max(0.0);
+    if mode == CartoonMode::Ribbon {
+        return (p, g);
+    }
     p.flat_cycles = c.flat_cycles.max(0) as u32;
     p.smooth_first = c.smooth_first.max(0) as u32;
     p.smooth_last = c.smooth_last.max(0) as u32;
@@ -218,9 +235,7 @@ pub fn from_resolved_settings(
     let raw_refine = c.refine.max(0) as u32;
     p.refine = raw_refine + (raw_refine & 1);
 
-    // Cross-section overrides. `0.0` keeps the LOD-picked default; any
-    // positive value replaces it. Mirrors the `ribbon_radius = 0.0 → auto`
-    // convention used elsewhere in the cartoon path.
+    // Additional cross-section overrides for cartoon helices and sheets.
     if c.oval_width > 0.0 {
         g.helix_width = c.oval_width;
     }
@@ -232,9 +247,6 @@ pub fn from_resolved_settings(
     }
     if c.rect_length > 0.0 {
         g.sheet_height = c.rect_length;
-    }
-    if c.loop_radius > 0.0 {
-        g.loop_radius = c.loop_radius;
     }
     if c.arrow_tip_scale > 0.0 {
         g.arrow_tip_scale = c.arrow_tip_scale;
@@ -1057,6 +1069,41 @@ fn loop_gp(x: f32, y: f32, atom_idx: u32) -> GuidePoint {
         orientation: Vec3::new(0.0, 0.0, 1.0),
         ss_type: SecondaryStructure::Loop,
         atom_idx,
+    }
+}
+
+#[test]
+fn default_ribbon_matches_cartoon_loop_geometry_at_each_lod() {
+    use SceneLod::{Auto, High, Low, Medium, Minimum};
+
+    let settings = ResolvedSettings::resolve(&patinae_settings::Settings::default(), None);
+    let segment = BackboneSegment {
+        guide_points: vec![
+            loop_gp(0.0, 0.0, 0),
+            loop_gp(3.0, 2.0, 1),
+            loop_gp(6.0, -1.0, 2),
+            loop_gp(9.0, 1.0, 3),
+        ],
+    };
+    for lod in [Auto, High, Medium, Low, Minimum] {
+        let geometry = |mode| {
+            let (pipeline, geom) = from_resolved_settings(&settings, lod, mode);
+            let mut output = PipelineOutput::default();
+            process_segment(&mut segment.clone(), &pipeline, &geom, &mut output);
+            (geom, output)
+        };
+        let (reference, loops) = geometry(CartoonMode::Cartoon);
+        let (tube, ribbon) = geometry(CartoonMode::Ribbon);
+        assert!(loops.extrude_points.len() > segment.len());
+        assert_eq!(ribbon.extrude_points.len(), loops.extrude_points.len());
+        assert_eq!(tube.loop_radius, reference.loop_radius);
+        assert_eq!(tube.quality, reference.quality);
+        assert_eq!(ribbon.runs[0].car_type, loops.runs[0].car_type);
+        for (a, b) in ribbon.extrude_points.iter().zip(&loops.extrude_points) {
+            assert_eq!(a.position, b.position);
+            assert_eq!(a.orientation, b.orientation);
+            assert_eq!(a.atom_idx, b.atom_idx);
+        }
     }
 }
 

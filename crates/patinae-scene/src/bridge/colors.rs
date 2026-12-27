@@ -210,13 +210,14 @@ fn resolve_rep_colors(
     defaults: &RepColorDefaults,
 ) -> RepColorLutEntry {
     let colors = &atom.repr.colors;
+    let (cartoon, ribbon) = resolver.resolve_backbone_colors(atom, defaults);
     RepColorLutEntry {
         sphere: resolve_rep_override(resolver, atom, colors.sphere, defaults.sphere),
         stick: resolve_rep_override(resolver, atom, colors.stick, defaults.stick),
         line: resolve_rep_override(resolver, atom, colors.line, defaults.line),
         dot: resolve_rep_override(resolver, atom, colors.dot, defaults.dot),
-        cartoon: pack_rep_rgb8(resolver.resolve_cartoon_with_defaults(atom, defaults)),
-        ribbon: resolve_rep_override(resolver, atom, colors.ribbon, defaults.ribbon),
+        cartoon: pack_rep_rgb8(cartoon),
+        ribbon: pack_rep_rgb8(ribbon),
         surface: resolve_rep_override(resolver, atom, colors.surface, defaults.surface),
         mesh: resolve_rep_override(resolver, atom, colors.mesh, defaults.mesh),
         ellipsoid: resolve_rep_override(resolver, atom, colors.ellipsoid, defaults.ellipsoid),
@@ -254,6 +255,32 @@ fn resolve_rep_override(
 fn has_rep_color_default(color: ColorValue) -> bool {
     // Schemes and literals both override the base color.
     color != ColorValue::INHERIT
+}
+
+#[test]
+fn default_ribbon_matches_cartoon_chain_color_without_sharing_overrides() {
+    use patinae_mol::{AtomFlags, Element};
+
+    let named = NamedPalette::default();
+    let themed = ThemedPalette::dark();
+    let resolver = ColorResolver::new(&named, &themed);
+    let mut defaults = RepColorDefaults::from_settings(&Settings::default());
+    let mut atom = Atom::new("CA", Element::Carbon);
+    atom.set_residue("ALA", 1, "A");
+    atom.state.flags = AtomFlags::PROTEIN | AtomFlags::POLYMER;
+
+    let colors = resolve_rep_colors(&resolver, &atom, &defaults);
+    assert_eq!(colors.ribbon, colors.cartoon);
+    defaults.cartoon = ColorValue::rgb(255, 0, 0);
+    assert_eq!(
+        resolve_rep_colors(&resolver, &atom, &defaults).ribbon,
+        colors.ribbon
+    );
+    atom.repr.colors.base = ColorValue::rgb(0, 255, 0);
+    assert_eq!(
+        resolve_rep_colors(&resolver, &atom, &defaults).ribbon,
+        pack_rep_rgb8(resolver.resolve_atom(&atom))
+    );
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ pub mod utils;
 use crate::passes::cartoon_occlusion::{CartoonClusters, CartoonOcclusionPass};
 
 use bytemuck::{Pod, Zeroable};
-use patinae_settings::{groups::RibbonSettings, ResolvedSettings};
+use patinae_settings::ResolvedSettings;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
@@ -266,9 +266,7 @@ fn ribbon_templates_preserve_cap_ranges_and_owner_splits() {
     use tessellation::GuidePoint;
 
     let settings = ResolvedSettings::resolve(&Settings::default(), None);
-    let (mut pipeline, mut geom) = from_resolved_settings(&settings, SceneLod::Low);
-    apply_ribbon_pipeline_settings(&mut pipeline, &settings.ribbon);
-    geom.uniform_tube = true;
+    let (pipeline, geom) = from_resolved_settings(&settings, SceneLod::Low, CartoonMode::Ribbon);
     let mut output = PipelineOutput::default();
     for (chain, n) in [5, 3, 5, 3, 5, 3, 5].into_iter().enumerate() {
         let mut segment = BackboneSegment {
@@ -374,6 +372,13 @@ pub enum CartoonMode {
 }
 
 impl CartoonMode {
+    fn gap_cutoff(self, settings: &ResolvedSettings) -> i32 {
+        match self {
+            Self::Cartoon => settings.cartoon.gap_cutoff,
+            Self::Ribbon => patinae_settings::groups::CartoonSettings::default().gap_cutoff,
+        }
+    }
+
     fn rep_kind(self) -> RepKind {
         match self {
             CartoonMode::Cartoon => RepKind::Cartoon,
@@ -384,6 +389,35 @@ impl CartoonMode {
 
 fn nucleic_geometry_enabled(mode: CartoonMode, settings: &ResolvedSettings) -> bool {
     mode == CartoonMode::Cartoon && settings.cartoon.nucleic_ladder
+}
+
+#[test]
+fn backbone_settings_do_not_cross_representation_boundaries() {
+    use crate::render_input::SceneLod;
+    use patinae_settings::Settings;
+
+    let signature = |s: &Settings, mode| {
+        let resolved = ResolvedSettings::resolve(s, None);
+        let (p, g) = from_resolved_settings(&resolved, SceneLod::Auto, mode);
+        (
+            hash_cartoon_geometry(mode, &p, &g),
+            mode.gap_cutoff(&resolved),
+        )
+    };
+    let mut s = Settings::default();
+    let ribbon = signature(&s, CartoonMode::Ribbon);
+    s.cartoon.sampling = 2;
+    s.cartoon.refine = 0;
+    s.cartoon.smooth_loops = true;
+    s.cartoon.loop_radius = 0.6;
+    s.cartoon.gap_cutoff = 1;
+    assert_eq!(ribbon, signature(&s, CartoonMode::Ribbon));
+    let cartoon = signature(&s, CartoonMode::Cartoon);
+    s.ribbon.power_b = 0.9;
+    s.ribbon.radius = 0.45;
+    s.ribbon.sampling = 3;
+    assert_ne!(ribbon, signature(&s, CartoonMode::Ribbon));
+    assert_eq!(cartoon, signature(&s, CartoonMode::Cartoon));
 }
 
 pub struct CartoonRep {
@@ -505,15 +539,6 @@ impl CartoonRep {
     }
 }
 
-fn apply_ribbon_pipeline_settings(pipeline: &mut PipelineSettings, ribbon: &RibbonSettings) {
-    if ribbon.sampling > 0 {
-        pipeline.sampling = (ribbon.sampling as u32).max(1);
-    }
-    pipeline.power_a = ribbon.power.max(0.0);
-    pipeline.power_b = ribbon.power_b.max(0.0);
-    pipeline.throw_factor = ribbon.throw.max(0.0);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,16 +552,7 @@ mod tests {
 
     fn geometry_hash_for(settings: &Settings, mode: CartoonMode) -> u64 {
         let resolved = ResolvedSettings::resolve(settings, None);
-        let (mut pipeline, mut geom) = from_resolved_settings(&resolved, SceneLod::High);
-        if let CartoonMode::Ribbon = mode {
-            apply_ribbon_pipeline_settings(&mut pipeline, &resolved.ribbon);
-            geom.uniform_tube = true;
-            geom.loop_radius = if resolved.ribbon.radius > 0.0 {
-                resolved.ribbon.radius
-            } else {
-                0.3
-            };
-        }
+        let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High, mode);
         hash_cartoon_geometry(mode, &pipeline, &geom)
     }
 
@@ -625,7 +641,8 @@ mod tests {
     #[test]
     fn parallel_cartoon_segment_prep_matches_serial_output() {
         let resolved = ResolvedSettings::resolve(&Settings::default(), None);
-        let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High);
+        let (pipeline, geom) =
+            from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
         let segments: Vec<_> = (0..80).map(|id| synthetic_segment(id, 8)).collect();
 
         assert!(should_parallelize_cartoon_prep(
@@ -672,7 +689,7 @@ mod tests {
         let base_hash = geometry_hash_for(&Settings::default(), CartoonMode::Ribbon);
 
         let mut changed = Settings::default();
-        changed.ribbon.sampling += 1;
+        changed.ribbon.sampling = 1;
         assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
 
         let mut changed = Settings::default();
@@ -734,7 +751,8 @@ mod tests {
     #[test]
     fn cartoon_estimate_buffer_bytes_bounds_pipeline_output() {
         let resolved = ResolvedSettings::resolve(&Settings::default(), None);
-        let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High);
+        let (pipeline, geom) =
+            from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
         let segments: Vec<_> = (0..4).map(|id| synthetic_segment(id, 12)).collect();
         let backbone_len = segments.iter().map(BackboneSegment::len).sum::<usize>();
         let output = process_cartoon_segments(segments, backbone_len, &pipeline, &geom);
@@ -965,7 +983,7 @@ impl Representation for CartoonRep {
             return;
         }
 
-        let gap_cutoff = s.cartoon.gap_cutoff;
+        let gap_cutoff = self.mode.gap_cutoff(s);
         let subset_coords = subset_coordinates(input);
         let source_coords = subset_coords.as_ref().unwrap_or(input.coord_set);
         let bb = extract_filtered_backbone(input.molecule, source_coords, gap_cutoff, &|index| {
@@ -982,16 +1000,7 @@ impl Representation for CartoonRep {
         // CPU path: orient, sample, and classify runs.
         // LOD-aware defaults plus typed cartoon settings. Recolour /
         // transparency-only settings are intentionally outside this hash.
-        let (mut pipeline_settings, mut geom_settings) = from_resolved_settings(s, input.lod);
-        if let CartoonMode::Ribbon = self.mode {
-            apply_ribbon_pipeline_settings(&mut pipeline_settings, &s.ribbon);
-            geom_settings.uniform_tube = true;
-            geom_settings.loop_radius = if s.ribbon.radius > 0.0 {
-                s.ribbon.radius
-            } else {
-                0.3
-            };
-        }
+        let (pipeline_settings, geom_settings) = from_resolved_settings(s, input.lod, self.mode);
         let coord_hash = hash_backbone(&bb);
         let geom_hash = hash_cartoon_geometry(self.mode, &pipeline_settings, &geom_settings);
         let nucleic_geometry = prepare_nucleic_geometry(
@@ -1249,7 +1258,7 @@ fn cartoon_estimate(
     settings: &ResolvedSettings,
     mode: CartoonMode,
 ) -> RepMemoryEstimate {
-    let bb = subset_backbone(input, settings.cartoon.gap_cutoff);
+    let bb = subset_backbone(input, mode.gap_cutoff(settings));
     if bb.len() < 2 {
         return RepMemoryEstimate {
             required_bytes: 0,
@@ -1261,16 +1270,7 @@ fn cartoon_estimate(
         };
     }
 
-    let (mut pipeline_settings, mut geom_settings) = from_resolved_settings(settings, input.lod);
-    if let CartoonMode::Ribbon = mode {
-        apply_ribbon_pipeline_settings(&mut pipeline_settings, &settings.ribbon);
-        geom_settings.uniform_tube = true;
-        geom_settings.loop_radius = if settings.ribbon.radius > 0.0 {
-            settings.ribbon.radius
-        } else {
-            0.3
-        };
-    }
+    let (pipeline_settings, geom_settings) = from_resolved_settings(settings, input.lod, mode);
     let nucleic_residue_count = if nucleic_geometry_enabled(mode, settings) {
         count_nucleic_residues(&bb)
     } else {

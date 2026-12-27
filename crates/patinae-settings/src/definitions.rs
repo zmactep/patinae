@@ -3,6 +3,7 @@
 //! This module contains the complete list of settings.
 //! Setting indices are stable for PSE session format compatibility.
 
+use crate::groups::cartoon;
 use crate::setting::{Setting, SettingLevel, SettingType, SettingValue};
 
 /// Total number of settings
@@ -1064,9 +1065,9 @@ pub static SETTINGS: &[Setting] = &[
     s_float!(14, "gl_ambient", Unused, 0.12),
     s_bool!(15, "single_image", Global, false),
     s_float!(16, "movie_delay", Global, 30.0),
-    s_float!(17, "ribbon_power", ObjectState, 2.0),
-    s_float!(18, "ribbon_power_b", ObjectState, 0.5),
-    s_int!(19, "ribbon_sampling", ObjectState, 1),
+    s_float!(17, "ribbon_power", ObjectState, cartoon::DEFAULT_POWER),
+    s_float!(18, "ribbon_power_b", ObjectState, cartoon::DEFAULT_POWER_B),
+    s_int!(19, "ribbon_sampling", ObjectState, cartoon::AUTO_SAMPLING),
     s_float!(20, "ribbon_radius", ObjectState, 0.0),
     s_float!(21, "stick_radius", Bond, 0.25),
     s_int!(22, "hash_max", Global, 100),
@@ -1139,11 +1140,11 @@ pub static SETTINGS: &[Setting] = &[
     s_float!(88, "fog", Global, 1.0),
     s_bool!(89, "isomesh_auto_state", Global, false),
     s_float!(90, "mesh_width", ObjectState, 1.0),
-    s_int!(91, "cartoon_sampling", ObjectState, -1),
+    s_int!(91, "cartoon_sampling", ObjectState, cartoon::AUTO_SAMPLING),
     s_float!(92, "cartoon_loop_radius", ObjectState, 0.2),
     s_float!(93, "cartoon_loop_quality", ObjectState, -1.0),
-    s_float!(94, "cartoon_power", ObjectState, 2.0),
-    s_float!(95, "cartoon_power_b", ObjectState, 0.52),
+    s_float!(94, "cartoon_power", ObjectState, cartoon::DEFAULT_POWER),
+    s_float!(95, "cartoon_power_b", ObjectState, cartoon::DEFAULT_POWER_B),
     s_float!(96, "cartoon_rect_length", ObjectState, 1.4),
     s_float!(97, "cartoon_rect_width", ObjectState, 0.4),
     s_int!(98, "internal_gui_width", Global, 220),
@@ -1170,8 +1171,8 @@ pub static SETTINGS: &[Setting] = &[
     s_bool!(118, "cartoon_fancy_helices", ObjectState, false),
     s_bool!(119, "cartoon_fancy_sheets", ObjectState, true),
     s_bool!(120, "ignore_pdb_segi", Global, false),
-    s_float!(121, "ribbon_throw", ObjectState, 1.35),
-    s_float!(122, "cartoon_throw", ObjectState, 1.35),
+    s_float!(121, "ribbon_throw", ObjectState, cartoon::DEFAULT_THROW),
+    s_float!(122, "cartoon_throw", ObjectState, cartoon::DEFAULT_THROW),
     s_int!(123, "cartoon_refine", ObjectState, 5),
     s_int!(124, "cartoon_refine_tips", ObjectState, 10),
     s_bool!(125, "cartoon_discrete_colors", ObjectState, false),

@@ -439,12 +439,17 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
         (64, 64),
     );
     let frame = state.uniforms;
+    let mut loop_corners = None;
     for (mask, kind) in [
         (RepMask::CARTOON, RepKind::Cartoon),
         (RepMask::RIBBON, RepKind::Ribbon),
     ] {
         let mol = instance_test_molecule(mask);
-        let settings = ResolvedSettings::resolve(&Settings::default(), None);
+        let mut settings = Settings::default();
+        if kind == RepKind::Ribbon {
+            settings.cartoon.refine = 0;
+        }
+        let settings = ResolvedSettings::resolve(&settings, None);
         let colors: Vec<_> = (0..mol.atom_count())
             .map(|i| [i as f32 / 24., 0.3, 0.7, 1.])
             .collect();
@@ -472,6 +477,27 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
         };
         assert_eq!(*rep, kind);
         assert!(!mesh.vertices.is_empty());
+        // Both chains are loops. Compare every corner, including caps and owner
+        // changes, against cartoon's independent mixed-profile compute path.
+        let corners: Vec<_> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                (
+                    v.position.map(f32::to_bits),
+                    v.normal.map(f32::to_bits),
+                    v.owner_atom_id,
+                    v.flags,
+                )
+            })
+            .collect();
+        if let Some(reference) = loop_corners.replace(corners) {
+            let actual = loop_corners.as_ref().unwrap();
+            assert_eq!(reference.len(), actual.len());
+            for (index, (a, b)) in reference.iter().zip(actual).enumerate() {
+                assert_eq!(a, b, "exported ribbon corner {index}");
+            }
+        }
         let device = state.ctx.device.clone();
         let queue = state.ctx.queue.clone();
         let snapshot = state.render_artifact_snapshot(&input, &frame).unwrap();

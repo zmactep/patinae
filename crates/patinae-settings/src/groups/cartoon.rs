@@ -3,21 +3,27 @@
 use crate::define_settings_group;
 use crate::ColorValue;
 
+// Both backbone representations start with the same curve and choose sampling by LOD.
+pub(crate) const AUTO_SAMPLING: i32 = -1;
+pub(crate) const DEFAULT_POWER: f32 = 2.0;
+pub(crate) const DEFAULT_POWER_B: f32 = 0.52;
+pub(crate) const DEFAULT_THROW: f32 = 1.35;
+
 define_settings_group! {
     /// Cartoon representation parameters.
     group CartoonSettings / CartoonOverrides {
-        sampling: i32 = -1,
+        sampling: i32 = AUTO_SAMPLING,
             name = "cartoon_sampling",
             side_effects = [RepresentationRebuild];
-        power: f32 = 2.0,
+        power: f32 = DEFAULT_POWER,
             name = "cartoon_power",
             min = 0.0, max = 10.0,
             side_effects = [RepresentationRebuild];
-        power_b: f32 = 0.52,
+        power_b: f32 = DEFAULT_POWER_B,
             name = "cartoon_power_b",
             min = 0.0, max = 10.0,
             side_effects = [RepresentationRebuild];
-        throw: f32 = 1.35,
+        throw: f32 = DEFAULT_THROW,
             name = "cartoon_throw",
             min = 0.0, max = 10.0,
             side_effects = [RepresentationRebuild];
