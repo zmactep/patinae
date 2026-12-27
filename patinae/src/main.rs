@@ -19,8 +19,14 @@ mod startup_alert;
 
 slint::include_modules!();
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     allocator_startup::initialize();
+    #[cfg(target_os = "macos")]
+    patinae_native::register_mimalloc!();
     let started = std::time::Instant::now();
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|arg| arg == "--headless") {

@@ -350,8 +350,9 @@ fn parse_atom_site(
             segi: "",
             labels,
         })?;
+        let name = model.intern_atom_name(atom_name)?;
         model.atoms.push(ParsedAtom {
-            name: atom_name.to_string(),
+            name,
             element,
             residue,
             alt,

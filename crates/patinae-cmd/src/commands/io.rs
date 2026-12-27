@@ -8,7 +8,7 @@ use patinae_algos::surface::Grid3D;
 use patinae_io::FileFormat;
 use patinae_mol::dss::{assign_secondary_structure, assigner_for};
 use patinae_mol::ObjectMolecule;
-use patinae_scene::{MapData, MapObject, MoleculeObject, Object, ObjectRegistry};
+use patinae_scene::{MapData, MapObject, MoleculeObject, ObjectRegistry};
 
 use crate::args::ParsedCommand;
 use crate::command::{
@@ -206,7 +206,9 @@ pub fn finalize_fetched_molecule(
         apply_dss(&mut mol, dss_algorithm);
     }
 
-    viewer.insert_object(Box::new(MoleculeObject::with_name(mol, name)));
+    viewer
+        .session_mut()
+        .import_molecules([Box::new(MoleculeObject::with_name(mol, name))]);
     viewer.zoom_on(name, 0.0);
     viewer.update_movie_state_count();
 }
@@ -531,7 +533,7 @@ impl Command for LoadCommand {
 
         let mut inserted_names = Vec::with_capacity(molecules.len());
         let mut reserved_names = HashSet::with_capacity(molecules.len());
-        let mut inserted_objects: Vec<Box<dyn Object>> = Vec::with_capacity(molecules.len());
+        let mut inserted_objects = Vec::with_capacity(molecules.len());
         for (index, mol) in molecules.into_iter().enumerate() {
             let name = if index == 0 {
                 object_name.clone()
@@ -548,7 +550,7 @@ impl Command for LoadCommand {
             reserved_names.insert(name.clone());
             inserted_names.push(name);
         }
-        ctx.viewer.insert_objects(inserted_objects);
+        ctx.viewer.session_mut().import_molecules(inserted_objects);
 
         if !quiet {
             print_loaded_molecules_message(ctx, filename, &inserted_names);

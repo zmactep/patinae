@@ -13,7 +13,7 @@ use patinae_settings::DssAlgorithm;
 use crate::coordset::CoordSet;
 use crate::index::AtomIndex;
 use crate::molecule::ObjectMolecule;
-use crate::residue::ResidueView;
+use crate::residue::{atoms_same_residue, is_amino_acid};
 use crate::secondary::SecondaryStructure;
 
 // ============================================================================
@@ -54,73 +54,36 @@ pub fn assign_secondary_structure(
 // Backbone Extraction
 // ============================================================================
 
-/// Intermediate data from residue extraction, before backbone positions are resolved
-struct RawResidue {
-    ca: Vec3,
-    n: Vec3,
-    c: Vec3,
-    o: Vec3,
-    n_idx: AtomIndex,
-    c_idx: AtomIndex,
-    nh_direction: Option<Vec3>,
-    chain: String,
-    resv: i32,
-}
-
 fn extract_backbone(molecule: &ObjectMolecule, state: usize) -> Vec<BackboneResidue> {
-    let coord_set = match molecule.get_coord_set(state) {
-        Some(cs) => cs,
-        None => return Vec::new(),
+    let Some(coord_set) = molecule.get_coord_set(state) else {
+        return Vec::new();
     };
 
-    let raw: Vec<RawResidue> = molecule
+    let mut previous = None;
+    molecule
         .residues()
-        .filter(|r| crate::residue::is_amino_acid(&r.key.resn))
+        .filter(|r| is_amino_acid(r.resn()))
         .filter_map(|residue| {
-            let ca_idx = find_atom_by_name(&residue, "CA")?;
-            let n_idx = find_atom_by_name(&residue, "N")?;
-            let c_idx = find_atom_by_name(&residue, "C")?;
-            let o_idx = find_atom_by_name(&residue, "O")?;
-
-            Some(RawResidue {
+            let (ca_idx, _) = residue.ca()?;
+            let (n_idx, _) = residue.find_by_name("N")?;
+            let (c_idx, carbon) = residue.find_by_name("C")?;
+            let (o_idx, _) = residue.find_by_name("O")?;
+            let backbone = BackboneResidue {
                 ca: coord_set.get_atom_coord(ca_idx)?,
                 n: coord_set.get_atom_coord(n_idx)?,
                 c: coord_set.get_atom_coord(c_idx)?,
                 o: coord_set.get_atom_coord(o_idx)?,
-                n_idx,
-                c_idx,
+                bonded_to_prev: previous.is_some_and(|(chain, prev_c)| {
+                    chain == residue.chain() && molecule.find_bond(prev_c, n_idx).is_some()
+                }),
                 nh_direction: compute_nh_direction(molecule, coord_set, n_idx),
-                chain: residue.key.chain.clone(),
+                chain: residue.key.chain,
                 resv: residue.key.resv,
-            })
-        })
-        .collect();
-
-    raw.iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let bonded_to_prev = i > 0
-                && raw[i - 1].chain == r.chain
-                && molecule.find_bond(raw[i - 1].c_idx, r.n_idx).is_some();
-
-            BackboneResidue {
-                ca: r.ca,
-                n: r.n,
-                c: r.c,
-                o: r.o,
-                chain: r.chain.clone(),
-                resv: r.resv,
-                nh_direction: r.nh_direction,
-                bonded_to_prev,
-            }
+            };
+            previous = Some((carbon.residue.chain.as_str(), c_idx));
+            Some(backbone)
         })
         .collect()
-}
-
-fn find_atom_by_name(residue: &ResidueView, name: &str) -> Option<AtomIndex> {
-    residue
-        .iter_indexed()
-        .find_map(|(idx, atom)| (&*atom.name == name).then_some(idx))
 }
 
 /// Compute the N-H bond direction for a nitrogen atom.
@@ -186,26 +149,88 @@ fn apply_ss(
     backbone: &[BackboneResidue],
     assignments: &[SsType],
 ) -> usize {
-    let mut ss_map = ahash::AHashMap::new();
+    let mut ss_map = ahash::AHashMap::with_capacity(backbone.len().min(assignments.len()));
     for (bb, &ss) in backbone.iter().zip(assignments.iter()) {
-        ss_map.insert((bb.chain.clone(), bb.resv), SecondaryStructure::from(ss));
+        ss_map.insert((bb.chain.as_str(), bb.resv), SecondaryStructure::from(ss));
     }
 
     let mut updated_count = 0;
-    for atom_idx in 0..molecule.atom_count() {
-        let idx = AtomIndex(atom_idx as u32);
-        if let Some(atom) = molecule.get_atom(idx) {
-            let key = (atom.residue.chain.clone(), atom.residue.resv);
-            if let Some(&ss) = ss_map.get(&key) {
-                if let Some(atom_mut) = molecule.get_atom_mut(idx) {
-                    if atom_mut.ss_type != ss {
-                        atom_mut.ss_type = ss;
-                        updated_count += 1;
-                    }
+    for atoms in molecule.atoms_slice_mut().chunk_by_mut(atoms_same_residue) {
+        let residue = &atoms[0].residue;
+        let key = (residue.chain.as_str(), residue.resv);
+        if let Some(&ss) = ss_map.get(&key) {
+            for atom in atoms {
+                if atom.ss_type != ss {
+                    atom.ss_type = ss;
+                    updated_count += 1;
                 }
             }
         }
     }
 
     updated_count
+}
+
+#[cfg(test)]
+fn glycine_chain(residues: &[(&str, i32, char)]) -> ObjectMolecule {
+    use crate::{Atom, AtomResidue, Element};
+    use std::sync::Arc;
+
+    let mut mol = ObjectMolecule::new("glycine");
+    for &(chain, resv, insertion) in residues {
+        let residue = Arc::new(AtomResidue::from_parts(chain, "GLY", resv, insertion, ""));
+        for (name, element) in [
+            ("N", Element::Nitrogen),
+            ("CA", Element::Carbon),
+            ("C", Element::Carbon),
+            ("O", Element::Oxygen),
+        ] {
+            mol.add_atom(Atom::with_residue(name, element, Arc::clone(&residue)));
+        }
+    }
+    mol.add_coord_set(CoordSet::from_coords(vec![0.0; 3 * mol.atom_count()]));
+    mol
+}
+
+#[test]
+fn backbone_checks_connectivity_between_complete_residues_in_the_same_chain() {
+    use crate::BondOrder;
+
+    let mut mol = glycine_chain(&[
+        ("A", 1, ' '),
+        ("A", 2, ' '),
+        ("A", 3, ' '),
+        ("A", 4, ' '),
+        ("B", 5, ' '),
+    ]);
+    mol.atoms[7].name = "OXT".into(); // Residue 2 lacks O.
+    mol.add_bond(AtomIndex(2), AtomIndex(8), BondOrder::Single)
+        .unwrap();
+    mol.add_bond(AtomIndex(14), AtomIndex(16), BondOrder::Single)
+        .unwrap();
+
+    let backbone = extract_backbone(&mol, 0);
+    let links: Vec<_> = backbone
+        .iter()
+        .map(|r| (r.resv, r.bonded_to_prev))
+        .collect();
+    assert_eq!(links, [(1, false), (3, true), (4, false), (5, false)]);
+    assert!(extract_backbone(&mol, 1).is_empty());
+}
+
+#[test]
+fn apply_ss_uses_last_assignment_per_chain_and_number_and_counts_changes() {
+    let mut mol = glycine_chain(&[("A", 1, ' '), ("A", 1, 'B'), ("B", 1, ' '), ("C", 1, ' ')]);
+    let backbone = extract_backbone(&mol, 0);
+    let assignments = [SsType::Loop, SsType::Sheet, SsType::Helix];
+    assert_eq!(apply_ss(&mut mol, &backbone, &assignments), 12);
+    assert_eq!(apply_ss(&mut mol, &backbone, &assignments), 0);
+    for atom in mol.atoms() {
+        let expected = match atom.residue.chain.as_str() {
+            "A" => SecondaryStructure::Sheet,
+            "B" => SecondaryStructure::Helix,
+            _ => SecondaryStructure::Loop,
+        };
+        assert_eq!(atom.ss_type, expected);
+    }
 }

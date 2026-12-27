@@ -257,7 +257,7 @@ fn remove_field(value: &mut Value, name: &str, index: usize, old_len: usize) -> 
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, PrsError> {
-    let context = super::value_de::ReadContext::default();
+    let context = super::de::ReadContext::default();
     Ok(T::deserialize(super::value_de::Deserializer::prs(
         value, &context,
     ))?)

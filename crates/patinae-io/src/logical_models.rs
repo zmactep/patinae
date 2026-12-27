@@ -11,7 +11,7 @@ use crate::error::{IoError, IoResult};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedAtom {
-    pub(crate) name: String,
+    pub(crate) name: AtomNameId,
     pub(crate) element: Element,
     pub(crate) residue: ResidueId,
     pub(crate) alt: char,
@@ -21,6 +21,10 @@ pub(crate) struct ParsedAtom {
     pub(crate) occupancy: f32,
     pub(crate) b_factor: f32,
 }
+
+/// Index into one parsed model's atom name table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AtomNameId(u32);
 
 /// Index into one parsed model's residue table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +76,7 @@ impl ParsedResidue<'_> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<ParsedAtom>() <= 64);
+const _: () = assert!(std::mem::size_of::<ParsedAtom>() <= 32);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedModel {
@@ -82,6 +86,8 @@ pub(crate) struct ParsedModel {
     residues: Vec<Arc<AtomResidue>>,
     residue_ids: HashMap<Arc<AtomResidue>, ResidueId>,
     previous_residue: Option<ResidueId>,
+    atom_names: Vec<Arc<str>>,
+    atom_name_ids: HashMap<Arc<str>, AtomNameId>,
     label_strings: HashSet<Arc<str>>,
     label_chains: HashSet<Arc<ResidueLabelChain>>,
     /// Original assembly chain identifiers, in source atom order.
@@ -97,10 +103,30 @@ impl ParsedModel {
             residues: Vec::new(),
             residue_ids: HashMap::new(),
             previous_residue: None,
+            atom_names: Vec::new(),
+            atom_name_ids: HashMap::new(),
             label_strings: HashSet::new(),
             label_chains: HashSet::new(),
             source_chains: SourceChains::default(),
         }
+    }
+
+    pub(crate) fn intern_atom_name(&mut self, name: &str) -> IoResult<AtomNameId> {
+        if let Some(&id) = self.atom_name_ids.get(name) {
+            return Ok(id);
+        }
+        let id = AtomNameId(
+            u32::try_from(self.atom_names.len())
+                .map_err(|_| IoError::parse_msg("Atom name index exceeds u32"))?,
+        );
+        let name: Arc<str> = Arc::from(name);
+        self.atom_name_ids.insert(Arc::clone(&name), id);
+        self.atom_names.push(name);
+        Ok(id)
+    }
+
+    fn atom_name(&self, id: AtomNameId) -> Arc<str> {
+        Arc::clone(&self.atom_names[id.0 as usize])
     }
 
     pub(crate) fn intern_residue(&mut self, input: ParsedResidue<'_>) -> IoResult<ResidueId> {
@@ -195,7 +221,7 @@ impl SourceChains {
 // mmCIF label ids are metadata too: grouped models keep the first model's labels.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AtomIdentity {
-    name: String,
+    name: Arc<str>,
     element: Element,
     chain: String,
     resn: String,
@@ -207,9 +233,10 @@ struct AtomIdentity {
 }
 
 impl AtomIdentity {
-    fn new(atom: &ParsedAtom, residue: &AtomResidue) -> Self {
+    fn new(atom: &ParsedAtom, model: &ParsedModel) -> Self {
+        let residue = &model.residues[atom.residue.0 as usize];
         Self {
-            name: atom.name.clone(),
+            name: model.atom_name(atom.name),
             element: atom.element,
             chain: residue.chain.clone(),
             resn: residue.resn.clone(),
@@ -282,7 +309,7 @@ fn group_models_by_topology(models: Vec<ParsedModel>) -> IoResult<Vec<TopologyGr
             model
                 .atoms
                 .iter()
-                .map(|atom| AtomIdentity::new(atom, &model.residues[atom.residue.0 as usize]))
+                .map(|atom| AtomIdentity::new(atom, &model))
                 .collect::<Vec<_>>(),
             model.source_chains.names.clone(),
             model.source_chains.atom_chains.clone(),
@@ -331,7 +358,7 @@ fn build_group_molecule(
 
     for parsed in &first_model.atoms {
         let mut atom = Atom::with_residue(
-            parsed.name.as_str(),
+            first_model.atom_name(parsed.name),
             parsed.element,
             Arc::clone(&first_model.residues[parsed.residue.0 as usize]),
         );
@@ -359,6 +386,50 @@ fn suffixed_name(base_name: &str, model_number: i32) -> String {
     }
 }
 
+#[test]
+fn repeated_atom_names_share_storage_in_source_order() {
+    let mut molecule = crate::cif::read_cif_str(
+        "data_names
+loop_
+_atom_site.id
+_atom_site.auth_atom_id
+_atom_site.label_atom_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+3 CA C1 1 0
+1 .  N  1 2
+2 .  CA 2 4
+",
+    )
+    .unwrap();
+    let atoms = molecule.atoms_slice_mut();
+    let names: Vec<_> = atoms.iter().map(|a| (a.id, a.name.as_ref())).collect();
+    assert_eq!(names, [(3, "CA"), (1, "N"), (2, "CA")]);
+    assert!(Arc::ptr_eq(&atoms[0].name, &atoms[2].name));
+    atoms[0].name = "CB".into();
+    assert_eq!(&*atoms[2].name, "CA");
+}
+
+#[test]
+fn topology_compares_atom_names_across_model_local_tables() {
+    use crate::traits::MoleculeReader;
+
+    let cif = b"data_models
+loop_
+_atom_site.pdbx_PDB_model_num
+_atom_site.type_symbol
+_atom_site.label_atom_id
+1 C CA
+2 C CB
+3 C CA
+";
+    let molecules = crate::cif::CifReader::new(&cif[..]).read_all().unwrap();
+    assert_eq!(molecules.len(), 2);
+    assert_eq!(molecules[0].state_count(), 2);
+    assert_eq!(&*molecules[0].atoms_slice()[0].name, "CA");
+    assert_eq!(&*molecules[1].atoms_slice()[0].name, "CB");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,8 +450,9 @@ mod tests {
         let residue = model
             .intern_residue(input(1, ParsedLabels::default()))
             .unwrap();
+        let name = model.intern_atom_name("CA").unwrap();
         model.atoms.push(ParsedAtom {
-            name: "CA".into(),
+            name,
             element: Element::Carbon,
             residue,
             alt: ' ',

@@ -19,7 +19,7 @@ use crate::traits::MoleculeReader;
 use super::common::{
     apply_secondary_structure, parse_ss_record, SecondaryStructureRange, SsCategory,
 };
-use super::lexer::{tokenize, Token};
+use super::lexer::{Lexer, Token};
 
 /// Pre-resolved column indices for _atom_site loop — avoids per-atom HashMap lookups
 #[derive(Default)]
@@ -170,140 +170,57 @@ impl<R: Read> CifReader<R> {
         self.bond_tolerance = tolerance;
         self
     }
-
-    /// Read and parse the CIF file
-    fn parse(&mut self) -> IoResult<ObjectMolecule> {
-        // Read entire content
-        let mut content = String::new();
-        self.reader
-            .read_to_string(&mut content)
-            .map_err(IoError::io)?;
-
-        // Tokenize
-        let tokens = tokenize(&content);
-
-        parse_cif_tokens(&tokens, self.bond_tolerance)
-    }
-
-    fn parse_all(&mut self) -> IoResult<Vec<ObjectMolecule>> {
-        let mut content = String::new();
-        self.reader
-            .read_to_string(&mut content)
-            .map_err(IoError::io)?;
-
-        let tokens = tokenize(&content);
-        parse_cif_tokens_all(&tokens, self.bond_tolerance)
-    }
 }
 
 impl<R: Read> MoleculeReader for CifReader<R> {
     fn read(&mut self) -> IoResult<ObjectMolecule> {
-        self.parse()
+        self.read_all()?
+            .into_iter()
+            .next()
+            .ok_or_else(IoError::empty_file)
     }
 
     fn read_all(&mut self) -> IoResult<Vec<ObjectMolecule>> {
-        self.parse_all()
-    }
-}
+        let mut content = String::new();
+        self.reader
+            .read_to_string(&mut content)
+            .map_err(IoError::io)?;
 
-/// Parse CIF tokens into a molecule
-fn parse_cif_tokens(tokens: &[Token], bond_tolerance: f32) -> IoResult<ObjectMolecule> {
-    parse_cif_tokens_all(tokens, bond_tolerance)?
-        .into_iter()
-        .next()
-        .ok_or(IoError::empty_file())
-}
-
-fn parse_cif_tokens_all(tokens: &[Token], bond_tolerance: f32) -> IoResult<Vec<ObjectMolecule>> {
-    let mut pos = 0;
-    let mut molecules = Vec::new();
-
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::DataBlock(name) => {
-                let block_start = pos + 1;
-                let mut block_end = block_start;
-                while block_end < tokens.len()
-                    && !matches!(&tokens[block_end], Token::DataBlock(_) | Token::Eof)
-                {
-                    block_end += 1;
-                }
-                molecules.extend(parse_cif_block(
-                    name,
-                    &tokens[block_start..block_end],
-                    bond_tolerance,
-                )?);
-                pos = block_end;
+        let mut lexer = Lexer::new(&content);
+        let mut block = loop {
+            match lexer.next() {
+                Token::DataBlock(name) => break CifBlockData::new(name),
+                Token::Eof => return Err(IoError::empty_file()),
+                _ => {}
             }
-            Token::Eof => break,
-            _ => pos += 1,
+        };
+
+        let mut molecules = Vec::new();
+        loop {
+            match lexer.next() {
+                Token::DataBlock(name) => {
+                    molecules.extend(finish_block(block, self.bond_tolerance)?);
+                    block = CifBlockData::new(name);
+                }
+                Token::Loop => parse_loop(&mut lexer, &mut block)?,
+                Token::DataName(name) => parse_single(name, &mut lexer, &mut block),
+                Token::Eof => break,
+                _ => {}
+            }
+        }
+
+        // All block data is owned. Release the text before building the last topology.
+        drop(content);
+        molecules.extend(finish_block(block, self.bond_tolerance)?);
+        if molecules.is_empty() {
+            Err(IoError::empty_file())
+        } else {
+            Ok(molecules)
         }
     }
-
-    if molecules.is_empty() {
-        Err(IoError::empty_file())
-    } else {
-        Ok(molecules)
-    }
 }
 
-fn parse_cif_block(
-    name: &str,
-    tokens: &[Token],
-    bond_tolerance: f32,
-) -> IoResult<Vec<ObjectMolecule>> {
-    let mut block = CifBlockData::new(name);
-    let mut pos = 0;
-
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::Loop => {
-                pos += 1;
-                pos = parse_loop(tokens, pos, &mut block)?;
-            }
-            Token::DataName(name) if name.starts_with("_cell.") => {
-                pos = parse_cell(tokens, pos, &mut block.cell);
-            }
-            Token::DataName(name) if name.starts_with("_symmetry.") => {
-                pos = parse_symmetry(tokens, pos, &mut block.space_group);
-            }
-            Token::DataName(name) if name.starts_with("_entry.") => {
-                pos = parse_entry(tokens, pos, &mut block.title);
-            }
-            // Handle single-item secondary structure format (when not in a loop)
-            Token::DataName(name) if name.starts_with("_struct_conf.") => {
-                pos = parse_ss_single(tokens, pos, SsCategory::StructConf, &mut block.ss_ranges);
-            }
-            Token::DataName(name) if name.starts_with("_struct_sheet_range.") => {
-                pos = parse_ss_single(
-                    tokens,
-                    pos,
-                    SsCategory::StructSheetRange,
-                    &mut block.ss_ranges,
-                );
-            }
-            Token::DataName(name) if EntityCategory::of_data_name(name).is_some() => {
-                pos = parse_entity_single(tokens, pos, &mut block.entities);
-            }
-            Token::DataName(name) => {
-                if let Some((category, field)) = name.split_once('.') {
-                    if CATEGORIES.contains(&category) {
-                        if let Some(value) = tokens.get(pos + 1).and_then(token_value_str) {
-                            block
-                                .assembly_singles
-                                .entry(category.to_owned())
-                                .or_default()
-                                .insert(field.to_owned(), value.to_owned());
-                        }
-                    }
-                }
-                pos += 1;
-            }
-            Token::Eof => break,
-            _ => pos += 1,
-        }
-    }
-
+fn finish_block(mut block: CifBlockData, bond_tolerance: f32) -> IoResult<Vec<ObjectMolecule>> {
     if block.models.is_empty() {
         return Ok(Vec::new());
     }
@@ -347,116 +264,118 @@ fn parse_cif_block(
     Ok(molecules)
 }
 
-/// Parse a loop_ construct
-fn parse_loop(tokens: &[Token], mut pos: usize, block: &mut CifBlockData) -> IoResult<usize> {
-    // Collect column names
-    let mut columns: Vec<&str> = Vec::new();
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::DataName(name) => {
-                columns.push(name);
-                pos += 1;
-            }
-            _ => break,
-        }
-    }
+fn ss_category(columns: &[&str]) -> Option<SsCategory> {
+    [SsCategory::StructConf, SsCategory::StructSheetRange]
+        .into_iter()
+        .find(|category| {
+            columns
+                .iter()
+                .any(|name| name.starts_with(category.prefix()))
+        })
+}
 
-    if columns.is_empty() {
-        return Ok(pos);
+fn parse_loop(lexer: &mut Lexer<'_>, block: &mut CifBlockData) -> IoResult<()> {
+    let mut columns = Vec::new();
+    while let Token::DataName(name) = *lexer.peek() {
+        columns.push(name);
+        lexer.next();
     }
+    let Some(first) = columns.first() else {
+        return Ok(());
+    };
 
-    let assembly_category = columns
-        .first()
-        .and_then(|name| name.split_once('.'))
+    // Atom and SS columns can occur anywhere. Metadata is keyed by the first
+    // column and can also be present in a mixed loop.
+    let atoms = columns
+        .iter()
+        .any(|name| name.starts_with("_atom_site."))
+        .then(|| AtomSiteColumns::from_columns(&columns));
+    let ss = ss_category(&columns);
+    let assembly = first
+        .split_once('.')
         .map(|(category, _)| category)
         .filter(|category| CATEGORIES.contains(category));
-    let entity_category = columns
-        .first()
-        .and_then(|name| EntityCategory::of_data_name(name));
-    let data_start = pos;
-
-    // Check loop category
-    let is_atom_site = columns.iter().any(|c| c.starts_with("_atom_site."));
-    let is_struct_conf = columns.iter().any(|c| c.starts_with("_struct_conf."));
-    let is_struct_sheet = columns
-        .iter()
-        .any(|c| c.starts_with("_struct_sheet_range."));
-
-    if is_atom_site {
-        pos = parse_atom_site_loop(tokens, pos, &columns, &mut block.models)?;
-    } else if is_struct_conf {
-        pos = parse_ss_loop(
-            tokens,
-            pos,
-            &columns,
-            SsCategory::StructConf,
-            &mut block.ss_ranges,
-        )?;
-    } else if is_struct_sheet {
-        pos = parse_ss_loop(
-            tokens,
-            pos,
-            &columns,
-            SsCategory::StructSheetRange,
-            &mut block.ss_ranges,
-        )?;
-    } else {
-        // Skip other loops
-        while pos < tokens.len() {
-            match &tokens[pos] {
-                Token::Loop | Token::DataName(_) | Token::DataBlock(_) | Token::Eof => break,
-                _ => pos += 1,
-            }
-        }
+    let entity = EntityCategory::of_data_name(first);
+    if atoms.is_none() && ss.is_none() && assembly.is_none() && entity.is_none() {
+        while lexer.next_value().is_some() {}
+        return Ok(());
     }
 
-    if let Some(category) = assembly_category {
-        if let Err(error) = parse_assembly_loop(
-            &tokens[data_start..pos],
-            &columns,
-            category,
-            &mut block.assemblies,
-        ) {
-            block.assembly_error.get_or_insert(error);
-        }
-    }
-    if let Some(category) = entity_category {
-        parse_entity_loop(
-            &tokens[data_start..pos],
-            &columns,
-            category,
-            &mut block.entities,
+    let mut fields = Vec::new();
+    if assembly.is_some() || entity.is_some() {
+        fields.extend(
+            columns
+                .iter()
+                .map(|name| name.split_once('.').map(|(_, field)| field)),
         );
     }
-
-    Ok(pos)
-}
-
-/// Extract a `&str` from a value token (zero-copy)
-fn token_value_str<'a>(token: &'a Token<'a>) -> Option<&'a str> {
-    match token {
-        Token::Value(v) | Token::SingleQuoted(v) | Token::DoubleQuoted(v) | Token::TextField(v) => {
-            Some(v)
+    let ss_names: Vec<_> = ss.map_or_else(Vec::new, |category| {
+        columns
+            .iter()
+            .map(|name| name.strip_prefix(category.prefix()))
+            .collect()
+    });
+    let mut row = vec![None; columns.len()];
+    let mut ss_fields = HashMap::new();
+    let remaining = loop {
+        let count = lexer.read_row(&mut row);
+        if count != row.len() {
+            break count;
         }
-        _ => None,
+
+        if let Some(cols) = &atoms {
+            parse_atom_site_row(cols, &row, &mut block.models)?;
+        } else if let Some(category) = ss {
+            ss_fields.clear();
+            ss_fields.extend(
+                ss_names
+                    .iter()
+                    .zip(&row)
+                    .filter_map(|(&field, &value)| Some((field?, value?))),
+            );
+            if let Some(range) = parse_ss_record(category, &ss_fields) {
+                block.ss_ranges.push(range);
+            }
+        }
+
+        if let Some(category) = assembly {
+            let mut record = AssemblyRow::new();
+            for (&field, &value) in fields.iter().zip(&row) {
+                if let (Some(field), Some(value)) = (field, value) {
+                    record.insert(field.to_owned(), value.to_owned());
+                }
+            }
+            block.assemblies.push(category, record);
+        }
+        if let Some(category) = entity {
+            block.entities.push(category, |name| {
+                let index = fields.iter().position(|&field| field == Some(name))?;
+                row[index].map(str::to_owned)
+            });
+        }
+    };
+
+    // Atom and SS loops discard an incomplete final row.
+    if remaining != 0 {
+        if assembly.is_some() {
+            block
+                .assembly_error
+                .get_or_insert_with(|| IoError::parse_msg("Incomplete assembly loop row"));
+        }
+        if entity.is_some() {
+            block
+                .entities
+                .fail(IoError::parse_msg("Incomplete entity loop row"));
+        }
     }
+    Ok(())
 }
 
-/// Parse _atom_site loop
-fn parse_atom_site_loop(
-    tokens: &[Token],
-    mut pos: usize,
-    columns: &[&str],
+fn parse_atom_site_row(
+    cols: &AtomSiteColumns,
+    row: &[Option<&str>],
     models: &mut BTreeMap<i32, ParsedModel>,
-) -> IoResult<usize> {
-    // Pre-resolve column indices — O(1) lookups per field instead of HashMap
-    let cols = AtomSiteColumns::from_columns(columns);
-
-    let n_cols = columns.len();
-
-    // Row buffer — allocated once and reused for every atom (zero-copy borrows)
-    let mut row: Vec<Option<&str>> = vec![None; n_cols];
-
+) -> IoResult<()> {
     // Helper: get column value by pre-resolved index
     macro_rules! col {
         ($idx:expr) => {
@@ -464,434 +383,403 @@ fn parse_atom_site_loop(
         };
     }
 
-    // Parse rows
-    loop {
-        // Check if we've reached end of loop data
-        if pos >= tokens.len() {
-            break;
-        }
-        match &tokens[pos] {
-            Token::Loop | Token::DataName(_) | Token::DataBlock(_) | Token::Eof => break,
-            _ => {}
-        }
+    // Get element (prefer type_symbol over label_atom_id)
+    let element_str = col!(cols.type_symbol)
+        .or_else(|| col!(cols.label_atom_id))
+        .unwrap_or("X");
+    let element = Element::from_symbol(element_str).unwrap_or(Element::Unknown);
 
-        // Reset row
-        row.fill(None);
+    // Get atom name (prefer auth_atom_id over label_atom_id)
+    let atom_name = col!(cols.auth_atom_id)
+        .or_else(|| col!(cols.label_atom_id))
+        .unwrap_or("X");
 
-        // Read one row — zero-copy borrows from tokens
-        let mut n_read = 0;
-        for _ in 0..n_cols {
-            if pos >= tokens.len() {
-                break;
-            }
-            match &tokens[pos] {
-                Token::Value(v)
-                | Token::SingleQuoted(v)
-                | Token::DoubleQuoted(v)
-                | Token::TextField(v) => {
-                    row[n_read] = Some(v);
-                }
-                Token::Missing | Token::Unknown => {
-                    row[n_read] = None;
-                }
-                Token::Loop | Token::DataName(_) | Token::DataBlock(_) | Token::Eof => {
-                    break;
-                }
-            }
-            n_read += 1;
-            pos += 1;
-        }
+    let resn_str = col!(cols.auth_comp_id)
+        .or_else(|| col!(cols.label_comp_id))
+        .unwrap_or("");
 
-        if n_read < n_cols {
-            // Incomplete row - end of loop
-            break;
-        }
+    let resv: i32 = col!(cols.auth_seq_id)
+        .or_else(|| col!(cols.label_seq_id))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
-        // Get element (prefer type_symbol over label_atom_id)
-        let element_str = col!(cols.type_symbol)
-            .or_else(|| col!(cols.label_atom_id))
-            .unwrap_or("X");
-        let element = Element::from_symbol(element_str).unwrap_or(Element::Unknown);
+    let chain_str = col!(cols.auth_asym_id)
+        .or_else(|| col!(cols.label_asym_id))
+        .unwrap_or("");
 
-        // Get atom name (prefer auth_atom_id over label_atom_id)
-        let atom_name = col!(cols.auth_atom_id)
-            .or_else(|| col!(cols.label_atom_id))
-            .unwrap_or("X");
+    let inscode = col!(cols.pdbx_pdb_ins_code)
+        .and_then(|s| s.chars().next())
+        .unwrap_or(' ');
 
-        let resn_str = col!(cols.auth_comp_id)
-            .or_else(|| col!(cols.label_comp_id))
-            .unwrap_or("");
+    // mmCIF label residue ids, kept alongside the auth ids above
+    let label_seq_id = col!(cols.label_seq_id)
+        .and_then(|s| s.parse().ok())
+        .filter(|&seq_id| seq_id > 0);
 
-        let resv: i32 = col!(cols.auth_seq_id)
-            .or_else(|| col!(cols.label_seq_id))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+    let alt = col!(cols.label_alt_id)
+        .and_then(|s| s.chars().next())
+        .unwrap_or(' ');
 
-        let chain_str = col!(cols.auth_asym_id)
-            .or_else(|| col!(cols.label_asym_id))
-            .unwrap_or("");
+    let b_factor = col!(cols.b_iso_or_equiv)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
 
-        let inscode = col!(cols.pdbx_pdb_ins_code)
-            .and_then(|s| s.chars().next())
-            .unwrap_or(' ');
+    let occupancy = col!(cols.occupancy)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
 
-        // mmCIF label residue ids, kept alongside the auth ids above
-        let label_seq_id = col!(cols.label_seq_id)
-            .and_then(|s| s.parse().ok())
-            .filter(|&seq_id| seq_id > 0);
+    let hetatm = col!(cols.group_pdb).map(|s| s == "HETATM").unwrap_or(false);
 
-        let alt = col!(cols.label_alt_id)
-            .and_then(|s| s.chars().next())
-            .unwrap_or(' ');
+    let formal_charge = col!(cols.pdbx_formal_charge).and_then(|s| s.parse().ok());
+    let serial = col!(cols.id).and_then(|s| s.parse().ok());
 
-        let b_factor = col!(cols.b_iso_or_equiv)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
+    // Coordinates
+    let x: f32 = col!(cols.cartn_x)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let y: f32 = col!(cols.cartn_y)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let z: f32 = col!(cols.cartn_z)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
 
-        let occupancy = col!(cols.occupancy)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1.0);
+    // Model number
+    let model_num: i32 = col!(cols.pdbx_pdb_model_num)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
 
-        let hetatm = col!(cols.group_pdb).map(|s| s == "HETATM").unwrap_or(false);
-
-        let formal_charge = col!(cols.pdbx_formal_charge).and_then(|s| s.parse().ok());
-        let serial = col!(cols.id).and_then(|s| s.parse().ok());
-
-        // Coordinates
-        let x: f32 = col!(cols.cartn_x)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
-        let y: f32 = col!(cols.cartn_y)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
-        let z: f32 = col!(cols.cartn_z)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0);
-
-        // Model number
-        let model_num: i32 = col!(cols.pdbx_pdb_model_num)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-
-        let model = models
-            .entry(model_num)
-            .or_insert_with(|| ParsedModel::new(model_num));
-        model
-            .source_chains
-            .push(col!(cols.label_asym_id).unwrap_or(""));
-        let labels = ParsedLabels::new(
-            col!(cols.label_asym_id),
-            col!(cols.label_entity_id),
-            label_seq_id,
-        );
-        let chain = if chain_str.contains('-') {
-            std::borrow::Cow::Owned(chain_str.replace('-', ""))
-        } else {
-            std::borrow::Cow::Borrowed(chain_str)
-        };
-        let residue = model.intern_residue(ParsedResidue {
-            chain: &chain,
-            resn: resn_str,
-            resv,
-            icode: inscode,
-            segi: "",
-            labels,
-        })?;
-        model.atoms.push(ParsedAtom {
-            name: atom_name.to_string(),
-            element,
-            residue,
-            alt,
-            hetatm,
-            serial,
-            formal_charge,
-            occupancy,
-            b_factor,
-        });
-        model.coords.push(Vec3::new(x, y, z));
-    }
-
-    Ok(pos)
-}
-
-/// Collect assembly rows from a loop already located by the block parser.
-fn parse_assembly_loop(
-    tokens: &[Token],
-    columns: &[&str],
-    category: &str,
-    rows: &mut AssemblyRows,
-) -> IoResult<()> {
-    let mut chunks = tokens.chunks_exact(columns.len());
-    for tokens in &mut chunks {
-        let mut row = AssemblyRow::new();
-        for (name, token) in columns.iter().zip(tokens) {
-            if let (Some((_, field)), Some(value)) = (name.split_once('.'), token_value_str(token))
-            {
-                row.insert(field.to_owned(), value.to_owned());
-            }
-        }
-        rows.push(category, row);
-    }
-    if !chunks.remainder().is_empty() {
-        return Err(IoError::parse_msg("Incomplete assembly loop row"));
-    }
+    let model = models
+        .entry(model_num)
+        .or_insert_with(|| ParsedModel::new(model_num));
+    model
+        .source_chains
+        .push(col!(cols.label_asym_id).unwrap_or(""));
+    let labels = ParsedLabels::new(
+        col!(cols.label_asym_id),
+        col!(cols.label_entity_id),
+        label_seq_id,
+    );
+    let chain = if chain_str.contains('-') {
+        std::borrow::Cow::Owned(chain_str.replace('-', ""))
+    } else {
+        std::borrow::Cow::Borrowed(chain_str)
+    };
+    let residue = model.intern_residue(ParsedResidue {
+        chain: &chain,
+        resn: resn_str,
+        resv,
+        icode: inscode,
+        segi: "",
+        labels,
+    })?;
+    let name = model.intern_atom_name(atom_name)?;
+    model.atoms.push(ParsedAtom {
+        name,
+        element,
+        residue,
+        alt,
+        hetatm,
+        serial,
+        formal_charge,
+        occupancy,
+        b_factor,
+    });
+    model.coords.push(Vec3::new(x, y, z));
     Ok(())
 }
 
-/// Collect entity rows from a loop already located by the block parser.
-fn parse_entity_loop(
-    tokens: &[Token],
-    columns: &[&str],
-    category: EntityCategory,
-    entities: &mut EntityRows,
-) {
-    let fields: Vec<Option<&str>> = columns
-        .iter()
-        .map(|name| name.split_once('.').map(|(_, field)| field))
-        .collect();
-    let mut chunks = tokens.chunks_exact(columns.len());
-    for row in &mut chunks {
-        entities.push(category, |name| {
-            let index = fields.iter().position(|field| *field == Some(name))?;
-            token_value_str(&row[index]).map(str::to_owned)
-        });
-    }
-    if !chunks.remainder().is_empty() {
-        entities.fail(IoError::parse_msg("Incomplete entity loop row"));
-    }
-}
-
-/// Parse consecutive single-item data names of one entity category
-fn parse_entity_single(tokens: &[Token], mut pos: usize, entities: &mut EntityRows) -> usize {
-    let Some(Token::DataName(first)) = tokens.get(pos) else {
-        return pos + 1;
-    };
-    let Some((prefix, _)) = first.split_once('.') else {
-        return pos + 1;
-    };
-    let Some(category) = EntityCategory::from_name(prefix) else {
-        return pos + 1;
-    };
-
-    let mut fields: HashMap<&str, &str> = HashMap::new();
-    while let Some(Token::DataName(name)) = tokens.get(pos) {
-        let Some((item_prefix, field)) = name.split_once('.') else {
+/// Collect consecutive single items for one entity or secondary structure record.
+fn single_fields<'a>(
+    lexer: &mut Lexer<'a>,
+    category: &str,
+    mut field: &'a str,
+) -> HashMap<&'a str, &'a str> {
+    let mut fields = HashMap::new();
+    loop {
+        if let Some(Some(value)) = lexer.next_value() {
+            fields.insert(field, value);
+        }
+        let Token::DataName(name) = *lexer.peek() else {
             break;
         };
-        if item_prefix != prefix {
+        let Some((next, key)) = name.split_once('.') else {
+            break;
+        };
+        if next != category {
             break;
         }
-        pos += 1;
-        if let Some(value) = tokens.get(pos).and_then(token_value_str) {
-            fields.insert(field, value);
-            pos += 1;
-        } else if matches!(tokens.get(pos), Some(Token::Missing | Token::Unknown)) {
-            pos += 1;
-        }
+        lexer.next();
+        field = key;
     }
-
-    entities.push(category, |name| {
-        fields.get(name).map(|value| value.to_string())
-    });
-    pos
+    fields
 }
 
-/// Parse _cell data items
-fn parse_cell(tokens: &[Token], mut pos: usize, cell: &mut CellInfo) -> usize {
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::DataName(name) if name.starts_with("_cell.") => {
-                let field = &name[6..];
-                pos += 1;
-                if let Some(token) = tokens.get(pos) {
-                    if let Some(val) = token_value_str(token) {
-                        match field {
-                            "length_a" => cell.a = val.parse().unwrap_or(1.0),
-                            "length_b" => cell.b = val.parse().unwrap_or(1.0),
-                            "length_c" => cell.c = val.parse().unwrap_or(1.0),
-                            "angle_alpha" => cell.alpha = val.parse().unwrap_or(90.0),
-                            "angle_beta" => cell.beta = val.parse().unwrap_or(90.0),
-                            "angle_gamma" => cell.gamma = val.parse().unwrap_or(90.0),
-                            _ => {}
-                        }
+fn parse_single<'a>(name: &'a str, lexer: &mut Lexer<'a>, block: &mut CifBlockData) {
+    let Some((category, field)) = name.split_once('.') else {
+        return;
+    };
+
+    if let Some(ss) = ss_category(&[name]) {
+        let fields = single_fields(lexer, category, field);
+        if let Some(range) = parse_ss_record(ss, &fields) {
+            block.ss_ranges.push(range);
+        }
+    } else if let Some(entity) = EntityCategory::from_name(category) {
+        let fields = single_fields(lexer, category, field);
+        block
+            .entities
+            .push(entity, |key| fields.get(key).map(|s| (*s).to_owned()));
+    } else if CATEGORIES.contains(&category) {
+        if let Some(Some(value)) = lexer.next_value() {
+            block
+                .assembly_singles
+                .entry(category.to_owned())
+                .or_default()
+                .insert(field.to_owned(), value.to_owned());
+        }
+    } else if matches!(category, "_cell" | "_symmetry" | "_entry") {
+        // These scalar categories historically consume the next token even
+        // when it is a field name or loop header, but never cross a block.
+        let value = match lexer.next_value() {
+            Some(Some(value)) => value,
+            None if matches!(lexer.peek(), Token::DataName(_) | Token::Loop) => {
+                lexer.next();
+                return;
+            }
+            _ => return,
+        };
+        match category {
+            "_cell" => match field {
+                "length_a" => block.cell.a = value.parse().unwrap_or(1.0),
+                "length_b" => block.cell.b = value.parse().unwrap_or(1.0),
+                "length_c" => block.cell.c = value.parse().unwrap_or(1.0),
+                "angle_alpha" => block.cell.alpha = value.parse().unwrap_or(90.0),
+                "angle_beta" => block.cell.beta = value.parse().unwrap_or(90.0),
+                "angle_gamma" => block.cell.gamma = value.parse().unwrap_or(90.0),
+                _ => {}
+            },
+            "_symmetry" => {
+                if field == "space_group_name_H-M"
+                    || (field == "space_group_name_Hall" && block.space_group.is_none())
+                {
+                    let sg = value.trim();
+                    if !sg.is_empty() && sg != "?" {
+                        block.space_group = Some(sg.to_owned());
                     }
-                    pos += 1;
                 }
             }
-            _ => break,
-        }
-    }
-
-    pos
-}
-
-/// Parse _symmetry data items (space group name)
-fn parse_symmetry(tokens: &[Token], mut pos: usize, space_group: &mut Option<String>) -> usize {
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::DataName(name) if name.starts_with("_symmetry.") => {
-                let field = &name["_symmetry.".len()..];
-                pos += 1;
-                if let Some(token) = tokens.get(pos) {
-                    if let Some(val) = token_value_str(token) {
-                        if field == "space_group_name_H-M"
-                            || (field == "space_group_name_Hall" && space_group.is_none())
-                        {
-                            let sg = val.trim().to_string();
-                            if !sg.is_empty() && sg != "?" {
-                                *space_group = Some(sg);
-                            }
-                        }
-                    }
-                    pos += 1;
-                }
-            }
-            _ => break,
-        }
-    }
-    pos
-}
-
-fn parse_entry(tokens: &[Token], mut pos: usize, title: &mut String) -> usize {
-    while pos < tokens.len() {
-        match &tokens[pos] {
-            Token::DataName(name) if name.starts_with("_entry.") => {
-                pos += 1;
-                if let Some(token) = tokens.get(pos) {
-                    if title.is_empty() {
-                        if let Some(val) = token_value_str(token) {
-                            *title = val.to_string();
-                        }
-                    }
-                    pos += 1;
-                }
-            }
-            _ => break,
-        }
-    }
-    pos
-}
-
-/// Parse secondary structure loop (_struct_conf or _struct_sheet_range)
-///
-/// This unified function handles both helix and sheet annotations in loop format.
-fn parse_ss_loop(
-    tokens: &[Token],
-    mut pos: usize,
-    columns: &[&str],
-    category: SsCategory,
-    ss_ranges: &mut Vec<SecondaryStructureRange>,
-) -> IoResult<usize> {
-    let prefix = category.prefix();
-
-    // Map column indices to short field names (without prefix)
-    let col_to_field: Vec<Option<&str>> =
-        columns.iter().map(|col| col.strip_prefix(prefix)).collect();
-
-    let n_cols = columns.len();
-
-    // Row buffer — allocated once and reused
-    let mut row: Vec<Option<&str>> = vec![None; n_cols];
-
-    loop {
-        if pos >= tokens.len() {
-            break;
-        }
-        match &tokens[pos] {
-            Token::Loop | Token::DataName(_) | Token::DataBlock(_) | Token::Eof => break,
+            "_entry" if block.title.is_empty() => block.title = value.to_owned(),
             _ => {}
         }
-
-        // Reset row
-        row.fill(None);
-
-        // Read one row — zero-copy
-        let mut col = 0;
-        for _ in 0..n_cols {
-            if pos >= tokens.len() {
-                break;
-            }
-            match &tokens[pos] {
-                Token::Value(v)
-                | Token::SingleQuoted(v)
-                | Token::DoubleQuoted(v)
-                | Token::TextField(v) => {
-                    row[col] = Some(v);
-                }
-                Token::Missing | Token::Unknown => {
-                    row[col] = None;
-                }
-                Token::Loop | Token::DataName(_) | Token::DataBlock(_) | Token::Eof => {
-                    break;
-                }
-            }
-            col += 1;
-            pos += 1;
-        }
-
-        if col < n_cols {
-            break;
-        }
-
-        // Build field map from row values (zero-copy borrows)
-        let mut fields: HashMap<&str, &str> = HashMap::new();
-        for (i, field_name) in col_to_field.iter().enumerate() {
-            if let (Some(name), Some(value)) = (field_name, row[i]) {
-                fields.insert(name, value);
-            }
-        }
-
-        // Use unified record parser
-        if let Some(range) = parse_ss_record(category, &fields) {
-            ss_ranges.push(range);
-        }
     }
-
-    Ok(pos)
 }
 
-/// Parse secondary structure from single-item (non-loop) format
-///
-/// This handles cases where there's only one helix or sheet entry,
-/// stored as individual data items rather than a loop.
-fn parse_ss_single(
-    tokens: &[Token],
-    mut pos: usize,
-    category: SsCategory,
-    ss_ranges: &mut Vec<SecondaryStructureRange>,
-) -> usize {
-    let prefix = category.prefix();
-    let mut fields: HashMap<&str, &str> = HashMap::new();
+#[cfg(test)]
+const ONE_ATOM: &str = "loop_ _atom_site.id _atom_site.auth_asym_id _atom_site.auth_seq_id
+_atom_site.label_asym_id _atom_site.label_entity_id
+1 A 7 L 3";
 
-    // Collect consecutive data items with matching prefix
-    while pos < tokens.len() {
-        if let Token::DataName(name) = &tokens[pos] {
-            if let Some(field) = name.strip_prefix(prefix) {
-                pos += 1;
-                // Read the value token
-                if pos < tokens.len() {
-                    if let Some(val) = token_value_str(&tokens[pos]) {
-                        fields.insert(field, val);
-                        pos += 1;
-                    } else if matches!(&tokens[pos], Token::Missing | Token::Unknown) {
-                        // Skip missing/unknown values
-                        pos += 1;
-                    }
-                }
-                continue;
-            }
-        }
-        break;
+#[test]
+fn atom_loop_resumes_after_special_values_and_stops_before_metadata() {
+    let cif = "data_test\nloop_ _atom_site.id _atom_site.label_atom_id _atom_site.Cartn_x\n\
+               1 'C A' 1.5#comment\r\n2\t\"N #\" ?\r\n3\n;O 1\n;\n. 4 loop_extra 2.5\n\
+               5 partial _entry.id after";
+    let mol = CifReader::new(cif.as_bytes()).read().unwrap();
+    assert_eq!(mol.title, "after");
+    let atoms = mol.atoms_slice();
+    assert_eq!(atoms.len(), 4);
+    let coords = mol.get_coord_set(0).unwrap();
+    for (i, (name, x)) in [
+        ("C A", 1.5),
+        ("N #", 0.0),
+        ("O 1", 0.0),
+        ("loop_extra", 2.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(atoms[i].name.as_ref(), name);
+        assert_eq!(
+            coords
+                .get_atom_coord(patinae_mol::AtomIndex(i as u32))
+                .unwrap()
+                .x,
+            x
+        );
     }
+}
 
-    // Use unified record parser
-    if !fields.is_empty() {
-        if let Some(range) = parse_ss_record(category, &fields) {
-            ss_ranges.push(range);
+#[test]
+fn incomplete_loop_rows_leave_the_next_construct_intact() {
+    for partial in [
+        "loop_ _atom_site.id _atom_site.type_symbol 2",
+        "loop_ _struct_conf.conf_type_id _struct_conf.beg_auth_asym_id
+         _struct_conf.beg_auth_seq_id _struct_conf.end_auth_seq_id _struct_conf.id HELX_P A 7 7",
+        "loop_ _struct_sheet_range.beg_auth_asym_id _struct_sheet_range.beg_auth_seq_id
+         _struct_sheet_range.end_auth_seq_id _struct_sheet_range.id A 7 7",
+        "loop_ _other.a _other.b 'data_not_a_block'",
+    ] {
+        for (tail, atoms, title, blocks) in [
+            ("loop_ _atom_site.id 3", 2, "", 1),
+            ("_entry.id after", 1, "after", 1),
+            ("data_second loop_ _atom_site.id 4", 1, "", 2),
+            ("", 1, "", 1),
+        ] {
+            let cif = format!("data_first\n{ONE_ATOM}\n{partial}\n{tail}");
+            let mols = CifReader::new(cif.as_bytes()).read_all().unwrap();
+            assert_eq!(mols.len(), blocks, "{cif}");
+            assert_eq!(mols[0].atom_count(), atoms, "{cif}");
+            assert_eq!(mols[0].title, title, "{cif}");
+            assert_eq!(
+                mols[0].atoms_slice()[0].ss_type,
+                patinae_mol::SecondaryStructure::Loop,
+                "{cif}"
+            );
         }
     }
+}
 
-    pos
+#[test]
+fn incomplete_metadata_rows_fail_only_in_blocks_with_atoms() {
+    for (partial, error) in [
+        (
+            "loop_ _pdbx_struct_assembly.id _pdbx_struct_assembly.details 1",
+            "Incomplete assembly loop row",
+        ),
+        (
+            "loop_ _entity.id _entity.type 1",
+            "Incomplete entity loop row",
+        ),
+    ] {
+        for tail in ["loop_ _other.value 1", "_entry.id after", "data_empty", ""] {
+            let cif = format!("data_test\n{ONE_ATOM}\n{partial}\n{tail}");
+            let err = CifReader::new(cif.as_bytes()).read().unwrap_err();
+            assert_eq!(err.message(), Some(error), "{cif}");
+        }
+        let cif = format!("data_empty\n{partial}");
+        assert!(CifReader::new(cif.as_bytes())
+            .read_all()
+            .unwrap_err()
+            .is_empty_file());
+        let cif = format!("{cif}\ndata_good\n{ONE_ATOM}\ndata_trailing\n{partial}");
+        let mols = CifReader::new(cif.as_bytes()).read_all().unwrap();
+        assert_eq!(mols.len(), 1);
+        assert_eq!(mols[0].name, "good");
+
+        let cif = format!("data_good\n{ONE_ATOM}\ndata_bad\n{partial}\n{ONE_ATOM}");
+        let err = CifReader::new(cif.as_bytes()).read().unwrap_err();
+        assert_eq!(err.message(), Some(error), "{cif}");
+    }
+}
+
+#[test]
+fn metadata_validation_is_deferred_and_assembly_errors_take_precedence() {
+    let bad = "loop_ _entity.id ?\n_pdbx_struct_assembly.details invalid";
+    let cif = format!("data_bad\n{bad}\ndata_good\n{ONE_ATOM}");
+    assert_eq!(CifReader::new(cif.as_bytes()).read().unwrap().name, "good");
+
+    for (fields, message) in [
+        (bad, "Missing assembly field 'id'"),
+        ("loop_ _entity.id ?", "Missing field '_entity.id'"),
+    ] {
+        let cif = format!("data_good\n{ONE_ATOM}\ndata_bad\n{fields}\n{ONE_ATOM}");
+        let err = CifReader::new(cif.as_bytes()).read().unwrap_err();
+        assert_eq!(err.message(), Some(message));
+    }
+}
+
+#[test]
+fn metadata_resolves_on_either_side_of_atoms_across_unknown_loops() {
+    let metadata = "_cell.length_a 42
+        _symmetry.space_group_name_Hall 'P 1'
+        _symmetry.space_group_name_H-M ' P 2 '
+        _entry.id ? _entry.name 'first title' _entry.id later
+        _entity.id 3 _entity.type polymer
+        loop_ _pdbx_struct_assembly.id _pdbx_struct_assembly.details
+        1 'two chains'
+        loop_ _struct_sheet_range.beg_auth_asym_id _struct_sheet_range.beg_auth_seq_id
+        _struct_sheet_range.end_auth_seq_id A 7 7";
+    let unknown = "loop_ _other.id _other.val 1 'loop_' 2\n;data_text\n;\n3 . 4 ?";
+    for (before, after) in [(metadata, ONE_ATOM), (ONE_ATOM, metadata)] {
+        let cif = format!("data_test\n{before}\n{unknown}\n{after}");
+        let mol = CifReader::new(cif.as_bytes()).read().unwrap();
+        assert_eq!(mol.title, "first title");
+        let symmetry = mol.symmetry.as_ref().unwrap();
+        assert_eq!(symmetry.cell_lengths, [42.0, 1.0, 1.0]);
+        assert_eq!(symmetry.space_group, "P 2");
+        assert_eq!(mol.entities[0].id, "3");
+        assert_eq!(mol.assembly.definitions[0].details, "two chains");
+        assert_eq!(mol.assembly.chains["L"], [0]);
+        assert_eq!(
+            mol.atoms_slice()[0].ss_type,
+            patinae_mol::SecondaryStructure::Sheet
+        );
+    }
+}
+
+#[test]
+fn missing_single_values_consume_structural_tokens_by_category() {
+    for name in [
+        "_entry.id",
+        "_cell.length_a",
+        "_symmetry.space_group_name_H-M",
+    ] {
+        let cif = format!("data_first\n{ONE_ATOM}\n{name} _entry.id lost\n{name} loop_ _atom_site.id 2\n{name}\ndata_next\n{ONE_ATOM}");
+        let mols = CifReader::new(cif.as_bytes()).read_all().unwrap();
+        assert_eq!(mols.len(), 2);
+        assert_eq!(mols[0].title, "");
+        assert_eq!(mols[0].atom_count(), 1);
+    }
+    let cif = format!(
+        "data_test\n_struct_conf.id _entity.type _entity.id 3
+        _pdbx_struct_assembly.details _pdbx_struct_assembly.id 1
+        _struct_sheet_range.id\n{ONE_ATOM}"
+    );
+    let mol = CifReader::new(cif.as_bytes()).read().unwrap();
+    assert_eq!(mol.entities[0].id, "3");
+    assert_eq!(mol.assembly.definitions[0].id, "1");
+}
+
+#[test]
+fn mixed_loop_headers_keep_both_atom_and_first_column_metadata() {
+    let cif = "data_test
+        loop_ _entity.id _atom_site.id _atom_site.label_asym_id
+        3 10 L 4 11 ?
+        loop_ _other.id _entity.id 1 5";
+    let mol = CifReader::new(cif.as_bytes()).read().unwrap();
+    assert_eq!(mol.entities.len(), 2);
+    assert_eq!(mol.entities[1].id, "4");
+    assert_eq!(mol.atoms_slice()[1].id, 11);
+    assert_eq!(mol.atoms_slice()[1].residue.label_asym_id(), None);
+}
+
+#[test]
+fn model_groups_preserve_block_order_and_sort_states_by_model_number() {
+    let cif = format!("{ONE_ATOM}\ndata_empty\ndata_group
+        loop_ _atom_site.id _atom_site.label_atom_id _atom_site.Cartn_x _atom_site.pdbx_PDB_model_num
+        30 CA 3 3 20 N 2 2 10 CA 1 1
+        data_last\n{ONE_ATOM}");
+    let mols = CifReader::new(cif.as_bytes()).read_all().unwrap();
+    assert_eq!(
+        mols.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        ["group_model_1", "group_model_2", "last"]
+    );
+    assert_eq!(mols[0].state_count(), 2);
+    assert_eq!(mols[0].atoms_slice()[0].id, 10);
+    assert_eq!(
+        mols[0]
+            .get_coord_set(1)
+            .unwrap()
+            .get_atom_coord(patinae_mol::AtomIndex(0))
+            .unwrap()
+            .x,
+        3.0
+    );
+    assert_eq!(
+        CifReader::new(cif.as_bytes()).read().unwrap().name,
+        "group_model_1"
+    );
 }
 
 #[cfg(test)]

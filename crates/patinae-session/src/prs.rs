@@ -1,7 +1,9 @@
 //! Native PRS session format: MessagePack + gzip.
 
 use std::fs::File;
-use std::io::{BufWriter, Cursor, Read, Write};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use flate2::read::GzDecoder;
@@ -11,6 +13,8 @@ use patinae_scene::Session;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
+mod de;
+mod dynamic;
 mod early;
 mod legacy_colors;
 mod positional;
@@ -142,8 +146,22 @@ pub fn load_prs(path: &Path) -> Result<Session, PrsError> {
 
 /// Load a `.prs` file together with PRS format and producer metadata.
 pub fn load_prs_document(path: &Path) -> Result<PrsDocument, PrsError> {
-    let bytes = read_prs_bytes(path)?;
-    decode_prs_document(bytes)
+    let mut gzip = GzDecoder::new(File::open(path)?);
+    let mut input = BufReader::new(&mut gzip as &mut dyn Read);
+    // The writer puts the version first. Only an unusually late version
+    // requires probing beyond the first buffer and restarting gzip.
+    let version = match de::version(input.fill_buf()?) {
+        Ok(version) => version,
+        Err(_) => {
+            let version = de::version(&mut input)?;
+            let mut file = gzip.into_inner();
+            file.rewind()?;
+            gzip = GzDecoder::new(file);
+            input = BufReader::new(&mut gzip);
+            version
+        }
+    };
+    read_document(input, version)
 }
 
 /// Decode an uncompressed PRS document from MessagePack bytes.
@@ -156,16 +174,96 @@ pub fn load_prs_document(path: &Path) -> Result<PrsDocument, PrsError> {
 /// [`PrsError::Deserialize`] when a validated payload cannot be decoded as a
 /// current PRS document or legacy raw session.
 pub fn decode_prs_document(bytes: impl AsRef<[u8]>) -> Result<PrsDocument, PrsError> {
-    let mut staged = stage_prs_payload(bytes.as_ref())?;
-    staged.context.document = true;
-    let reader = value_de::Deserializer::prs(&staged.root, &staged.context);
-    let mut document = if staged.version.is_some() {
-        PrsDocument::deserialize(reader)?
+    let mut bytes = bytes.as_ref();
+    let version = de::version(bytes)?;
+    read_document(BufReader::new(&mut bytes), version)
+}
+
+// Erase the source below the buffer. This shares one decoder for files and
+// byte slices without a virtual call for each MessagePack marker.
+fn read_document(
+    mut input: BufReader<&mut dyn Read>,
+    version: Option<u64>,
+) -> Result<PrsDocument, PrsError> {
+    check_version(version)?;
+    let (mut document, context) = if version == Some(u64::from(PRS_FORMAT_VERSION)) {
+        let context = de::ReadContext {
+            document: true,
+            named_only: true,
+            ..Default::default()
+        };
+        let mut decoder = rmp_serde::Deserializer::new(&mut input);
+        let mut document = PrsDocument::deserialize(de::Reader(&mut decoder, &context))
+            .map_err(|e| context.error(e))?;
+        check_end(input)?;
+        validate_document(&mut document.session)?;
+        (document, context)
     } else {
-        PrsDocument::legacy(Session::deserialize(reader)?)
+        let mut staged = stage_prs_payload(input)?;
+        staged.context.document = true;
+        let reader = value_de::Deserializer::prs(&staged.root, &staged.context);
+        let document = if staged.version.is_some() {
+            PrsDocument::deserialize(reader)
+        } else {
+            Session::deserialize(reader).map(PrsDocument::legacy)
+        }
+        .map_err(|e| staged.context.error(e))?;
+        (document, staged.context)
     };
-    document.skipped_fields = staged.context.skipped.get();
+    document.session.registry.dynamic_settings = dynamic::take_dynamic_settings(&context);
+    document.skipped_fields = context.skipped.get();
     Ok(document)
+}
+
+impl de::ReadContext {
+    // These omissions used to be diagnosed during tree validation. Serde
+    // remains responsible for deciding whether a field is required.
+    fn record_error(&self, record: &str, message: &str) {
+        let Some(field) = message
+            .strip_prefix("missing field `")
+            .and_then(|s| s.strip_suffix('`'))
+        else {
+            return;
+        };
+        let owner = match (record, field) {
+            ("PrsDocument", "session") => {
+                self.invalid
+                    .set(Some(invalid("PRS document has no Session payload")));
+                return;
+            }
+            ("SessionProxy", "registry") => "Session",
+            ("MeasurementObjectSnapshotWire", "entries") => "MeasurementObjectSnapshot",
+            ("ObjectRegistrySnapshot", "molecules")
+            | ("ObjectMolecule", "atoms")
+            | ("MoleculeObjectSnapshot", "molecule" | "state")
+            | ("MeasurementEntity", "anchors")
+            | ("LabelObjectSnapshot", "entities")
+            | ("LabelEntity", "anchor")
+            | ("AtomAnchor", "object_name" | "atom_index") => record,
+            _ => return,
+        };
+        self.invalid
+            .set(Some(invalid(format!("{owner} has no field {field}"))));
+    }
+
+    fn error(&self, error: rmp_serde::decode::Error) -> PrsError {
+        if let Some(invalid) = self.invalid.take() {
+            return invalid;
+        }
+        // A read failure outside a field or sequence keeps its original
+        // Deserialize diagnostic, e.g. a truncated top-level key.
+        if self.nested_io.get() {
+            return invalid_decode(error);
+        }
+        // Session validates instance tables before rebuilding the registry. Serde
+        // erases the MolError type, leaving its display text at the session level.
+        if let rmp_serde::decode::Error::Syntax(message) = &error {
+            if let Some(reason) = message.strip_prefix("session: Parse error: ") {
+                return invalid(format!("invalid instance table: Parse error: {reason}"));
+            }
+        }
+        error.into()
+    }
 }
 
 /// Decode an uncompressed raw session snapshot, including historical positional layouts.
@@ -173,9 +271,7 @@ pub fn decode_prs_document(bytes: impl AsRef<[u8]>) -> Result<PrsDocument, PrsEr
 /// # Errors
 /// Returns an error for a PRS envelope or invalid session data.
 pub fn decode_session_snapshot(bytes: &[u8]) -> Result<Session, PrsError> {
-    let staged = stage_snapshot(bytes)?;
-    Session::deserialize(value_de::Deserializer::prs(&staged.root, &staged.context))
-        .map_err(Into::into)
+    stage_snapshot(bytes)?.into_session()
 }
 
 fn stage_snapshot(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
@@ -253,8 +349,7 @@ pub fn decode_session_edit(
         }
     }
     inherit_missing_fields(settings, settings_tree(&current.settings)?);
-    Session::deserialize(value_de::Deserializer::prs(&staged.root, &staged.context))
-        .map_err(Into::into)
+    staged.into_session()
 }
 
 fn normalize_setting_keys(record: &mut Value, group: Option<&str>) {
@@ -317,25 +412,59 @@ const INVALID_ATOM_INDEX: u64 = u32::MAX as u64;
 struct StagedPayload {
     root: Value,
     version: Option<u64>,
-    context: value_de::ReadContext,
+    context: de::ReadContext,
 }
 
-fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
-    let mut cursor = Cursor::new(bytes);
-    let mut root = rmpv::decode::read_value(&mut cursor)
-        .map_err(|error| PrsError::InvalidData(format!("invalid MessagePack: {error}")))?;
-    if cursor.position() != bytes.len() as u64 {
-        return Err(PrsError::InvalidData(format!(
-            "MessagePack contains {} trailing bytes",
-            bytes.len() as u64 - cursor.position()
+impl StagedPayload {
+    fn into_session(self) -> Result<Session, PrsError> {
+        let mut session =
+            Session::deserialize(value_de::Deserializer::prs(&self.root, &self.context))
+                .map_err(|e| self.context.error(e))?;
+        session.registry.dynamic_settings = dynamic::take_dynamic_settings(&self.context);
+        Ok(session)
+    }
+}
+
+fn invalid_messagepack(error: impl std::fmt::Display) -> PrsError {
+    invalid(format!("invalid MessagePack: {error}"))
+}
+
+fn invalid_decode(error: rmp_serde::decode::Error) -> PrsError {
+    use rmp_serde::decode::Error;
+    match error {
+        Error::InvalidMarkerRead(e) => {
+            invalid_messagepack(rmpv::decode::Error::InvalidMarkerRead(e))
+        }
+        Error::InvalidDataRead(e) => invalid_messagepack(rmpv::decode::Error::InvalidDataRead(e)),
+        other => invalid_messagepack(other),
+    }
+}
+
+fn check_end(mut input: impl Read) -> Result<(), PrsError> {
+    // Read through the gzip trailer, including its CRC, even on an exact fit.
+    let trailing = io::copy(&mut input, &mut io::sink())?;
+    if trailing != 0 {
+        return Err(invalid(format!(
+            "MessagePack contains {trailing} trailing bytes"
         )));
     }
+    Ok(())
+}
 
-    let (version, _) = session_value(&root)?;
+fn check_version(version: Option<u64>) -> Result<(), PrsError> {
     if let Some(version) = version.filter(|v| !(1..=u64::from(PRS_FORMAT_VERSION)).contains(v)) {
         return Err(invalid(format!("unsupported PRS format version {version}")));
     }
-    let mut context = value_de::ReadContext {
+    Ok(())
+}
+
+fn stage_prs_payload(mut input: impl Read) -> Result<StagedPayload, PrsError> {
+    let mut root = rmpv::decode::read_value(&mut input).map_err(invalid_messagepack)?;
+    check_end(input)?;
+
+    let (version, _) = session_value(&root)?;
+    check_version(version)?;
+    let mut context = de::ReadContext {
         named_only: version == Some(9),
         ..Default::default()
     };
@@ -348,11 +477,6 @@ fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
         }
         legacy_colors::migrate(&mut root)?;
     }
-    if let Some(values) =
-        optional_struct_field_mut(session_value_mut(&mut root)?, "dynamic_settings", 12)
-    {
-        check_dynamic_settings(values, &context)?;
-    }
     let (format_version, session) = session_value(&root)?;
     let registry = struct_field(session, "registry", 0, "Session")?;
     validate_registry(registry, format_version)?;
@@ -362,71 +486,6 @@ fn stage_prs_payload(bytes: &[u8]) -> Result<StagedPayload, PrsError> {
         version,
         context,
     })
-}
-
-// Validate dynamic values independently so an unfamiliar type does not hide the rest of the session.
-fn check_dynamic_settings(
-    values: &mut Value,
-    context: &value_de::ReadContext,
-) -> Result<(), PrsError> {
-    let Value::Map(owners) = values else {
-        return Ok(());
-    };
-    for (owner, store) in owners {
-        let Some(owner) = owner.as_str() else {
-            continue;
-        };
-        let Value::Map(scopes) = store else { continue };
-        for (scope, settings) in scopes {
-            match (scope.as_str(), settings) {
-                (Some("global"), settings) => {
-                    check_setting_entries(settings, owner, None, context)?
-                }
-                (Some("per_object"), Value::Map(objects)) => {
-                    for (object, settings) in objects {
-                        if let Some(object) = object.as_str() {
-                            check_setting_entries(settings, owner, Some(object), context)?;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_setting_entries(
-    settings: &mut Value,
-    owner: &str,
-    object: Option<&str>,
-    context: &value_de::ReadContext,
-) -> Result<(), PrsError> {
-    let Value::Map(entries) = settings else {
-        return Ok(());
-    };
-    let mut invalid_entry = None;
-    entries.retain(|(name, value)| {
-        let probe = value_de::ReadContext::default();
-        match patinae_settings::SettingValue::deserialize(value_de::Deserializer::prs(
-            value, &probe,
-        )) {
-            Ok(_) => true,
-            Err(_) if probe.unknown_variant.get() => {
-                context.skipped.set(true);
-                false
-            }
-            Err(error) => {
-                let scope =
-                    object.map_or_else(|| "global".to_owned(), |name| format!("per_object.{name}"));
-                invalid_entry = Some(invalid(format!(
-                    "dynamic_settings.{owner}.{scope}.{name}: {error}"
-                )));
-                true
-            }
-        }
-    });
-    invalid_entry.map_or(Ok(()), Err)
 }
 
 fn migrate_positional_settings_layout(settings: &mut Value) -> Result<(), PrsError> {
@@ -544,6 +603,76 @@ fn session_value_mut(root: &mut Value) -> Result<&mut Value, PrsError> {
             Ok(&mut fields[index])
         }
     }
+}
+
+fn validate_document(session: &mut Session) -> Result<(), PrsError> {
+    // Session already checks instance tables against the typed source atom
+    // counts before reconstructing the registry.
+    let registry = &mut session.registry;
+    // The render order is user data. An omitted annotation still needs
+    // validation, even though names() does not expose it.
+    let mut annotations: std::collections::BTreeSet<_> = registry
+        .iter_mut()
+        .filter(|o| {
+            matches!(
+                o.object_type(),
+                patinae_scene::ObjectType::Measurement | patinae_scene::ObjectType::Label
+            )
+        })
+        .map(|o| o.name().to_owned())
+        .collect();
+    if annotations.is_empty() {
+        return Ok(());
+    }
+    for name in registry.names() {
+        annotations.remove(name);
+    }
+    let names = || {
+        registry
+            .names()
+            .chain(annotations.iter().map(String::as_str))
+    };
+    for (index, (name, object)) in names()
+        .filter_map(|name| Some((name, registry.get_measurement(name)?)))
+        .enumerate()
+    {
+        if name.is_empty() {
+            return Err(invalid(format!(
+                "invalid measurement owner pair at index {index}"
+            )));
+        }
+        for (entry, entity) in object.entries().iter().enumerate() {
+            for (anchor, value) in entity.anchors.iter().enumerate() {
+                validate_typed_anchor(value, format_args!("measurement {index}/{entry}/{anchor}"))?;
+            }
+        }
+    }
+    for (index, (name, object)) in names()
+        .filter_map(|name| Some((name, registry.get_label(name)?)))
+        .enumerate()
+    {
+        if name.is_empty() {
+            return Err(invalid(format!(
+                "invalid label owner pair at index {index}"
+            )));
+        }
+        for (entry, entity) in object.entities().iter().enumerate() {
+            validate_typed_anchor(entity.anchor(), format_args!("label {index}/{entry}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_typed_anchor(
+    anchor: &patinae_scene::AtomAnchor,
+    label: std::fmt::Arguments<'_>,
+) -> Result<(), PrsError> {
+    validate_anchor_fields(
+        Some(&anchor.object_name),
+        Some(anchor.atom_index.0.into()),
+        anchor.instance.map(u64::from),
+        label,
+    )
 }
 
 fn validate_registry(registry: &Value, format_version: Option<u64>) -> Result<(), PrsError> {
@@ -780,26 +909,34 @@ fn validate_anchor(anchor: &Value, label: &str, named_format: bool) -> Result<()
         &["object_name", "atom_index"],
         "AtomAnchor",
     )?;
-    let object_name = struct_field(anchor, "object_name", 0, "AtomAnchor")?;
-    if object_name.as_str().is_none_or(str::is_empty) {
+    validate_anchor_fields(
+        struct_field(anchor, "object_name", 0, "AtomAnchor")?.as_str(),
+        struct_field(anchor, "atom_index", 1, "AtomAnchor")?.as_u64(),
+        optional_struct_field(anchor, "instance", 3)
+            .filter(|v| !v.is_nil())
+            .map(|v| v.as_u64().unwrap_or(u64::MAX)),
+        label,
+    )
+}
+
+fn validate_anchor_fields(
+    object_name: Option<&str>,
+    atom_index: Option<u64>,
+    instance: Option<u64>,
+    label: impl std::fmt::Display,
+) -> Result<(), PrsError> {
+    if object_name.is_none_or(str::is_empty) {
         return Err(invalid(format!("{label} has an empty source object name")));
     }
-    let atom_index = struct_field(anchor, "atom_index", 1, "AtomAnchor")?
-        .as_u64()
-        .ok_or_else(|| invalid(format!("{label} has a non-integer atom index")))?;
+    let atom_index =
+        atom_index.ok_or_else(|| invalid(format!("{label} has a non-integer atom index")))?;
     if atom_index >= INVALID_ATOM_INDEX {
         return Err(invalid(format!(
             "{label} has invalid atom index {atom_index}"
         )));
     }
-    if let Some(copy) = optional_struct_field(anchor, "instance", 3).filter(|value| !value.is_nil())
-    {
-        if copy
-            .as_u64()
-            .is_none_or(|copy| copy >= patinae_mol::MAX_INSTANCE_COUNT as u64)
-        {
-            return Err(invalid(format!("{label} has invalid instance index")));
-        }
+    if instance.is_some_and(|copy| copy >= patinae_mol::MAX_INSTANCE_COUNT as u64) {
+        return Err(invalid(format!("{label} has invalid instance index")));
     }
     Ok(())
 }
@@ -808,7 +945,7 @@ fn validate_instance_state(state: &Value, atom_count: usize) -> Result<(), PrsEr
     let Some(table) = optional_struct_field(state, "instances", 6).filter(|v| !v.is_nil()) else {
         return Ok(());
     };
-    let context = value_de::ReadContext::default();
+    let context = de::ReadContext::default();
     let table =
         patinae_mol::InstanceTable::deserialize(value_de::Deserializer::prs(table, &context))
             .map_err(|e| invalid(format!("invalid instance table: {e}")))?;
@@ -1025,6 +1162,7 @@ fn write_prs_bytes(path: &Path, data: &[u8]) -> Result<(), PrsError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn read_prs_bytes(path: &Path) -> Result<Vec<u8>, PrsError> {
     let file = File::open(path)?;
     let mut decoder = GzDecoder::new(file);
@@ -1049,6 +1187,279 @@ fn named_entries_at<'a>(mut value: &'a mut Value, path: &[&str]) -> &'a mut Vec<
         panic!("expected named record at {path:?}")
     };
     entries
+}
+
+#[test]
+fn document_errors_identify_missing_records_and_fields() {
+    use patinae_scene::{AtomAnchor, LabelEntity, LabelObject};
+
+    let mut session = tests::instanced_session();
+    session.registry.add(LabelObject::with_entities(
+        "labels",
+        vec![LabelEntity::new(
+            AtomAnchor::new("mol", patinae_mol::AtomIndex(0)),
+            "CA",
+        )],
+    ));
+    let document = saved_tree(&session);
+    let omit = |path: &str, field: &str| {
+        let mut tree = document.clone();
+        let mut record = &mut tree;
+        for key in path.split_terminator('.') {
+            record = match record {
+                Value::Array(values) => &mut values[key.parse::<usize>().unwrap()],
+                _ => tests::test_map_field_mut(record, key),
+            };
+        }
+        named_entries_at(record, &[]).retain(|(key, _)| key.as_str() != Some(field));
+        decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        omit("", "session"),
+        "invalid PRS data: PRS document has no Session payload"
+    );
+    let molecule = "session.registry.molecules.0.1";
+    let measurement = "session.registry.measurements.0.1";
+    let label = "session.registry.labels.0.1";
+    let anchor = "session.registry.labels.0.1.entities.0.anchor";
+    for (path, field, owner) in [
+        ("session", "registry", "Session"),
+        ("session.registry", "molecules", "ObjectRegistrySnapshot"),
+        (molecule, "molecule", "MoleculeObjectSnapshot"),
+        (molecule, "state", "MoleculeObjectSnapshot"),
+        (
+            "session.registry.molecules.0.1.molecule",
+            "atoms",
+            "ObjectMolecule",
+        ),
+        (measurement, "entries", "MeasurementObjectSnapshot"),
+        (
+            "session.registry.measurements.0.1.entries.0",
+            "anchors",
+            "MeasurementEntity",
+        ),
+        (label, "entities", "LabelObjectSnapshot"),
+        (
+            "session.registry.labels.0.1.entities.0",
+            "anchor",
+            "LabelEntity",
+        ),
+        (anchor, "object_name", "AtomAnchor"),
+        (anchor, "atom_index", "AtomAnchor"),
+    ] {
+        assert_eq!(
+            omit(path, field),
+            format!("invalid PRS data: {owner} has no field {field}")
+        );
+    }
+    assert_eq!(
+        omit("session.registry", "render_order"),
+        "deserialization error: session: registry: missing field `render_order`"
+    );
+}
+
+#[test]
+fn document_errors_distinguish_truncated_keys_markers_and_data() {
+    // The version probe stops before the second key. The molecule name is
+    // nested inside both records and sequences, which add paths to errors.
+    let mut bytes = b"\x82\xb2prs_format_version\x09".to_vec();
+    let error = |bytes: &[u8]| decode_prs_document(bytes).unwrap_err().to_string();
+    assert_eq!(
+        error(&bytes),
+        "deserialization error: IO error while reading marker: failed to fill whole buffer"
+    );
+    bytes.extend(b"\xa7session\x81");
+    let marker = "invalid PRS data: invalid MessagePack: I/O error while reading marker byte: failed to fill whole buffer";
+    let mut dynamic = bytes.clone();
+    dynamic.extend(b"\xb0dynamic_settings");
+    assert_eq!(error(&dynamic), marker);
+    dynamic.extend(b"\x81\xa1x\x81\xa6global\x81\xa1v\x81\xa6Float3\x93\x01");
+    assert_eq!(
+        error(&dynamic),
+        "invalid PRS data: dynamic_settings.x.global.\"v\": [1]: IO error while reading marker: failed to fill whole buffer"
+    );
+    bytes.extend(b"\xa8registry\x81\xa9molecules\x91\x92");
+    assert_eq!(error(&bytes), marker);
+    bytes.push(0xa1);
+    assert_eq!(
+        error(&bytes),
+        "invalid PRS data: invalid MessagePack: I/O error while reading non-marker bytes: unexpected end of file"
+    );
+}
+
+#[test]
+fn document_errors_report_invalid_instance_groups() {
+    use patinae_scene::Object;
+
+    let mut session = selection_session();
+    let state = session
+        .registry
+        .get_molecule_mut("obj")
+        .unwrap()
+        .state_mut();
+    state.instances.as_mut().unwrap().copies[0].group = 1;
+    let error = decode_prs_document(tests::encode_test_value(&saved_tree(&session))).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid PRS data: invalid instance table: Parse error: invalid instance group"
+    );
+}
+
+#[test]
+fn document_record_diagnostics_include_ignored_keys_and_nested_paths() {
+    let mut tree = saved_tree(&Session::new());
+    *tests::test_map_field_mut(&mut tree, "producer_version") = "999.1.0".into();
+    let ui = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+    ui.insert(0, ("theme".into(), Value::Array(vec![Value::Nil])));
+    let decode = |tree: &Value| decode_prs_document(tests::encode_test_value(tree));
+    let doc = decode(&tree).unwrap();
+    assert!(!doc.skipped_fields);
+    assert_eq!(
+        doc.session.settings.ui.theme,
+        patinae_settings::ThemeMode::System
+    );
+    let ui = named_entries_at(&mut tree, &["session", "settings", "ui"]);
+    ui.insert(
+        1,
+        (
+            "future".into(),
+            Value::Array(vec![Value::Ext(3, vec![1, 2])]),
+        ),
+    );
+    let doc = decode(&tree).unwrap();
+    assert!(doc.skipped_fields);
+    assert_eq!(doc.warning_messages(), [
+        "Skipped unrecognized PRS fields. Saving this session will omit those fields.".to_owned(),
+        format!("Loaded PRS session produced by newer Patinae version 999.1.0. Current Patinae version is {PRS_PRODUCER_VERSION}; some session data may not be interpreted exactly as saved."),
+    ]);
+    for key in ["theme", "future", "selection_width"] {
+        let mut bad = tree.clone();
+        named_entries_at(&mut bad, &["session", "settings", "ui"]).push((key.into(), Value::Nil));
+        assert_eq!(
+            decode(&bad).unwrap_err().to_string(),
+            format!(
+                "deserialization error: session: settings: ui: UiSettings: duplicate field {key}"
+            )
+        );
+    }
+    let settings = tests::test_map_field_mut(session_value_mut(&mut tree).unwrap(), "settings");
+    let ui = tests::test_map_field_mut(settings, "ui");
+    *tests::test_map_field_mut(ui, "selection_width") = "bad".into();
+    assert_eq!(decode(&tree).unwrap_err().to_string(),
+        "deserialization error: session: settings: ui: selection_width: expected a MessagePack scalar");
+}
+
+#[test]
+fn document_versions_preserve_historical_ui_layout_and_color_boundary() {
+    let mut tree = saved_tree(&Session::new());
+    let settings = tests::test_map_field_mut(session_value_mut(&mut tree).unwrap(), "settings");
+    *tests::test_map_field_mut(settings, "ui") = Value::Array(vec![
+        "Dark".into(),
+        "Residues".into(),
+        0.5.into(),
+        4.into(),
+        3.5.into(),
+        true.into(),
+        false.into(),
+        true.into(),
+    ]);
+    named_entries_at(&mut tree, &[]).reverse();
+    for version in 1..=8 {
+        let mut old = tree.clone();
+        *tests::test_map_field_mut(&mut old, "prs_format_version") = version.into();
+        if version <= 2 {
+            named_entries_at(&mut old, &["session", "registry"])
+                .retain(|(key, _)| !matches!(key.as_str(), Some("measurements" | "labels")));
+        }
+        if version <= 6 {
+            let settings =
+                tests::test_map_field_mut(session_value_mut(&mut old).unwrap(), "settings");
+            *tests::test_map_field_mut(tests::test_map_field_mut(settings, "stick"), "color") =
+                2.into();
+        }
+        let doc = decode_prs_document(tests::encode_test_value(&old)).unwrap();
+        assert_eq!(doc.prs_format_version, version);
+        assert!(doc.warning_messages().is_empty());
+        let ui = &doc.session.settings.ui;
+        assert_eq!(ui.selection_width, 3.5);
+        assert!(ui.transparent_panels && !ui.opaque_background && ui.orthoscopic);
+        if version <= 6 {
+            assert_eq!(
+                doc.session.settings.stick.color,
+                patinae_color::ColorValue::palette(2)
+            );
+        }
+    }
+    assert_eq!(
+        decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string(),
+        "deserialization error: session: settings: ui: UiSettings: expected a named record"
+    );
+}
+
+#[test]
+fn document_reports_invalid_anchor_and_trailing_bytes() {
+    use patinae_scene::{AtomAnchor, LabelEntity, LabelObject};
+    let mut session = Session::new();
+    session.registry.add(LabelObject::with_entities(
+        "labels",
+        vec![LabelEntity::new(
+            AtomAnchor::new("source", patinae_mol::AtomIndex(u32::MAX)),
+            "invalid",
+        )],
+    ));
+    let mut tree = saved_tree(&session);
+    let mut bytes = tests::encode_test_value(&tree);
+    assert_eq!(
+        decode_prs_document(&bytes).unwrap_err().to_string(),
+        "invalid PRS data: label 0/0 has invalid atom index 4294967295"
+    );
+    bytes.extend([0, 1, 2]);
+    assert_eq!(
+        decode_prs_document(&bytes).unwrap_err().to_string(),
+        "invalid PRS data: MessagePack contains 3 trailing bytes"
+    );
+    let registry = tests::test_map_field_mut(session_value_mut(&mut tree).unwrap(), "registry");
+    *tests::test_map_field_mut(registry, "render_order") = Value::Array(Vec::new());
+    assert_eq!(
+        decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string(),
+        "invalid PRS data: label 0/0 has invalid atom index 4294967295"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gzip_checks_the_trailer_and_accepts_a_late_version() {
+    let mut tree = saved_tree(&Session::new());
+    let fields = named_entries_at(&mut tree, &[]);
+    fields.reverse();
+    fields.insert(0, ("extension".into(), Value::Binary(vec![1; 64 * 1024])));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late.prs");
+    let mut bytes = tests::encode_test_value(&tree);
+    write_prs_bytes(&path, &bytes).unwrap();
+    let document = load_prs_document(&path).unwrap();
+    assert_eq!(document.prs_format_version, 9);
+    assert!(document.skipped_fields);
+
+    let mut compressed = std::fs::read(&path).unwrap();
+    let crc = compressed.len() - 8;
+    compressed[crc] ^= 1;
+    std::fs::write(&path, &compressed).unwrap();
+    assert!(matches!(load_prs_document(&path), Err(PrsError::Io(_))));
+    std::fs::write(&path, &compressed[..crc]).unwrap();
+    assert!(matches!(load_prs_document(&path), Err(PrsError::Io(_))));
+    bytes.push(0);
+    write_prs_bytes(&path, &bytes).unwrap();
+    assert_eq!(
+        load_prs_document(&path).unwrap_err().to_string(),
+        "invalid PRS data: MessagePack contains 1 trailing bytes"
+    );
 }
 
 #[test]
@@ -1138,8 +1549,87 @@ fn unknown_dynamic_value_is_skipped_independently_of_other_settings() {
         Value::Map(vec![(1.into(), "wrong".into())]),
     ));
     let error = decode_prs_document(tests::encode_test_value(&tree)).unwrap_err();
-    assert!(error.to_string().contains("extension.global"));
-    assert!(error.to_string().contains("damaged"));
+    assert_eq!(error.to_string(), "invalid PRS data: dynamic_settings.extension.global.\"damaged\": expected a MessagePack scalar");
+    let global = named_entries_at(
+        &mut tree,
+        &["session", "dynamic_settings", "extension", "global"],
+    );
+    global.last_mut().unwrap().1 = Value::Map(vec![(
+        "Float3".into(),
+        Value::Array(vec![1.into(), "wrong".into(), 3.into()]),
+    )]);
+    let error = decode_prs_document(tests::encode_test_value(&tree)).unwrap_err();
+    assert_eq!(error.to_string(), "invalid PRS data: dynamic_settings.extension.global.\"damaged\": [1]: expected a MessagePack scalar");
+}
+
+#[test]
+fn dynamic_maps_replace_duplicate_keys_but_records_reject_duplicate_fields() {
+    let mut scene = Session::new();
+    scene.registry.dynamic_settings.assign(
+        "extension",
+        "count",
+        Some("object"),
+        Some(patinae_settings::SettingValue::Int(7)),
+    );
+    let initial = saved_tree(&scene);
+    for (path, key) in [
+        (&["session", "dynamic_settings"][..], "extension"),
+        (
+            &["session", "dynamic_settings", "extension", "per_object"][..],
+            "object",
+        ),
+    ] {
+        let mut tree = initial.clone();
+        named_entries_at(&mut tree, path).push((key.into(), Value::Map(Vec::new())));
+        let doc = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+        assert!(doc.session.registry.dynamic_settings.is_empty());
+        assert!(!doc.skipped_fields);
+    }
+
+    let mut tree = initial;
+    named_entries_at(&mut tree, &["session", "dynamic_settings", "extension"])
+        .push(("global".into(), Value::Map(Vec::new())));
+    assert_eq!(
+        decode_prs_document(tests::encode_test_value(&tree))
+            .unwrap_err()
+            .to_string(),
+        "deserialization error: session: dynamic_settings: DynamicSettingStore: duplicate field global"
+    );
+}
+
+#[test]
+fn unknown_dynamic_variants_do_not_consume_the_nesting_budget() {
+    let mut scene = Session::new();
+    scene.registry.dynamic_settings.assign(
+        "extension",
+        "count",
+        None,
+        Some(patinae_settings::SettingValue::Int(7)),
+    );
+    let mut tree = saved_tree(&scene);
+    let global = named_entries_at(
+        &mut tree,
+        &["session", "dynamic_settings", "extension", "global"],
+    );
+    // More siblings than the MessagePack decoder's maximum recursion depth.
+    let count = global.pop().unwrap();
+    global.extend((0..1100).map(|i| {
+        (
+            format!("future{i}").into(),
+            Value::Map(vec![("Future".into(), Value::Array(vec![Value::Nil]))]),
+        )
+    }));
+    global.push(count);
+    global.push((
+        "count".into(),
+        Value::Map(vec![("Future".into(), Value::Nil)]),
+    ));
+    let document = decode_prs_document(tests::encode_test_value(&tree)).unwrap();
+    assert!(document.skipped_fields);
+    assert_eq!(
+        document.session.registry.dynamic_settings,
+        scene.registry.dynamic_settings
+    );
 }
 
 #[test]
@@ -1426,6 +1916,12 @@ fn saved_selection_masks_must_match_the_scene_in_documents_and_raw_sessions() {
     };
     copies[0] = Value::Array(vec![5.into(), 0.into()]);
 
+    assert_eq!(
+        decode_prs_document(tests::encode_test_value(&missing_copy))
+            .unwrap_err()
+            .to_string(),
+        "deserialization error: session: selection 'copy': 'obj' has no copy 6"
+    );
     for broken in [stale_count, missing_copy] {
         assert!(decode_prs_document(tests::encode_test_value(&broken)).is_err());
         assert!(decode_prs_document(tests::encode_test_value(&raw(&broken))).is_err());
@@ -1684,7 +2180,7 @@ mod tests {
         );
     }
 
-    fn instanced_session() -> Session {
+    pub(super) fn instanced_session() -> Session {
         use patinae_mol::{InstanceGroup, InstanceTable, ObjectInstance, IDENTITY_INSTANCE};
         let mut session = cartoon_session_with_restore();
         let mut moved = IDENTITY_INSTANCE;
@@ -1860,7 +2356,10 @@ mod tests {
             .transform[0][0] = 3.;
         let error =
             decode_prs_document(encode_test_value(&named_test_document(&session))).unwrap_err();
-        assert!(error.to_string().contains("instance"));
+        assert_eq!(
+            error.to_string(),
+            "invalid PRS data: invalid instance table: Parse error: instance matrix must be rigid"
+        );
     }
 
     #[test]

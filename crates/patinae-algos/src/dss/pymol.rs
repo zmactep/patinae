@@ -449,28 +449,17 @@ fn collect_with_breaks(residues: &[BackboneResidue]) -> Vec<ResidueData> {
         return Vec::new();
     }
 
-    let mut result = Vec::with_capacity(residues.len() + 2 * SS_BREAK_SIZE + 10);
-
-    // Add initial break
-    for _ in 0..SS_BREAK_SIZE {
-        result.push(ResidueData::default());
-    }
+    let internal_breaks = residues[1..].iter().filter(|r| !r.bonded_to_prev).count();
+    let padded_len = residues.len() + SS_BREAK_SIZE * (2 + internal_breaks);
+    let mut result = Vec::with_capacity(padded_len);
 
     for (i, r) in residues.iter().enumerate() {
-        if i > 0 && !r.bonded_to_prev {
-            for _ in 0..SS_BREAK_SIZE {
-                result.push(ResidueData::default());
-            }
+        if i == 0 || !r.bonded_to_prev {
+            result.resize_with(result.len() + SS_BREAK_SIZE, ResidueData::default);
         }
-
         result.push(ResidueData::from_backbone(r, i));
     }
-
-    // Add final break
-    for _ in 0..SS_BREAK_SIZE {
-        result.push(ResidueData::default());
-    }
-
+    result.resize_with(padded_len, ResidueData::default);
     result
 }
 
@@ -1029,6 +1018,41 @@ fn validate_assignments(res: &mut [ResidueData]) {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[test]
+fn padding_tracks_internal_breaks_and_both_ends() {
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    let residues = [false, true, false, false, true, false].map(|bonded_to_prev| BackboneResidue {
+        ca: origin,
+        n: origin,
+        c: origin,
+        o: origin,
+        chain: "A".into(),
+        resv: 1,
+        nh_direction: None,
+        bonded_to_prev,
+    });
+    let padded = collect_with_breaks(&residues);
+    let positions: Vec<_> = padded
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.input_idx.map(|idx| (i, idx)))
+        .collect();
+    let size = SS_BREAK_SIZE;
+    assert_eq!(padded.len(), residues.len() + 5 * size);
+    assert_eq!(padded.capacity(), padded.len());
+    assert_eq!(
+        positions,
+        [
+            (size, 0),
+            (size + 1, 1),
+            (2 * size + 2, 2),
+            (3 * size + 3, 3),
+            (3 * size + 4, 4),
+            (4 * size + 5, 5),
+        ]
+    );
+}
 
 #[cfg(test)]
 mod tests {

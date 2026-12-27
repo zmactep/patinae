@@ -3,6 +3,7 @@
 mod fetch;
 pub mod gpu_startup;
 mod headless;
+pub mod memory;
 pub mod raster;
 
 pub use fetch::{PdbMetadataMessage, PdbMetadataTask};

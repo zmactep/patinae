@@ -39,6 +39,8 @@ pub struct Session {
     task_epoch: u64,
     // Transient command write boundary; never persisted with molecular data.
     mutation_revision: MutationStamp,
+    // Coalesce imports between host ticks. This is not part of a saved session.
+    import_sizes: ImportSizes,
     // =========================================================================
     // Scene
     // =========================================================================
@@ -96,6 +98,18 @@ pub struct Session {
 struct HostAppearance {
     system_dark: bool,
     palette_dark: bool,
+}
+
+/// Largest molecules inserted by imports since the host last asked.
+///
+/// Hosts use the sizes to decide when an import left reclaimable parse
+/// buffers behind. Maxima are kept because that depends on a single file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSizes {
+    /// Atoms of the largest imported molecule.
+    pub atoms: usize,
+    /// Coordinates beyond the first state of the largest imported molecule.
+    pub extra_positions: usize,
 }
 
 /// Opaque observation of applied writes and unrestricted mutable access.
@@ -275,6 +289,7 @@ impl<'de> Deserialize<'de> for Session {
             appearance: None,
             task_epoch: 0,
             mutation_revision: MutationStamp::default(),
+            import_sizes: ImportSizes::default(),
             registry,
             camera: proxy.camera,
             selections: SelectionManager::new(),
@@ -313,6 +328,7 @@ impl Session {
             appearance: None,
             task_epoch: 0,
             mutation_revision: MutationStamp::default(),
+            import_sizes: ImportSizes::default(),
             registry: ObjectRegistry::new(),
             camera: Camera::new(),
             selections: SelectionManager::new(),
@@ -382,6 +398,30 @@ impl Session {
     /// Reconciles durable recent paths against the current molecular registry.
     pub fn reconcile_recent_atoms(&mut self) -> bool {
         self.reconcile_recent_atoms_with_model_rename(None)
+    }
+
+    /// Inserts imported molecules and records their sizes for the host.
+    pub fn import_molecules(
+        &mut self,
+        molecules: impl IntoIterator<Item = Box<crate::MoleculeObject>>,
+    ) {
+        let mut sizes = self.import_sizes;
+        self.insert_objects(molecules.into_iter().map(|object| {
+            let molecule = object.molecule();
+            let atoms = molecule.atom_count();
+            let extra_states = molecule.state_count().saturating_sub(1);
+            sizes.atoms = sizes.atoms.max(atoms);
+            sizes.extra_positions = sizes
+                .extra_positions
+                .max(atoms.saturating_mul(extra_states));
+            object as Box<dyn Object>
+        }));
+        self.import_sizes = sizes;
+    }
+
+    /// Drains the sizes recorded by imports since the previous call.
+    pub fn take_import_sizes(&mut self) -> ImportSizes {
+        std::mem::take(&mut self.import_sizes)
     }
 
     /// Inserts an object and reconciles recent atom paths.
@@ -594,6 +634,7 @@ impl Session {
             .task_epoch
             .checked_add(1)
             .expect("scene epoch exhausted");
+        self.import_sizes = ImportSizes::default();
         self.registry.clear();
         self.selections.clear_objects();
 
@@ -993,6 +1034,24 @@ fn exact_singleton_target_in_contexts(
         }
     }
     target
+}
+
+#[test]
+fn import_size_is_drained_once_and_does_not_survive_a_reset() {
+    let mut scene = selection_lifecycle_session(0);
+    assert_eq!(scene.take_import_sizes(), ImportSizes::default());
+    let source = scene.registry.get_molecule("a").unwrap().molecule().clone();
+    let imported = || Box::new(crate::MoleculeObject::with_name(source.clone(), "imported"));
+    scene.import_molecules([imported(), imported()]);
+    let imported_sizes = scene.take_import_sizes();
+    assert_eq!(
+        (imported_sizes.atoms, imported_sizes.extra_positions),
+        (3, 0)
+    );
+    assert_eq!(scene.take_import_sizes(), ImportSizes::default());
+    scene.import_molecules([imported()]);
+    scene.clear_objects();
+    assert_eq!(scene.take_import_sizes(), ImportSizes::default());
 }
 
 #[test]

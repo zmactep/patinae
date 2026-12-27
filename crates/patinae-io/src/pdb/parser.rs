@@ -88,7 +88,6 @@ impl<R: Read> PdbReader<R> {
             match record_type {
                 "ATOM  " | "HETATM" => {
                     if let Some(record) = parse_atom_record(line) {
-                        let coord = Vec3::new(record.x, record.y, record.z);
                         let effective_chain = chain_ids.effective_chain(&record.chain);
                         let model = current_model
                             .get_or_insert_with(|| ParsedModel::new(next_model_number));
@@ -101,8 +100,7 @@ impl<R: Read> PdbReader<R> {
                             segi: &record.segi,
                             labels: ParsedLabels::default(),
                         })?;
-                        model.atoms.push(parsed_atom_from_record(&record, residue));
-                        model.coords.push(coord);
+                        push_atom_record(model, &record, residue)?;
                     }
                 }
                 "CONECT" => {
@@ -243,9 +241,14 @@ fn flush_model(
     chain_ids.reset();
 }
 
-fn parsed_atom_from_record(record: &AtomRecord, residue: ResidueId) -> ParsedAtom {
-    ParsedAtom {
-        name: record.name.clone(),
+fn push_atom_record(
+    model: &mut ParsedModel,
+    record: &AtomRecord,
+    residue: ResidueId,
+) -> IoResult<()> {
+    let name = model.intern_atom_name(&record.name)?;
+    model.atoms.push(ParsedAtom {
+        name,
         element: record.get_element(),
         residue,
         alt: record.alt_loc,
@@ -254,7 +257,9 @@ fn parsed_atom_from_record(record: &AtomRecord, residue: ResidueId) -> ParsedAto
         formal_charge: (!record.charge.trim().is_empty()).then(|| record.get_formal_charge()),
         occupancy: record.occupancy,
         b_factor: record.b_factor,
-    }
+    });
+    model.coords.push(Vec3::new(record.x, record.y, record.z));
+    Ok(())
 }
 
 /// Apply secondary structure annotations to atoms

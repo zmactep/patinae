@@ -58,6 +58,7 @@ impl App {
             .as_mut()
             .map(|r| r as &mut dyn CaptureRenderer);
         self.kernel.process_async_tasks(rc, viewport_size);
+        self.memory.maintain(&mut self.kernel.session);
         crate::native_menu::sync_fetch_preview(&self.kernel, app);
         self.sync_notifications(app);
         self.sync_empty_mode(app);

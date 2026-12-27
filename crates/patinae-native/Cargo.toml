@@ -34,6 +34,9 @@ wgpu = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mimalloc = { workspace = true }
+
 [dev-dependencies]
 lin_alg = { workspace = true }
 

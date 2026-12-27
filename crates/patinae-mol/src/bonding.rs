@@ -349,23 +349,26 @@ fn get_protein_bond_order(resn: &str, name1: &str, name2: &str) -> BondOrder {
     BondOrder::Single
 }
 
-/// Apply canonical amino-acid intra-residue templates.
-fn apply_amino_acid_template_bonds(mol: &mut ObjectMolecule, template_ids: &mut [u32]) {
-    let residue_info: Vec<(String, Range<usize>)> = mol
+/// Apply amino-acid templates and return each atom's template ID for distance checks.
+fn apply_amino_acid_template_bonds(mol: &mut ObjectMolecule) -> Vec<u32> {
+    let residue_info: Vec<_> = mol
         .residues()
-        .filter(|r| {
-            let is_hetatm = r.atoms.first().is_some_and(|a| a.state.hetatm);
-            !is_hetatm && amino_acid_template(&r.key.resn).is_some()
-        })
-        .map(|r| (r.key.resn.clone(), r.atom_range.clone()))
+        .filter(|r| !r.atoms.first().is_some_and(|atom| atom.state.hetatm))
+        .filter_map(|r| Some((amino_acid_template(&r.key.resn)?, r.atom_range)))
         .collect();
 
-    let mut next_template_id = 1u32;
-    for (resn, atom_range) in residue_info {
-        let Some(template) = amino_acid_template(&resn) else {
-            continue;
-        };
+    // Budget one complete template per residue. Alternate locations can share bonds.
+    if mol.bonds.is_empty() {
+        let template_bonds = residue_info
+            .iter()
+            .map(|(template, _)| template.len())
+            .sum();
+        mol.bonds.reserve_exact(template_bonds);
+    }
 
+    let mut template_ids = vec![0; mol.atom_count()];
+    let mut next_template_id = 1u32;
+    for (template, atom_range) in residue_info {
         let mut alt_labels: Vec<char> = atom_range
             .clone()
             .map(|idx| mol.atoms[idx].alt)
@@ -399,6 +402,7 @@ fn apply_amino_acid_template_bonds(mol: &mut ObjectMolecule, template_ids: &mut 
             next_template_id += 1;
         }
     }
+    template_ids
 }
 
 fn collect_amino_acid_template_pairs(
@@ -439,22 +443,19 @@ fn needs_distance_probe(template_id: u32, atom_name: &str) -> bool {
 /// so the distance-based pass can skip intra-residue pairs.
 fn apply_ccd_template_bonds(mol: &mut ObjectMolecule, ccd_bonded: &mut [bool]) {
     // Collect residue info first (can't iterate residues while mutating mol)
-    let residue_info: Vec<(String, std::ops::Range<usize>)> = mol
+    let residue_info: Vec<_> = mol
         .residues()
-        .filter(|r| {
-            // Only HETATM residues that have a CCD template
-            r.atoms.first().is_some_and(|a| a.state.hetatm)
-                && ccd::get_template(&r.key.resn).is_some()
-        })
-        .map(|r| (r.key.resn.clone(), r.atom_range.clone()))
+        .filter(|r| r.atoms.first().is_some_and(|atom| atom.state.hetatm))
+        .filter_map(|r| Some((ccd::get_template(&r.key.resn)?, r.atom_range)))
         .collect();
 
-    for (resn, atom_range) in residue_info {
-        let template = match ccd::get_template(&resn) {
-            Some(t) => t,
-            None => continue,
-        };
+    let template_bonds = residue_info
+        .iter()
+        .map(|(template, _)| template.bonds.len())
+        .sum();
+    mol.bonds.reserve_exact(template_bonds);
 
+    for (template, atom_range) in residue_info {
         // Collect distinct non-blank altloc labels in this residue.
         // When altlocs are present, we must apply template bonds separately
         // per group (blank-alt atoms + one altloc label) to avoid collisions
@@ -524,7 +525,7 @@ fn apply_ccd_template_bonds(mol: &mut ObjectMolecule, ccd_bonded: &mut [bool]) {
 /// instead of distance-based (CCD pre-pass). Distance-based bonding is used
 /// for all other atoms and for inter-residue bonds.
 ///
-/// Spatial hash grid gives O(n) performance instead of O(n²) all-pairs.
+/// The spatial grid limits distance checks to neighboring cells.
 pub(crate) fn generate_bonds_for_state(mol: &mut ObjectMolecule, tolerance: f32, state: usize) {
     if mol.coord_sets.get(state).is_none() {
         return;
@@ -535,8 +536,7 @@ pub(crate) fn generate_bonds_for_state(mol: &mut ObjectMolecule, tolerance: f32,
         return;
     }
 
-    let mut amino_acid_template_ids = vec![0u32; n_atoms];
-    apply_amino_acid_template_bonds(mol, &mut amino_acid_template_ids);
+    let amino_acid_template_ids = apply_amino_acid_template_bonds(mol);
 
     // CCD template bonds for known HETATM residues. This must run before
     // borrowing coord_set because it mutates the molecule.
@@ -558,13 +558,14 @@ pub(crate) fn generate_bonds_for_state(mol: &mut ObjectMolecule, tolerance: f32,
         distance_probe: bool,
     }
 
-    let atom_data: Vec<AtomData> = (0..n_atoms)
-        .map(|i| {
+    let atom_data: Vec<AtomData> = amino_acid_template_ids
+        .into_iter()
+        .enumerate()
+        .map(|(i, template_id)| {
             let coord = coord_set
                 .get_atom_coord(AtomIndex(i as u32))
                 .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
             let atom = &mol.atoms[i];
-            let template_id = amino_acid_template_ids[i];
             AtomData {
                 coord,
                 cov: atom.cov_radius(),
@@ -577,12 +578,9 @@ pub(crate) fn generate_bonds_for_state(mol: &mut ObjectMolecule, tolerance: f32,
     let max_cov = atom_data.iter().map(|a| a.cov).fold(0.0f32, f32::max);
     let max_cutoff = 2.0 * max_cov + tolerance;
 
-    let mut grid = SpatialGrid::with_capacity(max_cutoff, n_atoms);
-    for (i, ad) in atom_data.iter().enumerate() {
-        grid.insert(ad.coord, i);
-    }
+    let grid = SpatialGrid::new(max_cutoff, atom_data.iter().map(|atom| atom.coord));
 
-    let mut new_bonds: Vec<(AtomIndex, AtomIndex)> = Vec::with_capacity(n_atoms);
+    let mut new_bonds = Vec::new();
     let mut neighbors = Vec::new();
 
     for i in 0..n_atoms {
@@ -648,6 +646,9 @@ pub(crate) fn generate_bonds_for_state(mol: &mut ObjectMolecule, tolerance: f32,
         }
     }
 
+    drop(grid);
+    drop(atom_data);
+    mol.bonds.reserve_exact(new_bonds.len());
     for (a1, a2) in new_bonds {
         push_bond(mol, a1, a2, BondOrder::Single);
     }
@@ -684,6 +685,33 @@ pub(crate) fn assign_known_residue_bond_orders(mol: &mut ObjectMolecule) {
             bond.order = order;
         }
     }
+}
+
+#[test]
+fn bond_capacity_matches_six_template_bonds_and_one_peptide_bond() {
+    use crate::{Atom, CoordSet, Element};
+
+    let mut mol = ObjectMolecule::new("dipeptide");
+    let mut coords = Vec::new();
+    for (resv, start) in [(1, 0.0), (2, 4.2)] {
+        for (name, element, x, y) in [
+            ("N", Element::Nitrogen, 0.0, 0.0),
+            ("CA", Element::Carbon, 1.4, 0.0),
+            ("C", Element::Carbon, 2.9, 0.0),
+            ("O", Element::Oxygen, 2.4, 1.1),
+        ] {
+            let mut atom = Atom::new(name, element);
+            atom.set_residue("GLY", resv, "A");
+            mol.add_atom(atom);
+            coords.push(Vec3::new(start + x, y, 0.0));
+        }
+    }
+    mol.add_coord_set(CoordSet::from_vec3(&coords));
+    mol.generate_bonds(DEFAULT_BOND_TOLERANCE);
+
+    assert_eq!(mol.bond_count(), 7);
+    assert_eq!(mol.bonds.capacity(), mol.bond_count());
+    assert!(mol.find_bond(AtomIndex(2), AtomIndex(4)).is_some());
 }
 
 #[cfg(test)]

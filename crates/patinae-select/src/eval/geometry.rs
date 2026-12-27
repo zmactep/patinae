@@ -233,20 +233,6 @@ impl Bounds {
             && (self.lower.y..=self.upper.y).contains(&point.y)
             && (self.lower.z..=self.upper.z).contains(&point.z)
     }
-
-    /// Number of grid cells of edge `cell` the box touches, saturating.
-    fn cells(&self, cell: f32) -> usize {
-        let axis =
-            |lower: f32, upper: f32| (f64::from(upper - lower) / f64::from(cell)).floor() + 1.0;
-        let cells = axis(self.lower.x, self.upper.x)
-            * axis(self.lower.y, self.upper.y)
-            * axis(self.lower.z, self.upper.z);
-        if cells < usize::MAX as f64 {
-            cells as usize
-        } else {
-            usize::MAX
-        }
-    }
 }
 
 /// Target positions of one distance node, indexed once and queried per source atom.
@@ -270,12 +256,7 @@ impl TargetIndex {
         if bounds.is_empty() {
             return None;
         }
-        // Size the table by occupied cells, not points: dense targets share cells.
-        let capacity = points.len().min(bounds.cells(dist.max(1.0e-3)));
-        let mut grid = SpatialGrid::with_capacity(dist, capacity);
-        for (index, &point) in points.iter().enumerate() {
-            grid.insert(point, index);
-        }
+        let grid = SpatialGrid::new(dist, points.iter().copied());
         Some(Self {
             grid,
             points,

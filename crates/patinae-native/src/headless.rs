@@ -145,6 +145,7 @@ fn run(launch: Launch) -> Result<ExitCode, Box<dyn Error>> {
     let mut stdout = OutputPipe::new(io::stdout(), stdin);
     let mut stderr = OutputPipe::new(io::stderr(), stdin);
     let mut scripts = scripts::Scripts::start(launch, &mut kernel, &mut renderer, &mut stderr)?;
+    let mut memory = crate::memory::MemoryReclaim::default();
 
     while !terminate.load(Ordering::Relaxed) {
         plugins.poll_session(
@@ -166,6 +167,7 @@ fn run(launch: Launch) -> Result<ExitCode, Box<dyn Error>> {
             plugins.broadcast(&message, &mut kernel.bus);
         }
         let progressed = !quit && kernel.process_async_tasks(Some(&mut renderer), INITIAL_VIEWPORT);
+        memory.maintain(&mut kernel.session);
         for message in stream.try_iter() {
             match message.kind {
                 OutputKind::Normal | OutputKind::Info => stdout.line(message.text)?,

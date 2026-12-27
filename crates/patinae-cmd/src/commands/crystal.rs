@@ -103,7 +103,7 @@ impl Command for SymExpCommand {
         }
 
         let sel_frac = source.cell.to_fractional(sel_center);
-        let grid = build_spatial_grid(&sel_coords, cutoff);
+        let grid = SpatialGrid::new(cutoff, sel_coords.iter().copied());
         let cutoff_sq = cutoff * cutoff;
 
         if !quiet {
@@ -255,14 +255,6 @@ fn collect_selection_coords(
     (center, coords)
 }
 
-fn build_spatial_grid(coords: &[Vec3], cutoff: f32) -> SpatialGrid {
-    let mut grid = SpatialGrid::with_capacity(cutoff, coords.len());
-    for (i, coord) in coords.iter().enumerate() {
-        grid.insert(*coord, i);
-    }
-    grid
-}
-
 // ============================================================================
 // Symmetry mate generation
 // ============================================================================
@@ -383,8 +375,6 @@ fn any_atom_within_cutoff(
     sel_coords: &[Vec3],
     cutoff_sq: f32,
 ) -> bool {
-    let mut neighbors = Vec::new();
-
     for (state_idx, mat) in matrices.iter().enumerate() {
         let Some(cs) = mol.get_coord_set(state_idx) else {
             continue;
@@ -393,11 +383,10 @@ fn any_atom_within_cutoff(
         for coord in cs.iter() {
             let transformed = transform_point(mat, coord);
 
-            grid.query_neighbors(transformed, &mut neighbors);
-            for &idx in &neighbors {
-                if (transformed - sel_coords[idx]).magnitude_squared() <= cutoff_sq {
-                    return true;
-                }
+            if grid.any_neighbor(transformed, |idx| {
+                (transformed - sel_coords[idx]).magnitude_squared() <= cutoff_sq
+            }) {
+                return true;
             }
         }
     }

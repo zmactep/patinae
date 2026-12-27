@@ -94,7 +94,9 @@ pub use render_target::{resolve_pixel_dimensions, CaptureRenderer};
 pub use scene::{Scene, SceneManager, SceneObjectData, ScenePerAtomData, SceneStoreMask};
 #[doc(inline)]
 pub use selection::{SceneSelection, SelectionEntry, SelectionManager, SelectionQuery};
-pub use session::{AnimationUpdate, HoverTarget, MovieStateSnapshot, MutationStamp, Session};
+pub use session::{
+    AnimationUpdate, HoverTarget, ImportSizes, MovieStateSnapshot, MutationStamp, Session,
+};
 pub use session_adapter::SessionAdapter;
 pub use view::ViewManager;
 pub use viewer_trait::{ViewerLike, ViewportImage};

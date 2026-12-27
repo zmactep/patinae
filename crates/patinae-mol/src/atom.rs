@@ -693,21 +693,16 @@ impl Default for Atom {
 impl Atom {
     /// Create a new atom with the given name and element.
     pub fn new(name: impl Into<String>, element: Element) -> Self {
-        Self::with_residue(name, element, Arc::new(AtomResidue::default()))
+        Self::with_residue(name.into(), element, Arc::new(AtomResidue::default()))
     }
 
     /// Create an atom using an existing shared residue without allocating a placeholder.
     pub fn with_residue(
-        name: impl Into<String>,
+        name: impl Into<Arc<str>>,
         element: Element,
         residue: Arc<AtomResidue>,
     ) -> Self {
-        Self::from_parts(
-            Arc::from(name.into()),
-            element,
-            element.vdw_radius(),
-            residue,
-        )
+        Self::from_parts(name.into(), element, element.vdw_radius(), residue)
     }
 
     fn from_parts(name: Arc<str>, element: Element, vdw: f32, residue: Arc<AtomResidue>) -> Self {
