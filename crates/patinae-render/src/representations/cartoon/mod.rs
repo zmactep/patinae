@@ -959,13 +959,9 @@ impl Representation for CartoonRep {
             return;
         }
 
-        // Opacity heuristic. Per-atom `cartoon_transparency` is now
-        // resolved on the GPU via `scene_atom_cartoon_alpha`, but the
-        // CPU-side decision routes the rep to opaque-fast or WBOIT path.
-        // Conservatively flip to translucent if the per-rep multiplier
-        // dips OR any atom carries a sub-unit override.
+        // Only cartoon has per-atom overrides that can also require WBOIT.
         let mut opaque = alpha_mul >= 0.999;
-        if opaque {
+        if opaque && self.mode == CartoonMode::Cartoon {
             for atom in input.molecule.atoms() {
                 if let Some(t) = atom.repr.cartoon_transparency {
                     if (1.0 - t.clamp(0.0, 1.0)) < 0.999 {

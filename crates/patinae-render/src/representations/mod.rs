@@ -32,10 +32,11 @@ pub(crate) fn representation_transparency(kind: RepKind, settings: &ResolvedSett
         RepKind::Sphere => settings.sphere.transparency,
         RepKind::Stick => settings.stick.transparency,
         RepKind::Cartoon => settings.cartoon.transparency,
+        RepKind::Ribbon => settings.ribbon.transparency,
         RepKind::Surface => settings.surface.transparency,
         RepKind::Mesh => settings.mesh.transparency,
         RepKind::Ellipsoid => settings.ellipsoid.transparency,
-        RepKind::None | RepKind::Line | RepKind::Dot | RepKind::Ribbon => 0.0,
+        RepKind::None | RepKind::Line | RepKind::Dot => 0.0,
     }
 }
 

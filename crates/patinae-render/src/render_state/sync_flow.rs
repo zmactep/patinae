@@ -1529,6 +1529,7 @@ fn gpu_representation_transparency_updates_cached_draw_phase() {
         ("stick_transparency", RepMask::STICKS),
         ("ellipsoid_transparency", RepMask::ELLIPSOIDS),
         ("cartoon_transparency", RepMask::CARTOON),
+        ("ribbon_transparency", RepMask::RIBBON),
         ("surface_transparency", RepMask::SURFACE),
         ("mesh_transparency", RepMask::MESH),
     ] {

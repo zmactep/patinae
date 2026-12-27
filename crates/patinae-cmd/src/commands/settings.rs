@@ -1191,6 +1191,7 @@ mod tests {
             ("stick_transparency", DirtyFlags::COLOR),
             ("ellipsoid_transparency", DirtyFlags::COLOR),
             ("cartoon_transparency", DirtyFlags::TRANSPARENCY),
+            ("ribbon_transparency", DirtyFlags::TRANSPARENCY),
             ("surface_transparency", DirtyFlags::TRANSPARENCY),
             ("mesh_transparency", DirtyFlags::TRANSPARENCY),
         ] {

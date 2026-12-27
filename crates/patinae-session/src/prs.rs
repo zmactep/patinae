@@ -3361,6 +3361,24 @@ mod tests {
             ui.orthoscopic,
         ))
         .unwrap();
+        // Positional sessions predate ribbon transparency. Color followed radius
+        // in global settings, and radius was the last object override.
+        optional_struct_field_mut(settings, "ribbon", 13)
+            .unwrap()
+            .as_array_mut_for_test()
+            .remove(5);
+        let registry = optional_struct_field_mut(session, "registry", 0).unwrap();
+        for (collection, index, overrides_index) in [("molecules", 0, 3), ("maps", 2, 8)] {
+            let owners = optional_struct_field_mut(registry, collection, index).unwrap();
+            for owner in owners.as_array_mut_for_test() {
+                let snapshot = &mut owner.as_array_mut_for_test()[1];
+                let overrides =
+                    optional_struct_field_mut(snapshot, "overrides", overrides_index).unwrap();
+                if let Some(ribbon) = optional_struct_field_mut(overrides, "ribbon", 5) {
+                    ribbon.as_array_mut_for_test().remove(5);
+                }
+            }
+        }
         document
     }
 

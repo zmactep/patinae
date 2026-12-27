@@ -56,6 +56,13 @@ fn cartoon_rep_bit() -> u32 {
     return REP_BIT_CARTOON;
 }
 
+fn backbone_alpha(global_id: u32) -> f32 {
+    if cartoon_params.color_slot == CARTOON_COLOR_SLOT_RIBBON {
+        return cartoon_params.alpha_mul;
+    }
+    return scene_atom_cartoon_alpha(scene_atom(global_id), cartoon_params.alpha_mul);
+}
+
 override FULL_VISIBILITY: bool = false;
 
 fn check_cartoon_visibility(global_id: u32) {
@@ -138,7 +145,7 @@ fn fs_main(input: VsOut, @builtin(front_facing) front_facing: bool) -> Transluce
     let global_id = obj.atom_offset + input.group;
     check_cartoon_visibility(global_id);
     let color = cartoon_color(input, front_facing, global_id);
-    let alpha = color.a * scene_atom_cartoon_alpha(scene_atom(global_id), cartoon_params.alpha_mul);
+    let alpha = color.a * backbone_alpha(global_id);
     return write_translucent(color.rgb, alpha, -input.view_pos.z, frame.clip.w);
 }
 
@@ -169,10 +176,8 @@ fn fs_opaque_full_vis(
 fn fs_depth(input: VsOut) {
     let global_id = obj.atom_offset + input.group;
     check_cartoon_visibility(global_id);
-    let atom = scene_atom(global_id);
     let base = cartoon_base_color(global_id);
-    let alpha_mul = scene_atom_cartoon_alpha(atom, cartoon_params.alpha_mul);
-    let alpha = base.a * alpha_mul;
+    let alpha = base.a * backbone_alpha(global_id);
     if alpha < 0.999 {
         discard;
     }

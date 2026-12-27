@@ -609,7 +609,7 @@ fn triangle_material_buffers(gpu: &ArtifactGpu) -> (wgpu::Buffer, wgpu::Buffer) 
             AtomGpu {
                 vdw: 1.0,
                 repr_flags: 0,
-                alpha_pack_a: u32::MAX,
+                alpha_pack_a: 0x00ff_ffff, // Fully transparent cartoon.
                 alpha_pack_b: 127,
             },
         ],
@@ -626,11 +626,13 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
     let vertices = fixture_vertices();
     let source = gpu.buffer(&vertices, false);
     let (colors, atoms) = triangle_material_buffers(&gpu);
-    for (label, draw_count, capacity, start, expected_count) in [
-        ("draw truncates", 8, 12, 1, 1),
-        ("capacity truncates", 12, 8, 1, 1),
-        ("nonzero source and destination", 12, 12, 2, 2),
-        ("empty", 0, 12, 0, 0),
+    for (label, draw_count, capacity, start, expected_count, rep_slot, alpha) in [
+        ("draw truncates", 8, 12, 1, 1, 6, 0.5),
+        ("capacity truncates", 12, 8, 1, 1, 6, 0.5),
+        ("nonzero source and destination", 12, 12, 2, 2, 6, 0.5),
+        ("empty", 0, 12, 0, 0, 6, 0.5),
+        ("cartoon uses atom alpha", 12, 12, 1, 2, 4, 0.0),
+        ("ribbon uses draw alpha", 12, 12, 1, 2, 5, 0.75),
     ] {
         let output = gpu.buffer(&[0xdead_beef_u32; 5 * 20], false);
         let draw = gpu.buffer(&[draw_count, 1, 0, 0], false);
@@ -641,7 +643,7 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
                 source_triangle_start: start,
                 output_triangle_count: 2,
                 atom_offset: 1,
-                rep_slot: 6,
+                rep_slot,
                 transparency: 0.25,
                 dispatch_width: 128,
                 source: layout::TriangleSourceParams {
@@ -682,8 +684,8 @@ fn gpu_artifact_triangles_respect_draw_capacity_offsets_normals_and_alpha() {
             }
             assert_eq!(
                 &words[offset + 12..offset + 16],
-                &[0.2_f32, 0.4, 0.8, 0.5].map(f32::to_bits),
-                "{label}: atom-offset color and alpha override"
+                &[0.2_f32, 0.4, 0.8, alpha].map(f32::to_bits),
+                "{label}: atom-offset color and resolved alpha"
             );
         }
         assert!(

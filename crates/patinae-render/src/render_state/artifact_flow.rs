@@ -426,6 +426,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
     use crate::compute::{read_words, readback_buffer};
     use crate::geometry_export::{DisplayedPrimitive, GeometryExportOptions};
     use crate::render_input::SceneLod;
+    use crate::representations::DrawPhase;
     use patinae_mol::RepMask;
     use patinae_settings::{ResolvedSettings, Settings};
 
@@ -440,14 +441,22 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
     );
     let frame = state.uniforms;
     let mut loop_corners = None;
-    for (mask, kind) in [
-        (RepMask::CARTOON, RepKind::Cartoon),
-        (RepMask::RIBBON, RepKind::Ribbon),
+    for (mask, kind, transparency, phase) in [
+        (RepMask::CARTOON, RepKind::Cartoon, 0.0, DrawPhase::Opaque),
+        (RepMask::RIBBON, RepKind::Ribbon, 0.0, DrawPhase::Opaque),
+        (RepMask::RIBBON, RepKind::Ribbon, 0.25, DrawPhase::Wboit),
     ] {
-        let mol = instance_test_molecule(mask);
+        let mut mol = instance_test_molecule(mask);
         let mut settings = Settings::default();
         if kind == RepKind::Ribbon {
+            settings.ribbon.transparency = transparency;
+            settings.cartoon.transparency = 0.6;
             settings.cartoon.refine = 0;
+            for atom in mol.atoms_mut() {
+                atom.repr.cartoon_transparency = Some(0.5);
+            }
+        } else {
+            settings.ribbon.transparency = 0.75;
         }
         let settings = ResolvedSettings::resolve(&settings, None);
         let colors: Vec<_> = (0..mol.atom_count())
@@ -467,10 +476,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
         let compact = resident(&state);
         let displayed = state.export_displayed_geometry(&input, &options).unwrap();
         assert_eq!(resident(&state), compact);
-        assert_eq!(
-            state.scene.reps[&(1, kind)].draw_phase,
-            crate::representations::DrawPhase::Opaque
-        );
+        assert_eq!(state.scene.reps[&(1, kind)].draw_phase, phase);
         let [DisplayedPrimitive::Mesh { rep, mesh }] = displayed.objects[0].primitives.as_slice()
         else {
             panic!("expected one displayed mesh")
@@ -526,7 +532,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
         let mut shared = None;
         for rep in &snapshot.reps {
             assert_eq!(rep.rep_kind, kind);
-            assert_eq!(rep.transparency, 0.0);
+            assert_eq!(rep.transparency, transparency);
             let RenderArtifactDraw::IndexedMesh(range) = rep.draw else {
                 panic!("expected mesh")
             };
@@ -569,6 +575,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
                 assert_eq!(v.owner_atom_id, raw[4]);
                 assert_eq!(v.flags, raw[5]);
                 assert_eq!(v.material.base_rgba, colors[v.owner_atom_id as usize]);
+                assert_eq!(v.material.rgba[3], 1.0 - transparency);
             }
         }
         assert!(corners.next().is_none());
@@ -610,6 +617,7 @@ fn gpu_cartoon_artifact_matches_displayed_geometry_and_trace() {
             .unwrap();
         assert_eq!(triangles.len() * 3, mesh.vertices.len());
         for (triangle, corners) in triangles.iter().zip(mesh.vertices.as_chunks::<3>().0) {
+            assert_eq!(triangle.material.transparency, transparency);
             for (position, corner) in triangle.positions.iter().zip(corners) {
                 assert_eq!(*position, corner.position);
             }

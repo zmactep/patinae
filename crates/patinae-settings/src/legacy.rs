@@ -127,6 +127,8 @@ static LEGACY_MAP: &[(&str, u16)] = &[
     ("movie_fps", 550),
     // Movie
     ("movie_auto_interpolate", 621),
+    // Ribbon
+    ("ribbon_transparency", 666),
     // Cartoon
     ("cartoon_gap_cutoff", 750),
     // Behavior
@@ -278,12 +280,14 @@ mod tests {
         let mut overrides = ObjectOverrides::default();
         overrides.stick.radius = Some(0.8);
         overrides.cartoon.sampling = Some(5);
+        overrides.ribbon.transparency = Some(0.25);
 
         let list = export_object_overrides(&overrides);
         let restored = import_object_overrides(&list);
 
         assert_eq!(restored.stick.radius, Some(0.8));
         assert_eq!(restored.cartoon.sampling, Some(5));
+        assert_eq!(restored.ribbon.transparency, Some(0.25));
     }
 
     #[test]

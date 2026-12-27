@@ -26,6 +26,10 @@ define_settings_group! {
             name = "ribbon_radius",
             min = 0.0, max = 5.0,
             side_effects = [RepresentationRebuild];
+        transparency: f32 = 0.0,
+            name = "ribbon_transparency",
+            min = 0.0, max = 1.0,
+            side_effects = [SurfaceTransparency];
         @global {
             color: ColorValue = ColorValue::INHERIT,
                 name = "ribbon_color",
