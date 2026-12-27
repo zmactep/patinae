@@ -129,10 +129,9 @@ opt-level = "s"
 [profile.bench]
 debug = 1
 
-# Unoptimized generated Slint code exceeds the macOS linker's 16 MiB unwind
-# table limit in the GUI test binary. Keep test assertions and overflow checks,
-# but optimize this package so native exception unwinding stays efficient.
-[profile.test.package.patinae]
+# Optimize generated Slint code to keep __eh_frame below the macOS linker's
+# 16 MiB limit in both dev and test builds. The test profile inherits dev.
+[profile.dev.package.patinae]
 opt-level = 1
 
 [profile.dev-fast]
