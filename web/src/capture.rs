@@ -42,8 +42,11 @@ pub(crate) fn begin(
     height: Option<u32>,
     transparent: Option<bool>,
 ) -> Result<PendingCapture, String> {
-    let live = (gpu.surface_config.width, gpu.surface_config.height);
-    let (width, height) = patinae_scene::resolve_pixel_dimensions(live, width, height)
+    let viewport = session
+        .camera
+        .framing_viewport()
+        .unwrap_or((gpu.surface_config.width, gpu.surface_config.height));
+    let (width, height) = patinae_scene::resolve_pixel_dimensions(viewport, width, height)
         .map_err(|error| format!("PNG {error}"))?;
     let opaque = transparent.map_or(session.settings.ui.opaque_background, |value| !value);
     let device = gpu.state.ctx.device.clone();

@@ -11,8 +11,8 @@ use patinae_settings::Settings;
 
 use crate::raster::{self, PreparedRaster, WgpuErrorFlags};
 
+#[derive(Default)]
 pub(super) struct RasterTarget {
-    viewport: (u32, u32),
     gpu: Option<RasterGpu>,
 }
 
@@ -24,13 +24,6 @@ struct RasterGpu {
 }
 
 impl RasterTarget {
-    pub(super) fn new(viewport: (u32, u32)) -> Self {
-        Self {
-            viewport,
-            gpu: None,
-        }
-    }
-
     fn acquire_gpu(&mut self, settings: &Settings) -> Result<&mut RasterGpu, ViewerError> {
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -82,14 +75,6 @@ impl RasterTarget {
 }
 
 impl CaptureRenderer for RasterTarget {
-    fn viewport_size(&self) -> Option<(u32, u32)> {
-        Some(self.viewport)
-    }
-
-    fn set_viewport_size(&mut self, width: u32, height: u32) {
-        self.viewport = (width, height);
-    }
-
     fn gpu_handles(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
         let ctx = &self.gpu.as_ref()?.state.ctx;
         Some((&ctx.device, &ctx.queue))
@@ -181,7 +166,7 @@ impl CaptureRenderer for RasterTarget {
 #[test]
 fn logical_viewport_survives_scene_replacement_without_starting_gpu() {
     let initial = super::INITIAL_VIEWPORT;
-    let mut target = RasterTarget::new(initial);
+    let mut target = RasterTarget::default();
     let mut kernel = crate::native_kernel();
     for (command, expected) in [
         ("viewport 320,180", (320, 180)),
@@ -191,14 +176,13 @@ fn logical_viewport_survives_scene_replacement_without_starting_gpu() {
         kernel
             .execute_command(command, true, Some(&mut target), initial)
             .unwrap();
-        let size =
-            kernel.mutate_viewer(Some(&mut target), initial, |viewer| viewer.viewport_size());
+        let size = kernel.mutate_viewer(None, initial, |viewer| viewer.viewport_size());
         assert_eq!(size, expected);
-        assert_eq!(kernel.session.camera.aspect(), 16.0 / 9.0);
+        assert_eq!(kernel.session.camera.aspect(), 4.0 / 3.0);
     }
     assert!(kernel
         .execute_command("viewport -1,60", true, Some(&mut target), initial)
         .is_err());
-    assert_eq!(target.viewport_size(), Some((160, 90)));
+    assert_eq!(kernel.session.camera.framing_viewport(), Some((160, 90)));
     assert!(target.gpu_handles().is_none());
 }

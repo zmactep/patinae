@@ -7,6 +7,7 @@ impl App {
     pub(super) fn pump_host(&mut self, app: &AppWindow) -> Option<bool> {
         self.poll_renderer_startup(app);
         let viewport_size = Self::viewport_size(app);
+        self.kernel.resize(viewport_size.0, viewport_size.1);
         let settings_revision = self
             .kernel
             .executor

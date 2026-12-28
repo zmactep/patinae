@@ -9,53 +9,11 @@ use patinae_scene::Object; // For extent() method on MoleculeObject
 use crate::args::ParsedCommand;
 use crate::command::{ArgHint, Command, CommandContext, CommandRegistry, ViewerLike};
 use crate::command_help;
-use crate::commands::selecting::evaluate_selection;
 use crate::error::{CmdError, CmdResult};
 use crate::helpers::{
-    collect_selection_coords, resolve_object_names, selection_extent, ResolvedNames,
+    collect_selection_coords, resolve_object_names, selection_extent, visit_selection_coords,
+    ResolvedNames,
 };
-
-/// Compute the center and max radius of atoms matching a selection expression.
-///
-/// Returns the bounding-box center and the maximum distance from that center
-/// to any selected atom. Used for `complete=1` zoom mode.
-fn selection_max_radius(
-    viewer: &dyn ViewerLike,
-    selection: &str,
-) -> CmdResult<Option<(Vec3, f32)>> {
-    let Some((min, max)) = selection_extent(viewer, selection)? else {
-        return Ok(None);
-    };
-
-    let center = Vec3::new(
-        (min.x + max.x) * 0.5,
-        (min.y + max.y) * 0.5,
-        (min.z + max.z) * 0.5,
-    );
-
-    let selection_results = evaluate_selection(viewer, selection)?;
-    let mut max_dist_sq: f32 = 0.0;
-
-    for (obj_name, selected) in &selection_results {
-        if selected.count() > 0 {
-            if let Some(mol_obj) = viewer.objects().get_molecule(obj_name) {
-                for idx in selected.indices() {
-                    if let Some(coord) = mol_obj.display_coord(idx) {
-                        let dx = coord.x - center.x;
-                        let dy = coord.y - center.y;
-                        let dz = coord.z - center.z;
-                        let dist_sq = dx * dx + dy * dy + dz * dz;
-                        if dist_sq > max_dist_sq {
-                            max_dist_sq = dist_sq;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(Some((center, max_dist_sq.sqrt())))
-}
 
 /// Apply an axis-angle rotation to the camera's rotation matrix.
 fn apply_camera_rotation(
@@ -155,34 +113,27 @@ impl Command for ZoomCommand {
             ResolvedNames::Unresolved => {}
         }
 
-        // Try as selection expression (resi 28, chain A, name CA, etc.)
+        let (min, max) = selection_extent(ctx.viewer, selection)?
+            .ok_or_else(|| CmdError::selection(format!("No atoms matching '{selection}'")))?;
         if complete {
-            // complete=1: use true bounding sphere (max distance from center to any atom)
-            if let Some((center, radius)) = selection_max_radius(ctx.viewer, selection)? {
-                ctx.viewer
-                    .camera_mut()
-                    .zoom_to_sphere(center, radius, buffer);
-                ctx.viewer.set_viewport_image(None);
-                ctx.viewer.request_redraw();
-                if !ctx.quiet {
-                    ctx.print(&format!(" Zoomed to \"{}\"", selection));
-                }
-                return Ok(());
-            }
-        } else if let Some((min, max)) = selection_extent(ctx.viewer, selection)? {
+            // Use the same displayed instances and world space as the bounding box.
+            let center = (min + max) * 0.5;
+            let mut radius_sq = 0.0_f32;
+            visit_selection_coords(ctx.viewer, selection, |coord| {
+                radius_sq = radius_sq.max((coord - center).magnitude_squared());
+            })?;
+            ctx.viewer
+                .camera_mut()
+                .zoom_to_sphere(center, radius_sq.sqrt(), buffer);
+        } else {
             ctx.viewer.camera_mut().zoom_to(min, max, buffer);
-            ctx.viewer.set_viewport_image(None);
-            ctx.viewer.request_redraw();
-            if !ctx.quiet {
-                ctx.print(&format!(" Zoomed to \"{}\"", selection));
-            }
-            return Ok(());
         }
-
-        Err(CmdError::selection(format!(
-            "No atoms matching '{}'",
-            selection
-        )))
+        ctx.viewer.set_viewport_image(None);
+        ctx.viewer.request_redraw();
+        if !ctx.quiet {
+            ctx.print(&format!(" Zoomed to \"{}\"", selection));
+        }
+        Ok(())
     }
 }
 
@@ -1252,7 +1203,7 @@ impl Command for ViewportCommand {
     command_help! {
         CMD "viewport"
         DESCRIPTION [
-            "changes the size of the graphics display area.",
+            "sets the frame size for camera fitting and image or movie export.",
         ]
         REQUIRED []
         OPTIONAL [
@@ -1260,8 +1211,8 @@ impl Command for ViewportCommand {
             { "height", "integer", "height in pixels", "current" },
         ]
         NOTES("NOTES") [
-            "If only width is specified, height will be scaled to maintain",
-            "the current aspect ratio.",
+            "Set the size before orient or zoom. This does not resize the window",
+            "or change saved camera views. A single axis preserves the aspect ratio.",
             "",
             "If no arguments are given, the current viewport size is displayed.",
         ]
@@ -1280,8 +1231,7 @@ impl Command for ViewportCommand {
         ctx: &mut CommandContext<'v, 'r, dyn ViewerLike + 'v>,
         args: &ParsedCommand,
     ) -> CmdResult {
-        let width = args.pixel_dimension(0, "width")?;
-        let height = args.pixel_dimension(1, "height")?;
+        let (width, height) = args.pixel_dimensions(0)?;
         if width.is_some() || height.is_some() {
             let (w, h) =
                 patinae_scene::resolve_pixel_dimensions(ctx.viewer.viewport_size(), width, height)
@@ -1299,6 +1249,81 @@ impl Command for ViewportCommand {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn framing_session() -> patinae_scene::Session {
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+    use patinae_scene::{MoleculeObject, Session};
+
+    let mut mol = ObjectMolecule::new("mol");
+    let points = [
+        Vec3::new(-10., 0., 0.),
+        Vec3::new(10., 0., 0.),
+        Vec3::new(0., 2., 0.),
+        Vec3::new(0., -2., 0.),
+    ];
+    for _ in points {
+        mol.add_atom(Atom::new("CA", Element::Carbon));
+    }
+    mol.add_coord_set(CoordSet::from_vec3(&points));
+    let mut session = Session::new();
+    session.registry.add(MoleculeObject::new(mol));
+    session
+}
+
+#[test]
+fn viewport_frames_orient_and_zoom_without_a_renderer() {
+    let mut session = framing_session();
+    let mut executor = crate::CommandExecutor::new();
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (1280, 720),
+        needs_redraw: &mut false,
+    };
+    for command in [
+        "orient mol",
+        "zoom mol",
+        "zoom name CA",
+        "zoom name CA, complete=1",
+    ] {
+        executor.do_(&mut viewer, "viewport 1280,720").unwrap();
+        executor.do_(&mut viewer, command).unwrap();
+        let wide = viewer.camera().view().position.z;
+        executor.do_(&mut viewer, "viewport 1080,1920").unwrap();
+        executor.do_(&mut viewer, command).unwrap();
+        assert!(viewer.camera().view().position.z > wide * 1.7, "{command}");
+        assert_eq!(viewer.viewport_size(), (1080, 1920));
+    }
+}
+
+#[test]
+fn complete_zoom_uses_world_coordinates_for_center_and_radius() {
+    let mut session = framing_session();
+    let mut executor = crate::CommandExecutor::new();
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (1280, 720),
+        needs_redraw: &mut false,
+    };
+    executor
+        .do_(&mut viewer, "zoom name CA, complete=1")
+        .unwrap();
+    let before = viewer.camera().current_view();
+    viewer
+        .objects_mut()
+        .get_molecule_mut("mol")
+        .unwrap()
+        .state_mut()
+        .set_transform(Mat4::new_translation(Vec3::new(100., 0., 0.)));
+    executor
+        .do_(&mut viewer, "zoom name CA, complete=1")
+        .unwrap();
+    let after = viewer.camera().view();
+    assert_eq!(after.origin.x, before.origin.x + 100.);
+    assert_eq!(after.position.z, before.position.z);
 }
 
 // ============================================================================

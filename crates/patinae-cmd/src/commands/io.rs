@@ -1918,8 +1918,7 @@ impl Command for PngCommand {
             .str_arg(0, "filename")
             .ok_or_else(|| CmdError::missing_argument("filename".to_string()))?;
 
-        let width = args.pixel_dimension(1, "width")?;
-        let height = args.pixel_dimension(2, "height")?;
+        let (width, height) = args.pixel_dimensions(1)?;
 
         // Get dpi (optional, not yet used)
         let _dpi = args.float_arg(3, "dpi");

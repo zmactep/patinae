@@ -118,7 +118,7 @@ fn pending_root(kernel: &AppKernel, id: TaskId) -> Result<Option<TaskId>, Box<dy
 fn batch_reports_the_root_failure_when_quit_arrives_on_the_same_tick() {
     let dir = tempfile::tempdir().unwrap();
     let mut kernel = AppKernel::new();
-    let mut renderer = RasterTarget::new(INITIAL_VIEWPORT);
+    let mut renderer = RasterTarget::default();
     let mut stderr = OutputPipe::new(Vec::new(), false);
     let mut scripts = Scripts::start(
         Launch::Batch(dir.path().join("missing.pml")),

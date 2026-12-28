@@ -384,6 +384,17 @@ impl ParsedCommand {
         self.str_arg(pos, name).unwrap_or(default)
     }
 
+    /// Read adjacent width and height arguments, preserving omitted axes.
+    pub(crate) fn pixel_dimensions(
+        &self,
+        start: usize,
+    ) -> crate::error::CmdResult<(Option<u32>, Option<u32>)> {
+        Ok((
+            self.pixel_dimension(start, "width")?,
+            self.pixel_dimension(start + 1, "height")?,
+        ))
+    }
+
     /// Read a positive pixel count, returning `None` when the axis is omitted.
     ///
     /// # Errors

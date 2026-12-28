@@ -182,6 +182,8 @@ impl AppKernel {
         }
         self.command_generation = self.command_generation.wrapping_add(1);
 
+        // Startup commands and PML steps can run before the first presented frame.
+        self.resize(viewport_size.0, viewport_size.1);
         let scene_epoch = self.session.task_epoch();
         let mut adapter = SessionAdapter {
             session: &mut self.session,
@@ -462,6 +464,8 @@ impl AppKernel {
         viewport_size: (u32, u32),
     ) -> bool {
         use patinae_cmd::tasks::{TaskError, TaskOutcome, TaskOutcomeStatus};
+        // Loaded data can trigger an automatic fit without a renderer or command.
+        self.resize(viewport_size.0, viewport_size.1);
         let mut processed = false;
         // Leave remaining ready results in the runner to preserve event-loop service.
         for _ in 0..self.tasks.config().batch_size {
@@ -811,6 +815,28 @@ impl AppKernel {
 }
 
 const PML_EXECUTOR: &str = "native:pml";
+
+#[test]
+fn framing_uses_the_host_size_before_the_first_frame_and_on_pml_steps() {
+    use patinae_cmd::tasks::{TaskEffects, TaskState};
+
+    let mut kernel = AppKernel::new();
+    kernel
+        .execute_command_warning_on_error("viewport", false, None, (300, 600))
+        .unwrap();
+    assert_eq!(kernel.session.camera.aspect(), 0.5);
+
+    let id = kernel
+        .start_pml_command("<stdin>", 1, "viewport 200,600")
+        .unwrap();
+    while kernel.process_async_tasks(None, (1200, 600)) {}
+    let task = kernel.tasks.get(id).unwrap();
+    assert_eq!(task.state, TaskState::Succeeded);
+    assert_eq!(task.effects, TaskEffects::Applied);
+    assert_eq!(kernel.session.camera.aspect(), 2.0);
+    let size = kernel.mutate_viewer(None, (1200, 600), |viewer| viewer.viewport_size());
+    assert_eq!(size, (200, 600));
+}
 
 #[test]
 fn streamed_pml_command_waits_for_its_include_and_reports_source_line() {

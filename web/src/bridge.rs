@@ -619,7 +619,7 @@ impl WebState {
         tasks: patinae_cmd::tasks::TaskRunner,
     ) -> Self {
         let mut session = Session::new();
-        session.camera.set_aspect(width as f32 / height as f32);
+        session.camera.resize_viewport(width, height);
 
         let recovery = RenderMemoryRecoveryStage::normal(auto_memory_policy.profile);
         let last_registry_generation = session.registry.generation();
@@ -841,9 +841,7 @@ impl WebState {
         if let Some(gpu) = &mut self.gpu {
             gpu.resize(self.width, self.height);
         }
-        self.session
-            .camera
-            .set_aspect(self.width as f32 / self.height as f32);
+        self.session.camera.resize_viewport(self.width, self.height);
         self.needs_redraw = true;
     }
 
@@ -1862,6 +1860,29 @@ mod tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+fn web_test_state(size: (u32, u32)) -> WebState {
+    let runner = patinae_cmd::tasks::TaskRunner::new(
+        0,
+        patinae_cmd::tasks::TaskConfig::default(),
+        Box::new(patinae_cmd::tasks::TaskTime::default),
+    );
+    WebState::new(size, RenderMemoryPolicy::performance(), true, runner)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn framing_keeps_canvas_projection_on_session_replacement() {
+    let mut host = web_test_state((320, 640));
+    host.session.replace_contents(Session::new());
+    assert_eq!(host.session.camera.aspect(), 0.5);
+    assert_eq!(host.session.camera.framing_viewport(), Some((320, 640)));
+    host.resize(900, 600);
+    host.session.replace_contents(Session::new());
+    assert_eq!(host.session.camera.aspect(), 1.5);
+    assert_eq!(host.session.camera.framing_viewport(), Some((900, 600)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn web_picking_test_state() -> WebState {
     use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
     use patinae_scene::MoleculeObject;
@@ -1872,12 +1893,7 @@ fn web_picking_test_state() -> WebState {
         0.0, 0.0, 0.0,
     )]));
 
-    let runner = patinae_cmd::tasks::TaskRunner::new(
-        0,
-        patinae_cmd::tasks::TaskConfig::default(),
-        Box::new(patinae_cmd::tasks::TaskTime::default),
-    );
-    let mut state = WebState::new((64, 64), RenderMemoryPolicy::performance(), true, runner);
+    let mut state = web_test_state((64, 64));
     state
         .session
         .registry

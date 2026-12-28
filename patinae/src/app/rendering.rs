@@ -30,9 +30,6 @@ impl App {
         self.rendering.renderer_startup = None;
         let started = Instant::now();
         let (renderer, info) = prepared.finish();
-        let (vw, vh) = Self::viewport_size(app);
-        self.viewport.resize(vw, vh);
-        self.kernel.resize(vw, vh);
         self.rendering.renderer = Some(renderer);
         self.mark_display_transition();
 

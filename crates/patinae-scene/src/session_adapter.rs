@@ -31,7 +31,7 @@ pub struct SessionAdapter<'a> {
     /// raw GPU handles consult this trait object instead of a concrete
     /// renderer type.
     pub render_context: Option<&'a mut (dyn CaptureRenderer + 'a)>,
-    /// Default viewport size for capture when width/height not specified
+    /// Physical pixels for sessions without a bound host viewport.
     pub default_size: (u32, u32),
     /// Redraw flag — set to true when a re-render is needed
     pub needs_redraw: &'a mut bool,
@@ -364,21 +364,144 @@ impl<'a> ViewerLike for SessionAdapter<'a> {
     }
 
     fn viewport_size(&self) -> (u32, u32) {
-        self.render_context
-            .as_deref()
-            .and_then(CaptureRenderer::viewport_size)
+        self.session
+            .camera
+            .framing_viewport()
             .unwrap_or(self.default_size)
     }
 
     fn viewport_set_size(&mut self, width: u32, height: u32) {
-        if let Some(target) = self.render_context.as_deref_mut() {
-            target.set_viewport_size(width, height);
-            if let Some((w, h)) = target.viewport_size() {
-                self.session.camera.resize_viewport(w, h);
-                *self.needs_redraw = true;
-            }
+        if self.session.camera.set_framing_viewport(width, height) {
+            self.session.record_mutation();
+            self.request_redraw();
         }
     }
+}
+
+#[test]
+fn framing_default_size_does_not_replace_an_unbound_projection() {
+    let mut session = Session::new();
+    let mut saved = Session::new();
+    saved.camera.set_aspect(2.0);
+    let mut viewer = SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (300, 600),
+        needs_redraw: &mut false,
+    };
+    viewer.replace_session(saved);
+    assert_eq!(viewer.viewport_size(), (300, 600));
+    viewer.camera_mut().rotate_y(0.25);
+    assert_eq!(viewer.camera().aspect(), 2.0);
+}
+
+#[test]
+fn framing_uses_the_same_viewport_for_queries_and_capture() {
+    use crate::ViewerError;
+    use patinae_color::ThemedPalette;
+
+    #[derive(Default)]
+    struct Target(Vec<(u32, u32)>);
+
+    impl CaptureRenderer for Target {
+        fn capture_png(
+            &mut self,
+            _: &Path,
+            width: u32,
+            height: u32,
+            _: &mut Camera,
+            _: &mut ObjectRegistry,
+            _: &Settings,
+            _: &NamedPalette,
+            _: &ThemedPalette,
+            _: [f32; 3],
+        ) -> Result<(), ViewerError> {
+            self.0.push((width, height));
+            Ok(())
+        }
+
+        #[cfg(feature = "render-bridge")]
+        fn visit_render_artifacts(
+            &mut self,
+            frame: &patinae_render::FrameUniforms,
+            _: &mut ObjectRegistry,
+            _: &Settings,
+            _: &NamedPalette,
+            _: &ThemedPalette,
+            _: &mut dyn FnMut(patinae_render::RenderArtifactSnapshot<'_>) -> Result<(), String>,
+        ) -> Result<(), ViewerError> {
+            assert_eq!(frame.viewport[..2], [320.0, 640.0]);
+            assert!((frame.proj[1][1] / frame.proj[0][0] - 0.5).abs() < 1e-6);
+            Ok(())
+        }
+    }
+
+    let mut session = Session::new();
+    session.camera.resize_viewport(800, 600);
+    let mut target = Target::default();
+    let mut viewer = SessionAdapter {
+        session: &mut session,
+        render_context: Some(&mut target),
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    viewer.viewport_set_size(320, 640);
+    let original = viewer.camera().view().to_pymol_array();
+    let path = Path::new("unused.png");
+    viewer.capture_png(path, Some(720), Some(480)).unwrap();
+    viewer.capture_png(path, None, Some(400)).unwrap();
+    assert_eq!(viewer.camera().view().to_pymol_array(), original);
+    #[cfg(feature = "render-bridge")]
+    viewer
+        .visit_render_artifacts(&mut |_| unreachable!())
+        .unwrap();
+    viewer.capture_png(path, None, None).unwrap();
+    assert_eq!(viewer.viewport_size(), (320, 640));
+    assert_eq!(target.0, [(720, 480), (200, 400), (320, 640)]);
+}
+
+#[test]
+fn framing_viewport_survives_resize_and_replacement_without_a_renderer() {
+    let mut session = Session::new();
+    session.camera.resize_viewport(800, 600);
+    let saved = serde_json::to_vec(&session.camera).unwrap();
+    {
+        let mut viewer = SessionAdapter {
+            session: &mut session,
+            render_context: None,
+            default_size: (800, 600),
+            needs_redraw: &mut false,
+        };
+        assert_eq!(viewer.viewport_size(), (800, 600));
+        viewer.viewport_set_size(300, 600);
+        assert_eq!(viewer.viewport_size(), (300, 600));
+        assert_eq!(serde_json::to_vec(viewer.camera()).unwrap(), saved);
+    }
+
+    session.camera.resize_viewport(1200, 600);
+    let mut viewer = SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (1, 1),
+        needs_redraw: &mut false,
+    };
+    let mut replacement = Session::new();
+    replacement.camera = serde_json::from_slice(&saved).unwrap();
+    viewer.replace_session(replacement);
+    assert_eq!(viewer.viewport_size(), (300, 600));
+    assert_eq!(viewer.camera().aspect(), 2.0);
+    viewer
+        .camera_mut()
+        .zoom_to_sphere(Default::default(), 10.0, 0.0);
+    let portrait = viewer.camera().view().position.z;
+    viewer.viewport_set_size(1200, 600);
+    viewer.camera_mut().resize_viewport(300, 600);
+    assert_eq!(viewer.viewport_size(), (1200, 600));
+    assert_eq!(viewer.camera().view().position.z, portrait);
+    viewer
+        .camera_mut()
+        .zoom_to_sphere(Default::default(), 10.0, 0.0);
+    assert!(portrait > 1.9 * viewer.camera().view().position.z);
 }
 
 #[cfg(test)]

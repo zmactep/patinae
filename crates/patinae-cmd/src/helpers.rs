@@ -227,30 +227,14 @@ pub fn selection_extent(
     let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
     let mut max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
     let mut has_coords = false;
-    visit_selected_instances(viewer, selection, |_, object, instance, atoms| {
-        let mut part_min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
-        let mut part_max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
-        let mut found = false;
-        for atom in atoms.indices() {
-            if let Some(coord) = object.instance_world_coord(atom, instance) {
-                part_min.x = part_min.x.min(coord.x);
-                part_min.y = part_min.y.min(coord.y);
-                part_min.z = part_min.z.min(coord.z);
-                part_max.x = part_max.x.max(coord.x);
-                part_max.y = part_max.y.max(coord.y);
-                part_max.z = part_max.z.max(coord.z);
-                found = true;
-            }
-        }
-        if found {
-            min.x = min.x.min(part_min.x);
-            min.y = min.y.min(part_min.y);
-            min.z = min.z.min(part_min.z);
-            max.x = max.x.max(part_max.x);
-            max.y = max.y.max(part_max.y);
-            max.z = max.z.max(part_max.z);
-            has_coords = true;
-        }
+    visit_selection_coords(viewer, selection, |coord| {
+        min.x = min.x.min(coord.x);
+        min.y = min.y.min(coord.y);
+        min.z = min.z.min(coord.z);
+        max.x = max.x.max(coord.x);
+        max.y = max.y.max(coord.y);
+        max.z = max.z.max(coord.z);
+        has_coords = true;
     })?;
     Ok(has_coords.then_some((min, max)))
 }
@@ -265,7 +249,7 @@ pub fn collect_selection_coords(viewer: &dyn ViewerLike, selection: &str) -> Cmd
 }
 
 /// Consume world coordinates without constructing persistent atom identities.
-fn visit_selection_coords(
+pub(crate) fn visit_selection_coords(
     viewer: &dyn ViewerLike,
     selection: &str,
     mut visit: impl FnMut(Vec3),

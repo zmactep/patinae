@@ -140,7 +140,7 @@ impl App {
             movie: MovieBridge::new(),
             repl: ReplBridge::new(),
             sequence: SequenceBridge::new(),
-            viewport: ViewportBridge::new(800, 500),
+            viewport: ViewportBridge::new(),
             platform: PlatformBridge::new(),
             theme: bridges::theme::ThemeBridge::default(),
             updates: updates::Updates::default(),

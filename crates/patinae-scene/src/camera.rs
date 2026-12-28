@@ -261,11 +261,14 @@ pub struct Camera {
     projection: Projection,
     /// Optional animation in progress
     animation: Option<CameraAnimation>,
-    /// Viewport aspect ratio
+    /// Physical projection aspect, also stored in existing session files.
     aspect: f32,
-    /// An attached host's viewport takes precedence over a restored camera's aspect.
+    /// Physical size supplied by the receiving host.
     #[serde(skip)]
-    viewport_bound: bool,
+    host_viewport: Option<(u32, u32)>,
+    /// The viewport command overrides framing and capture, never the live projection.
+    #[serde(skip)]
+    framing_override: Option<(u32, u32)>,
     /// Host without an animation clock applies transitions at submission.
     #[serde(skip)]
     immediate_transitions: bool,
@@ -278,7 +281,8 @@ impl Default for Camera {
             projection: Projection::Perspective,
             animation: None,
             aspect: 1.0,
-            viewport_bound: false,
+            host_viewport: None,
+            framing_override: None,
             immediate_transitions: false,
         }
     }
@@ -305,8 +309,9 @@ impl Camera {
     /// Reapply presentation state supplied by the receiving host when a scene
     /// replaces the camera, including deliveries outside the render loop.
     pub(crate) fn inherit_host_state(&mut self, previous: &Self) {
-        self.viewport_bound = previous.viewport_bound;
-        if self.viewport_bound {
+        self.host_viewport = previous.host_viewport;
+        self.framing_override = previous.framing_override;
+        if self.host_viewport.is_some() {
             self.aspect = previous.aspect;
         }
         self.set_immediate_transitions(previous.immediate_transitions);
@@ -364,10 +369,21 @@ impl Camera {
         self.aspect = aspect;
     }
 
-    /// Bind this camera to the host's persistent viewport dimensions.
+    /// Bind the live projection to the host's physical pixel dimensions.
     pub fn resize_viewport(&mut self, width: u32, height: u32) {
-        self.set_aspect(width.max(1) as f32 / height.max(1) as f32);
-        self.viewport_bound = true;
+        let size = (width.max(1), height.max(1));
+        self.host_viewport = Some(size);
+        self.aspect = viewport_aspect(size);
+    }
+
+    /// Return the viewport for fitting and default captures, if known.
+    pub fn framing_viewport(&self) -> Option<(u32, u32)> {
+        self.framing_override.or(self.host_viewport)
+    }
+
+    pub(crate) fn set_framing_viewport(&mut self, width: u32, height: u32) -> bool {
+        let size = (width.max(1), height.max(1));
+        self.framing_override.replace(size) != Some(size)
     }
 
     /// Get the view matrix
@@ -525,10 +541,16 @@ impl Camera {
         self.animation = None;
         self.view.origin = center;
 
-        // Camera distance to fit the bounding sphere (minimum 10 Å)
-        let fov_rad = self.view.fov * PI / 180.0;
-        let distance = (radius / (fov_rad * 0.5).sin()).max(10.0);
-        self.view.position.z = distance;
+        // The narrower pair of frustum planes must be tangent to the sphere.
+        let aspect = self.framing_viewport().map_or(self.aspect, viewport_aspect);
+        let half_y = (self.view.fov * PI / 180.0) * 0.5;
+        let half_angle = if aspect < 1.0 {
+            (aspect * half_y.tan()).atan()
+        } else {
+            half_y
+        };
+        let distance = (radius / half_angle.sin()).max(10.0);
+        self.view.position = Vec3::new(0.0, 0.0, distance);
 
         // Symmetric clipping centered on camera distance
         let slab_half = radius.max(distance * 0.1).max(5.0);
@@ -673,6 +695,10 @@ pub(crate) fn project_to_viewport(
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+fn viewport_aspect((width, height): (u32, u32)) -> f32 {
+    width as f32 / height as f32
+}
 
 /// Create a perspective projection matrix for wgpu (depth range [0, 1])
 ///
@@ -855,6 +881,77 @@ pub fn normalize_matrix(m: &mut Mat4) {
             *v /= w;
         }
     }
+}
+
+#[test]
+fn framing_fits_buffered_box_corners_in_both_projections() {
+    let min = Vec3::new(-7.0, -2.0, 0.0);
+    let max = Vec3::new(13.0, 4.0, 4.0);
+    let buffer = 1.0;
+    let radius = (11.0_f32.powi(2) + 4.0_f32.powi(2) + 3.0_f32.powi(2)).sqrt();
+    for projection in [Projection::Perspective, Projection::Orthographic] {
+        for (w, h) in [(1600, 900), (800, 800), (900, 1600), (300, 1200)] {
+            let mut camera = Camera::new();
+            camera.set_projection(projection);
+            camera.resize_viewport(w, h);
+            camera.view_mut().fov = 60.0;
+            camera.zoom_to(min, max, buffer);
+
+            let viewport = (0.0, 0.0, w as f32, h as f32);
+            for x in [min.x - buffer, max.x + buffer] {
+                for y in [min.y - buffer, max.y + buffer] {
+                    for z in [min.z - buffer, max.z + buffer] {
+                        let (u, v) = camera
+                            .project_to_screen(Vec3::new(x, y, z), viewport)
+                            .unwrap();
+                        assert!(
+                            (0.0..=w as f32).contains(&u),
+                            "{projection:?} {w}x{h}: x={u}"
+                        );
+                        assert!(
+                            (0.0..=h as f32).contains(&v),
+                            "{projection:?} {w}x{h}: y={v}"
+                        );
+                    }
+                }
+            }
+
+            // A sphere tangent to the limiting frustum plane at a 60-degree vertical FOV.
+            let aspect = camera.aspect().min(1.0);
+            let expected = radius * (1.0 + 3.0 / aspect.powi(2)).sqrt();
+            let view = camera.view();
+            assert!((view.position.z - expected).abs() < 1e-4);
+            assert!((view.clip_front - (expected - radius)).abs() < 1e-4);
+            assert!((view.clip_back - (expected + radius)).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn framing_recenters_a_buffered_sphere_without_changing_rotation() {
+    let mut camera = Camera::new();
+    camera.resize_viewport(500, 1000);
+    camera.rotate_y(0.7);
+    let rotation = camera.view().rotation.data;
+    camera.view_mut().position = Vec3::new(8.0, -5.0, 50.0);
+    let center = Vec3::new(3.0, 7.0, 2.0);
+    camera.zoom_to_sphere(center, 8.0, 2.0);
+    let view = camera.view();
+    assert_eq!(view.rotation.data, rotation);
+    assert_eq!((view.position.x, view.position.y), (0.0, 0.0));
+    let half_angle = (0.5 * (view.fov.to_radians() * 0.5).tan()).atan();
+    assert!((view.position.z * half_angle.sin() - 10.0).abs() < 1e-5);
+    let (x, y) = camera
+        .project_to_screen(center, (0.0, 0.0, 500.0, 1000.0))
+        .unwrap();
+    assert!((x - 250.0).abs() < 1e-3 && (y - 500.0).abs() < 1e-3);
+
+    camera.zoom_to_sphere(center, 0.01, 0.0);
+    assert_eq!(camera.view().position.z, 10.0);
+    assert_eq!(
+        (camera.view().clip_front, camera.view().clip_back),
+        (5.0, 15.0)
+    );
 }
 
 #[cfg(test)]

@@ -73,15 +73,6 @@ fn resolves_physical_pixel_dimensions() {
 /// Headless-renderable target. The host owns the GPU resources and
 /// implements `capture_png` however it wishes.
 pub trait CaptureRenderer {
-    /// Dimensions in physical pixels when the target owns its viewport size.
-    /// Window-backed targets use the dimensions supplied by the frontend.
-    fn viewport_size(&self) -> Option<(u32, u32)> {
-        None
-    }
-
-    /// Resize a target-owned viewport without allocating capture resources.
-    fn set_viewport_size(&mut self, _width: u32, _height: u32) {}
-
     /// Make this target's GPU device and queue available to a command.
     ///
     /// # Errors

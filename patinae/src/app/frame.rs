@@ -63,7 +63,6 @@ impl App {
         mark("setup", &mut t_section);
 
         // Resize + Input
-        self.viewport.resize(vw, vh);
         self.kernel.resize(vw, vh);
         if self.take_live_texture_invalidation() {
             if let Some(renderer) = self.rendering.renderer.as_mut() {

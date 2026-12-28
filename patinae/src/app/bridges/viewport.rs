@@ -1,4 +1,4 @@
-//! Viewport bridge: FPS tracking, texture push, frame dimensions.
+//! Viewport bridge for frame presentation, FPS tracking, and labels.
 
 use patinae_scene::manipulation::{label_target, ViewportBounds, ViewportTarget};
 use patinae_scene::{ObjectRegistry, RenderObjectId};
@@ -14,10 +14,8 @@ use crate::{AppWindow, ViewportLabel, ViewportState};
 
 type LabelSizes = HashMap<(String, i32), [f32; 2]>;
 
-/// Tracks frame dimensions and FPS, pushes rendered images to Slint.
+/// Tracks FPS and pushes rendered images and labels to Slint.
 pub struct ViewportBridge {
-    pub width: u32,
-    pub height: u32,
     frame_count: u64,
     last_fps_time: Instant,
     labels: Rc<VecModel<ViewportLabel>>,
@@ -26,10 +24,8 @@ pub struct ViewportBridge {
 }
 
 impl ViewportBridge {
-    pub fn new(width: u32, height: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            width,
-            height,
             frame_count: 0,
             last_fps_time: Instant::now(),
             labels: Rc::new(VecModel::default()),
@@ -72,12 +68,6 @@ impl ViewportBridge {
                 )
             })
             .collect()
-    }
-
-    /// Update viewport dimensions.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
     }
 
     /// Push a rendered frame image and update FPS display in Slint.

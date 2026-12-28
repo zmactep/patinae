@@ -828,55 +828,71 @@ impl Command for MviewCommand {
 // mpng command
 // ============================================================================
 
-/// Parsed frame rendering parameters shared by mpng and mproduce.
+enum MovieOutput {
+    PngSequence,
+    Video,
+}
+
+/// Resolve a single output size before seeking or rendering any frame.
 struct FrameRenderParams {
     first: usize,
     last: usize,
-    width: Option<u32>,
-    height: Option<u32>,
+    width: u32,
+    height: u32,
 }
 
 impl FrameRenderParams {
-    /// Parse first, last, width, height from command args.
-    /// `first_idx`/`last_idx`/`width_idx`/`height_idx` are positional arg indices.
     fn parse(
         args: &ParsedCommand,
-        total: usize,
-        first_idx: usize,
-        last_idx: usize,
-        width_idx: usize,
-        height_idx: usize,
-    ) -> Self {
-        let first = args
-            .int_arg(first_idx, "first")
-            .map(|f| (f as usize).saturating_sub(1))
-            .unwrap_or(0);
+        viewer: &dyn ViewerLike,
+        output: MovieOutput,
+    ) -> CmdResult<Self> {
+        let total = viewer.movie_frame_count();
+        if total == 0 {
+            return Err(CmdError::invalid_arg(
+                "movie",
+                "No movie frames. Use mset first.",
+            ));
+        }
+        let first = args.int_arg_or(1, "first", 1);
+        let last = args.int_arg_or(2, "last", total as i64);
+        if first < 1 || last < first || last > total as i64 {
+            return Err(CmdError::invalid_arg(
+                "frames",
+                format!("expected 1 <= first <= last <= {total}"),
+            ));
+        }
 
-        let last = args
-            .int_arg(last_idx, "last")
-            .map(|f| (f as usize).saturating_sub(1))
-            .unwrap_or(total - 1);
-
-        let width = args.int_arg(width_idx, "width").map(|w| w as u32);
-
-        let height = args.int_arg(height_idx, "height").map(|h| h as u32);
-
-        Self {
-            first,
-            last,
+        // Video has an extra quality argument before the two pixel dimensions.
+        let start = match output {
+            MovieOutput::PngSequence => 4,
+            MovieOutput::Video => 5,
+        };
+        let (width, height) = args.pixel_dimensions(start)?;
+        let (mut width, mut height) =
+            patinae_scene::resolve_pixel_dimensions(viewer.viewport_size(), width, height)
+                .map_err(|error| CmdError::invalid_arg("dimensions", error))?;
+        if matches!(output, MovieOutput::Video) {
+            // Align both axes for chroma subsampling, including the inferred axis.
+            width -= width % 2;
+            height -= height % 2;
+            if width == 0 || height == 0 {
+                return Err(CmdError::invalid_arg(
+                    "dimensions",
+                    "video requires at least 2 pixels on each axis",
+                ));
+            }
+        }
+        Ok(Self {
+            first: first as usize - 1,
+            last: last as usize - 1,
             width,
             height,
-        }
+        })
     }
 
     fn frame_count(&self) -> usize {
         self.last - self.first + 1
-    }
-
-    /// Ensure width/height are even (required for H.264/VP9).
-    fn make_even(&mut self) {
-        self.width = self.width.map(|w| if w % 2 != 0 { w - 1 } else { w });
-        self.height = self.height.map(|h| if h % 2 != 0 { h - 1 } else { h });
     }
 }
 
@@ -905,8 +921,8 @@ fn render_frames_to_png(
             .capture_frame_png(
                 frame,
                 std::path::Path::new(&path),
-                params.width,
-                params.height,
+                Some(params.width),
+                Some(params.height),
             )
             .map_err(|e| CmdError::invalid_arg("render", format!("Frame {}: {}", frame + 1, e)))?;
 
@@ -920,20 +936,6 @@ fn render_frames_to_png(
         }
     }
     Ok(())
-}
-
-/// Validate that the movie has frames, returning the total count.
-fn require_movie_frames(
-    ctx: &CommandContext<'_, '_, dyn ViewerLike + '_>,
-) -> Result<usize, CmdError> {
-    let total = ctx.viewer.movie_frame_count();
-    if total == 0 {
-        return Err(CmdError::invalid_arg(
-            "movie",
-            "No movie frames. Use mset first.",
-        ));
-    }
-    Ok(total)
 }
 
 struct MpngCommand;
@@ -984,9 +986,7 @@ impl Command for MpngCommand {
             .get_str(0)
             .ok_or_else(|| CmdError::missing_argument("prefix".to_string()))?;
 
-        let total = require_movie_frames(ctx)?;
-        // Positional: prefix(0), first(1), last(2), preserve(3), width(4), height(5)
-        let params = FrameRenderParams::parse(args, total, 1, 2, 4, 5);
+        let params = FrameRenderParams::parse(args, ctx.viewer, MovieOutput::PngSequence)?;
 
         if !ctx.quiet {
             ctx.print(&format!(
@@ -1007,6 +1007,55 @@ impl Command for MpngCommand {
         }
         Ok(())
     }
+}
+
+#[test]
+fn mpng_rejects_invalid_output_parameters_before_seeking() {
+    let mut session = patinae_scene::Session::new();
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (1280, 720),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    executor.do_(&mut viewer, "mset 3").unwrap();
+    for arg in ["width=-1", "height=0", "width=1.5", "last=1", "last=4"] {
+        let line = format!("mpng frame, first=2, {arg}");
+        assert!(executor.do_(&mut viewer, &line).is_err());
+        assert_eq!(viewer.movie_current_frame(), 0, "{line}");
+    }
+}
+
+#[test]
+fn movie_dimensions_use_the_same_viewport_before_video_alignment() {
+    let viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: (1080, 1920),
+        needs_redraw: &mut false,
+    };
+    for (line, output, expected) in [
+        ("mpng f, width=360", MovieOutput::PngSequence, (360, 640)),
+        (
+            "mpng f, 1, 1, 0, 101, 201",
+            MovieOutput::PngSequence,
+            (101, 201),
+        ),
+        ("mproduce f.mp4", MovieOutput::Video, (1080, 1920)),
+        ("mproduce f.mp4, height=180", MovieOutput::Video, (100, 180)),
+        (
+            "mproduce f.mp4, 1, 1, 0, 90, 101, 201",
+            MovieOutput::Video,
+            (100, 200),
+        ),
+    ] {
+        let args = crate::parser::parse_command(line).unwrap();
+        let params = FrameRenderParams::parse(&args, &viewer, output).unwrap();
+        assert_eq!((params.width, params.height), expected, "{line}");
+    }
+    let args = crate::parser::parse_command("mproduce f.mp4, width=1").unwrap();
+    assert!(FrameRenderParams::parse(&args, &viewer, MovieOutput::Video).is_err());
 }
 
 // ============================================================================
@@ -1083,6 +1132,8 @@ impl Command for ProduceCommand {
             ));
         }
 
+        let params = FrameRenderParams::parse(args, ctx.viewer, MovieOutput::Video)?;
+
         // Check ffmpeg availability
         let ffmpeg_ok = ProcessCommand::new("ffmpeg")
             .arg("-version")
@@ -1095,11 +1146,6 @@ impl Command for ProduceCommand {
                 "ffmpeg not found in $PATH. Install ffmpeg to produce videos.",
             ));
         }
-
-        let total = require_movie_frames(ctx)?;
-        // Positional: filename(0), first(1), last(2), preserve(3), quality(4), width(5), height(6)
-        let mut params = FrameRenderParams::parse(args, total, 1, 2, 5, 6);
-        params.make_even();
 
         let preserve = args.int_arg_or(3, "preserve", 0) != 0;
 

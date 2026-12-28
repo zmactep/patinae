@@ -130,7 +130,7 @@ fn run(launch: Launch) -> Result<ExitCode, Box<dyn Error>> {
     let mut kernel = crate::native_kernel();
     kernel.session.camera.set_immediate_transitions(true);
     kernel.resize(INITIAL_VIEWPORT.0, INITIAL_VIEWPORT.1);
-    let mut renderer = renderer::RasterTarget::new(INITIAL_VIEWPORT);
+    let mut renderer = renderer::RasterTarget::default();
     let Some(mut plugins) = load_plugins(&mut kernel, &terminate, stdin)? else {
         return Ok(ExitCode::SUCCESS);
     };
