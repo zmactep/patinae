@@ -93,7 +93,10 @@ impl MovieFrame {
 
     /// Check if this frame has any data
     pub fn is_empty(&self) -> bool {
-        self.view.is_none() && self.object_states.is_empty() && self.commands.is_empty()
+        self.view.is_none()
+            && self.scene_name.is_none()
+            && self.object_states.is_empty()
+            && self.commands.is_empty()
     }
 }
 
@@ -621,13 +624,22 @@ impl Movie {
         }
     }
 
-    /// Store a scene keyframe at the given frame index.
-    pub fn store_scene_keyframe(&mut self, frame: usize, scene_name: &str, view: SceneView) {
-        if frame < self.frames.len() {
-            self.frames[frame].scene_name = Some(scene_name.to_string());
-            self.frames[frame].view = Some(view);
-            self.frames[frame].is_camera_keyframe = true;
-            self.precomputed_views.clear();
+    /// Store a scene reference and its optional camera keyframe.
+    ///
+    /// A scene without a view leaves the camera track intact.
+    pub fn store_scene_keyframe(
+        &mut self,
+        frame: usize,
+        scene_name: &str,
+        view: Option<SceneView>,
+    ) {
+        let Some(target) = self.frames.get_mut(frame) else {
+            return;
+        };
+        target.scene_name = Some(scene_name.to_owned());
+        if let Some(view) = view {
+            self.store_camera_keyframe(frame, view);
+        } else {
             self.bump_generation();
         }
     }
@@ -649,25 +661,21 @@ impl Movie {
         }
     }
 
-    /// Clear camera keyframe at a specific frame, or all if `frame` is None.
+    /// Clear camera and scene keys at one frame or throughout the movie.
     pub fn clear_camera_keyframes(&mut self, frame: Option<usize>) {
-        match frame {
-            Some(f) => {
-                if f < self.frames.len() {
-                    self.frames[f].view = None;
-                    self.frames[f].is_camera_keyframe = false;
-                    self.frames[f].scene_name = None;
-                }
-            }
-            None => {
-                for f in &mut self.frames {
-                    f.view = None;
-                    f.is_camera_keyframe = false;
-                    f.scene_name = None;
-                }
-            }
+        let targets = match frame {
+            Some(i) => self.frames.get_mut(i..=i).unwrap_or_default(),
+            None => self.frames.as_mut_slice(),
+        };
+        let mut removed_view = false;
+        for target in targets {
+            removed_view |= target.view.take().is_some();
+            target.is_camera_keyframe = false;
+            target.scene_name = None;
         }
-        self.precomputed_views.clear();
+        if removed_view {
+            self.precomputed_views.clear();
+        }
         self.bump_generation();
     }
 
@@ -1193,6 +1201,72 @@ fn camera_at(movie: &mut Movie, frame: usize) -> SceneView {
 }
 
 #[test]
+fn scene_and_camera_keys_can_be_written_in_either_order() {
+    let mut movie = Movie::new();
+    movie.set_from_spec(vec![1, 2, 1]);
+    let pose = SceneView {
+        fov: 23.,
+        ..SceneView::default()
+    };
+    movie.store_scene_keyframe(0, "style", None);
+    assert!(!movie.frame_at(0).unwrap().is_empty());
+    movie.store_camera_keyframe(1, pose.clone());
+    movie.interpolate_keyframes(false);
+    assert_eq!(camera_at(&mut movie, 0).fov, pose.fov);
+    movie.store_camera_keyframe(0, pose.clone());
+    movie.store_scene_keyframe(1, "style", None);
+    movie.store_scene_keyframe(2, "other", Some(SceneView::default()));
+    movie.store_scene_keyframe(2, "style", None);
+    movie.store_scene_keyframe(2, "full", Some(pose.clone()));
+    assert_eq!(
+        movie.frame_at(2).unwrap().scene_name.as_deref(),
+        Some("full")
+    );
+    movie.store_scene_keyframe(2, "style", None);
+    for i in 0..3 {
+        let frame = movie.frame_at(i).unwrap();
+        assert_eq!(frame.scene_name.as_deref(), Some("style"));
+        assert!(frame.is_camera_keyframe);
+        assert_eq!(frame.view.as_ref().unwrap().fov, pose.fov);
+    }
+    movie.store_object_keyframe(1, "mol", Some(3), None);
+    movie.clear_camera_keyframes(Some(0));
+    assert!(movie.frame_at(0).unwrap().is_empty());
+    assert!(!movie.frame_at(1).unwrap().is_empty());
+    movie.clear_camera_keyframes(None);
+    for frame in &movie.frames {
+        assert!(frame.scene_name.is_none() && frame.view.is_none() && !frame.is_camera_keyframe);
+    }
+    assert_eq!(
+        movie.frame_at(1).unwrap().object_keyframes["mol"].state,
+        Some(3)
+    );
+    assert_eq!(movie.frame_to_state(1), 1);
+}
+
+#[test]
+fn editing_scene_markers_preserves_interpolated_views_across_the_loop_seam() {
+    let mut movie = Movie::with_frames(17);
+    for frame in [2, 6, 14] {
+        let mut view = SceneView::default();
+        view.origin.x = frame as f32;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(true);
+    let seam = camera_at(&mut movie, 0).to_pymol_array();
+    for name in ["first", "second", "second"] {
+        movie.store_scene_keyframe(0, name, None);
+        assert_eq!(camera_at(&mut movie, 0).to_pymol_array(), seam);
+    }
+    movie.interpolate_keyframes(true);
+    assert_eq!(camera_at(&mut movie, 0).to_pymol_array(), seam);
+    movie.clear_camera_keyframes(Some(0));
+    assert_eq!(camera_at(&mut movie, 0).to_pymol_array(), seam);
+    movie.clear_camera_keyframes(Some(2));
+    assert!(movie.interpolated_view().is_none());
+}
+
+#[test]
 fn camera_constant_speed_survives_unequal_key_intervals() {
     let mut movie = Movie::with_frames(76);
     for frame in [0, 15, 45, 75] {
@@ -1219,7 +1293,7 @@ fn camera_holds_identical_poses_without_extra_keys() {
     pose.clip_back = 270.0;
     movie.store_camera_keyframe(0, SceneView::default());
     movie.store_camera_keyframe(10, pose.clone());
-    movie.store_scene_keyframe(80, "next", pose.clone());
+    movie.store_scene_keyframe(80, "next", Some(pose.clone()));
     movie.store_camera_keyframe(81, SceneView::default());
     movie.interpolate_keyframes(false);
     for frame in 10..=80 {

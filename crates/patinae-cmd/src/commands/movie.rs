@@ -693,7 +693,8 @@ impl Command for MviewCommand {
     command_help! {
         CMD "mview"
         DESCRIPTION [
-            "stores, recalls, or clears camera keyframes in the movie.",
+            "stores movie keyframes, recalls frames, or clears camera and scene keys.",
+            "A scene stored with view=0 leaves the camera track unchanged.",
         ]
         USAGE [
             "mview action [, frame [, scene=name [, object=name [, state=N]]]]",
@@ -710,9 +711,9 @@ impl Command for MviewCommand {
         EXAMPLES [
             "mview store              # Store keyframe at current frame",
             "mview store, 30          # Store keyframe at frame 30",
-            "mview store, 1, scene=001   # Store scene keyframe at frame 1",
+            "mview store, 1, scene=F1 # Use the saved scene F1",
             "mview interpolate        # Recompute interpolation",
-            "mview clear              # Clear all keyframes",
+            "mview clear              # Clear all camera and scene keys",
         ]
         SEE ALSO [
             "mset, mplay, mpng, scene",
@@ -751,7 +752,9 @@ impl Command for MviewCommand {
                 let state = args.get_named_int("state").map(|s| s as usize);
 
                 if let Some(ref scene_name) = scene {
-                    ctx.viewer.movie_store_scene(frame, scene_name);
+                    ctx.viewer
+                        .movie_store_scene(frame, scene_name)
+                        .map_err(|e| CmdError::invalid_arg("scene", e.to_string()))?;
                     if !ctx.quiet {
                         ctx.print(&format!(
                             " Scene \"{}\" keyframe stored at frame {}.",
@@ -796,8 +799,11 @@ impl Command for MviewCommand {
                 ctx.viewer.movie_clear_view(frame);
                 if !ctx.quiet {
                     match frame {
-                        Some(f) => ctx.print(&format!(" Cleared keyframe at frame {}.", f + 1)),
-                        None => ctx.print(" All keyframes cleared."),
+                        Some(f) => ctx.print(&format!(
+                            " Cleared camera and scene keys at frame {}.",
+                            f + 1
+                        )),
+                        None => ctx.print(" All camera and scene keys cleared."),
                     }
                 }
             }
@@ -822,6 +828,124 @@ impl Command for MviewCommand {
 
         Ok(())
     }
+}
+
+#[test]
+fn mview_scene_without_camera_keys_keeps_the_playback_view() {
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    viewer.camera_mut().view_mut().origin.x = 7.;
+    for line in [
+        "mset 3",
+        "scene style, store, view=0",
+        "mview store, 2, scene=style",
+        "mview interpolate",
+    ] {
+        executor.do_(&mut viewer, line).unwrap();
+    }
+    viewer.camera_mut().view_mut().origin.x = 2.;
+    executor.do_(&mut viewer, "frame 2").unwrap();
+    let frame = viewer.movie().frame().unwrap();
+    assert_eq!(frame.scene_name.as_deref(), Some("style"));
+    assert!(!frame.is_camera_keyframe && frame.view.is_none());
+    assert_eq!(viewer.camera().current_view().origin.x, 2.);
+}
+
+#[test]
+fn mview_scene_without_view_preserves_the_entire_camera_path() {
+    use patinae_scene::{Session, SessionAdapter};
+
+    for (auto, looping) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut viewer = SessionAdapter {
+            session: &mut Session::new(),
+            render_context: None,
+            default_size: (64, 64),
+            needs_redraw: &mut false,
+        };
+        let mut executor = crate::CommandExecutor::new();
+        viewer.session.settings.movie.movie_auto_interpolate = auto;
+        viewer.session.settings.movie.movie_loop = looping;
+        executor.do_(&mut viewer, "mset 11").unwrap();
+        executor.do_(&mut viewer, "mview store, 1").unwrap();
+        viewer.camera_mut().rotate_y(1.);
+        viewer.camera_mut().view_mut().origin.x = 10.;
+        executor.do_(&mut viewer, "scene end_pose, store").unwrap();
+        viewer.camera_mut().view_mut().origin.x = 90.;
+        executor
+            .do_(&mut viewer, "mview store, 11, scene=end_pose")
+            .unwrap();
+        if !auto {
+            executor.do_(&mut viewer, "mview interpolate").unwrap();
+        }
+        let expected: Vec<_> = (1..=11)
+            .map(|f| {
+                executor.do_(&mut viewer, &format!("frame {f}")).unwrap();
+                viewer.camera().current_view().to_pymol_array()
+            })
+            .collect();
+        assert_eq!(viewer.camera().current_view().origin.x, 10.);
+        executor.do_(&mut viewer, "frame 6").unwrap();
+        viewer.camera_mut().view_mut().origin.x = 99.;
+        executor
+            .do_(&mut viewer, "scene style, store, view=0")
+            .unwrap();
+        for (edit, scene) in [
+            ("mview store, scene=style", Some("style")),
+            ("mview reinterpolate", Some("style")),
+            ("mview clear, 6", None),
+        ] {
+            executor.do_(&mut viewer, edit).unwrap();
+            assert_eq!(
+                viewer.movie().frame_at(5).unwrap().scene_name.as_deref(),
+                scene
+            );
+            for (f, reference) in (1..).zip(&expected) {
+                executor
+                    .do_(&mut viewer, &format!("mview recall, {f}"))
+                    .unwrap();
+                assert_eq!(
+                    &viewer.camera().current_view().to_pymol_array(),
+                    reference,
+                    "{edit}, frame {f}, auto={auto}, loop={looping}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mview_rejects_unknown_scenes_before_mutating_the_movie() {
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut patinae_scene::Session::new(),
+        render_context: None,
+        default_size: (64, 64),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    executor.do_(&mut viewer, "mset 3").unwrap();
+    executor.do_(&mut viewer, "mview store, 1").unwrap();
+    *viewer.needs_redraw = false;
+    let revision = viewer.session.mutation_revision();
+    let generation = viewer.movie().generation();
+    for line in [
+        "mview store, 2, scene=missing",
+        r#"mview store, 2, scene="""#,
+    ] {
+        assert!(executor
+            .do_(&mut viewer, line)
+            .unwrap_err()
+            .is_invalid_argument());
+    }
+    assert_eq!(viewer.session.mutation_revision(), revision);
+    assert_eq!(viewer.movie().generation(), generation);
+    assert!(viewer.movie().frame_at(1).unwrap().is_empty());
+    assert!(viewer.movie().has_interpolation());
+    assert!(!*viewer.needs_redraw);
 }
 
 // ============================================================================

@@ -505,19 +505,80 @@ fn framing_viewport_survives_resize_and_replacement_without_a_renderer() {
 }
 
 #[cfg(test)]
+fn multi_state_molecule() -> patinae_mol::ObjectMolecule {
+    use lin_alg::f32::Vec3;
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
+
+    let mut mol = ObjectMolecule::new("mol");
+    mol.add_atom(Atom::new("C", Element::Carbon));
+    for state in 0..3 {
+        mol.add_coord_set(CoordSet::from_vec3(&[Vec3::new(state as f32, 0.0, 0.0)]));
+    }
+    mol
+}
+
+#[test]
+fn capture_frame_png_syncs_scene_state_and_camera_before_capture() {
+    use crate::{MoleculeObject, Object, SceneStoreMask};
+
+    struct Capture(Vec<(usize, bool, f32)>);
+
+    impl CaptureRenderer for Capture {
+        fn capture_png(
+            &mut self,
+            _: &Path,
+            _: u32,
+            _: u32,
+            camera: &mut Camera,
+            registry: &mut ObjectRegistry,
+            _: &Settings,
+            _: &NamedPalette,
+            _: &patinae_color::ThemedPalette,
+            _: [f32; 3],
+        ) -> Result<(), crate::ViewerError> {
+            let mol = registry.get_molecule("mol").unwrap();
+            self.0.push((
+                mol.display_state(),
+                mol.is_enabled(),
+                camera.current_view().origin.x,
+            ));
+            Ok(())
+        }
+    }
+
+    let mut renderer = Capture(Vec::new());
+    let mut adapter = SessionAdapter {
+        session: &mut Session::new(),
+        render_context: Some(&mut renderer),
+        default_size: (64, 64),
+        needs_redraw: &mut false,
+    };
+    adapter
+        .objects_mut()
+        .add(MoleculeObject::new(multi_state_molecule()));
+    adapter.movie_set_from_spec(vec![1, 2, 3]);
+    adapter.settings_mut().movie.movie_loop = false;
+    adapter.movie_store_view(0);
+    adapter.camera_mut().view_mut().origin.x = 8.;
+    adapter.movie_store_view(2);
+    adapter.scene_store("show", SceneStoreMask::ACTIVE.bits());
+    adapter.movie_store_scene(1, "show").unwrap();
+    adapter.objects_mut().enable("mol", false).unwrap();
+    for frame in 0..3 {
+        adapter
+            .capture_frame_png(frame, Path::new("unused.png"), None, None)
+            .unwrap();
+    }
+    assert_eq!(renderer.0, [(0, false, 0.), (1, true, 4.), (2, true, 8.)]);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::MoleculeObject;
     use crate::viewer_trait::ViewerLike;
-    use crate::ViewerError;
     use lin_alg::f32::Vec3;
-    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule};
     use patinae_settings::groups::RecentPickLimit;
-
-    struct StateCheckingRenderer {
-        expected_state: usize,
-        seen_state: Option<usize>,
-    }
 
     #[test]
     fn command_revision_tracks_adapter_writes_and_survives_replacement() {
@@ -555,64 +616,6 @@ mod tests {
         assert_ne!(adapter.session().mutation_revision(), settings_revision);
         let saved = serde_json::to_value(adapter.session()).unwrap();
         assert!(saved.get("mutation_revision").is_none());
-    }
-
-    impl CaptureRenderer for StateCheckingRenderer {
-        fn capture_png(
-            &mut self,
-            _path: &Path,
-            _width: u32,
-            _height: u32,
-            _camera: &mut Camera,
-            registry: &mut ObjectRegistry,
-            _settings: &Settings,
-            _named: &NamedPalette,
-            _themed: &patinae_color::ThemedPalette,
-            _clear_color: [f32; 3],
-        ) -> Result<(), ViewerError> {
-            let state = registry.get_molecule("mol").unwrap().display_state();
-            self.seen_state = Some(state);
-            assert_eq!(state, self.expected_state);
-            Ok(())
-        }
-    }
-
-    fn multi_state_molecule() -> ObjectMolecule {
-        let mut mol = ObjectMolecule::new("mol");
-        mol.add_atom(Atom::new("C", Element::Carbon));
-        for state in 0..3 {
-            mol.add_coord_set(CoordSet::from_vec3(&[Vec3::new(state as f32, 0.0, 0.0)]));
-        }
-        mol
-    }
-
-    #[test]
-    fn capture_frame_png_syncs_mset_state_before_capture() {
-        let mut session = Session::new();
-        session
-            .registry
-            .add(MoleculeObject::with_name(multi_state_molecule(), "mol"));
-        session.movie.set_from_spec(vec![1, 2, 3]);
-
-        let mut renderer = StateCheckingRenderer {
-            expected_state: 2,
-            seen_state: None,
-        };
-        let mut needs_redraw = false;
-
-        {
-            let mut adapter = SessionAdapter {
-                session: &mut session,
-                render_context: Some(&mut renderer),
-                default_size: (64, 64),
-                needs_redraw: &mut needs_redraw,
-            };
-            adapter
-                .capture_frame_png(2, Path::new("/tmp/movie-frame.png"), None, None)
-                .unwrap();
-        }
-
-        assert_eq!(renderer.seen_state, Some(2));
     }
 
     #[test]

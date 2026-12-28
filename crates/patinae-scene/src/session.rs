@@ -1100,6 +1100,59 @@ fn theme_tracks_host_appearance_and_preserves_explicit_background() {
     assert!(!restored.sync_theme(true));
 }
 
+#[test]
+fn playback_applies_scene_style_only_on_the_marked_frame() {
+    use crate::{MoleculeObject, SceneStoreMask};
+    use patinae_color::ColorValue;
+    use patinae_mol::{Atom, CoordSet, ObjectMolecule, RepMask};
+
+    let mut session = Session::new();
+    let mut mol = ObjectMolecule::new("mol");
+    mol.add_atom(Atom::default());
+    for _ in 0..3 {
+        mol.add_coord_set(CoordSet::from_vec3(&[Default::default()]));
+    }
+    let mut object = MoleculeObject::new(mol);
+    let red = ColorValue::rgb(255, 0, 0);
+    object.state_mut().color = red;
+    object.set_visible_reps(RepMask::SPHERES);
+    session.registry.add(object);
+    session.scenes.store(
+        "style",
+        SceneStoreMask::ALL - SceneStoreMask::VIEW,
+        &session.camera,
+        &session.registry,
+    );
+    let object = session.registry.get_molecule_mut("mol").unwrap();
+    object.disable();
+    object.state_mut().color = ColorValue::rgb(0, 0, 255);
+    object.set_visible_reps(RepMask::STICKS);
+    session.movie.set_from_spec(vec![1, 2, 1]);
+    session.movie.store_scene_keyframe(1, "style", None);
+    session.settings.movie.movie_fps = 10.;
+    session.movie.play();
+    session.update_animations(0.21);
+    assert_eq!(session.movie.current_frame(), 2);
+    assert!(!session.registry.get("mol").unwrap().is_enabled());
+
+    session.movie.prev_frame();
+    assert!(session.sync_movie_frame());
+    assert_eq!(session.movie.current_frame(), 1);
+    let object = session.registry.get_molecule("mol").unwrap();
+    assert!(object.is_enabled());
+    assert_eq!(object.state().color, red);
+    assert_eq!(object.draw_reps(), RepMask::SPHERES);
+    assert_eq!(object.display_state(), 1);
+
+    session.movie.store_object_keyframe(1, "mol", Some(3), None);
+    session.movie.goto_frame(0);
+    session.registry.enable("mol", false).unwrap();
+    assert!(session.update_animations(0.11).movie_synced);
+    let object = session.registry.get_molecule("mol").unwrap();
+    assert!(object.is_enabled());
+    assert_eq!(object.display_state(), 2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

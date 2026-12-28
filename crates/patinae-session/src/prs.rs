@@ -1959,6 +1959,60 @@ fn expression_only_selection_from_older_prs_is_resolved_once() {
     );
 }
 
+#[test]
+fn movie_scene_keys_keep_independent_views_in_positional_and_current_prs() {
+    use patinae_scene::{GroupObject, SceneStoreMask};
+
+    let mut session = Session::new();
+    session.registry.add(GroupObject::new("group"));
+    session.scenes.store(
+        "show",
+        SceneStoreMask::ACTIVE,
+        &session.camera,
+        &session.registry,
+    );
+    session.registry.enable("group", false).unwrap();
+    session.movie.set_frame_count(3);
+    session
+        .movie
+        .store_camera_keyframe(0, session.camera.current_view());
+    session.camera.view_mut().origin.x = 8.;
+    // Older writers included a camera even for scenes without VIEW.
+    session
+        .movie
+        .store_scene_keyframe(2, "show", Some(session.camera.current_view()));
+    let old = tests::positional_test_document(&session);
+    let mut loaded = decode_prs_document(tests::encode_test_value(&old))
+        .unwrap()
+        .session;
+    let last = loaded.movie.frame_at(2).unwrap();
+    assert!(last.is_camera_keyframe);
+    assert_eq!(last.view.as_ref().unwrap().origin.x, 8.);
+    assert_eq!(last.scene_name.as_deref(), Some("show"));
+
+    loaded.movie.store_scene_keyframe(1, "show", None);
+    loaded.movie.interpolate_keyframes(false);
+    loaded.movie.goto_frame(1);
+    let expected = loaded.movie.interpolated_view().unwrap().to_pymol_array();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.prs");
+    save_prs(&loaded, &path).unwrap();
+    let mut restored = load_prs(&path).unwrap();
+    assert_eq!(
+        restored.scenes.get("show").unwrap().storemask,
+        SceneStoreMask::ACTIVE
+    );
+    let middle = restored.movie.frame().unwrap();
+    assert_eq!(middle.scene_name.as_deref(), Some("show"));
+    assert!(middle.view.is_none() && !middle.is_camera_keyframe);
+    assert!(restored.movie.frame_at(2).unwrap().is_camera_keyframe);
+    restored.movie.interpolate_keyframes(false);
+    assert!(!restored.registry.get("group").unwrap().is_enabled());
+    assert!(restored.sync_movie_frame());
+    assert!(restored.registry.get("group").unwrap().is_enabled());
+    assert_eq!(restored.camera.current_view().to_pymol_array(), expected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3337,7 +3391,7 @@ mod tests {
         rmpv::decode::read_value(&mut cursor).unwrap()
     }
 
-    fn positional_test_document(session: &Session) -> Value {
+    pub(super) fn positional_test_document(session: &Session) -> Value {
         positional_fixture(
             &(8u32, PRS_PRODUCER, PRS_PRODUCER_VERSION, session),
             &session.settings.ui,

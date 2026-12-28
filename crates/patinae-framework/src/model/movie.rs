@@ -372,10 +372,50 @@ fn cell_end_position(frame_index: usize, frame_count: usize) -> f32 {
     }
 }
 
+#[test]
+fn timeline_tracks_scene_edits_independently_of_camera_and_object_keys() {
+    use patinae_scene::SceneView;
+
+    let mut session = Session::new();
+    session.movie.set_frame_count(4);
+    session.movie.store_camera_keyframe(1, SceneView::default());
+    session
+        .movie
+        .store_scene_keyframe(2, "binding", Some(SceneView::default()));
+    session.movie.store_object_keyframe(3, "lig", Some(2), None);
+    let mut model = MovieTimelineModel::default();
+    assert!(model.sync(&session));
+    let timeline = model.timeline();
+    assert!((timeline.lane("camera").unwrap().markers[0].position - 0.375).abs() < 0.001);
+    assert_eq!(timeline.lane("object").unwrap().markers[0].label, "lig");
+    assert_eq!(
+        timeline.lane("object").unwrap().blocks[0].label,
+        "lig: state 2"
+    );
+
+    for label in [Some("style"), Some("other"), None] {
+        match label {
+            Some(name) => session.movie.store_scene_keyframe(0, name, None),
+            None => session.movie.clear_camera_keyframes(Some(0)),
+        }
+        assert!(model.sync(&session));
+        let timeline = model.timeline();
+        let cameras = &timeline.lane("camera").unwrap().markers;
+        assert_eq!(cameras.iter().map(|m| m.frame).collect::<Vec<_>>(), [2, 3]);
+        let scenes = &timeline.lane("scene").unwrap().markers;
+        assert_eq!(scenes.len(), 1 + usize::from(label.is_some()));
+        assert_eq!(scenes.last().unwrap().label, "binding");
+        assert_eq!(scenes.last().unwrap().frame, 3);
+        if let Some(name) = label {
+            assert_eq!(scenes[0].label, name);
+            assert_eq!(scenes[0].frame, 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use patinae_scene::SceneView;
 
     #[test]
     fn empty_movie_has_default_lanes_and_one_state_block() {
@@ -420,25 +460,6 @@ mod tests {
         assert_eq!((blocks[1].start_frame, blocks[1].end_frame), (3, 5));
         assert_eq!(blocks[1].label, "state 2");
         assert_eq!((blocks[2].start_frame, blocks[2].end_frame), (6, 6));
-    }
-
-    #[test]
-    fn camera_scene_and_object_keyframes_become_markers() {
-        let mut movie = Movie::with_frames(4);
-        movie.store_camera_keyframe(1, SceneView::default());
-        movie.store_scene_keyframe(2, "binding", SceneView::default());
-        movie.store_object_keyframe(3, "lig", Some(2), None);
-
-        let timeline = MovieTimeline::from_movie(&movie);
-
-        assert_eq!(timeline.lane("camera").unwrap().markers[0].frame, 2);
-        assert!((timeline.lane("camera").unwrap().markers[0].position - 0.375).abs() < 0.001);
-        assert_eq!(timeline.lane("scene").unwrap().markers[0].label, "binding");
-        assert_eq!(timeline.lane("object").unwrap().markers[0].label, "lig");
-        assert_eq!(
-            timeline.lane("object").unwrap().blocks[0].label,
-            "lig: state 2"
-        );
     }
 
     #[test]

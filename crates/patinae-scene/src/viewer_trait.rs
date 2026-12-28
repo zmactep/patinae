@@ -928,28 +928,25 @@ pub trait ViewerLike {
     fn movie_store_view(&mut self, frame: usize) {
         let view = self.camera().current_view();
         self.movie_mut().store_camera_keyframe(frame, view);
-        let loop_movie = self.settings().movie.movie_loop;
-        if self.settings().movie.movie_auto_interpolate {
-            self.movie_mut().interpolate_keyframes(loop_movie);
-        }
-        self.request_redraw();
+        finish_camera_keyframe(self);
     }
 
-    /// Store a scene keyframe at the given frame (0-indexed)
-    fn movie_store_scene(&mut self, frame: usize, scene_name: &str) {
-        let view = self
-            .scenes()
-            .get(scene_name)
-            .filter(|s| s.storemask.contains(SceneStoreMask::VIEW))
-            .map(|s| s.view.clone())
-            .unwrap_or_else(|| self.camera().current_view());
+    /// Store a named scene at a zero-based movie frame.
+    ///
+    /// # Errors
+    /// Returns an error before changing the movie if the scene is missing.
+    fn movie_store_scene(&mut self, frame: usize, scene_name: &str) -> SceneResult<()> {
+        let scene = self.scenes().require(scene_name)?;
+        let has_view = scene.storemask.contains(SceneStoreMask::VIEW);
+        let view = has_view.then(|| scene.view.clone());
         self.movie_mut()
             .store_scene_keyframe(frame, scene_name, view);
-        let loop_movie = self.settings().movie.movie_loop;
-        if self.settings().movie.movie_auto_interpolate {
-            self.movie_mut().interpolate_keyframes(loop_movie);
+        if has_view {
+            finish_camera_keyframe(self);
+        } else {
+            self.request_redraw();
         }
-        self.request_redraw();
+        Ok(())
     }
 
     /// Store an object keyframe at the given frame
@@ -969,9 +966,10 @@ pub trait ViewerLike {
         self.request_redraw();
     }
 
-    /// Clear camera keyframe(s). None = clear all.
+    /// Clear camera and scene keys at one frame or throughout the movie.
     fn movie_clear_view(&mut self, frame: Option<usize>) {
         self.movie_mut().clear_camera_keyframes(frame);
+        self.request_redraw();
     }
 
     /// Trigger keyframe interpolation
@@ -1076,6 +1074,14 @@ pub trait ViewerLike {
     /// Toggle fullscreen mode
     fn toggle_fullscreen(&mut self) {
         // Default: no-op
+    }
+}
+
+fn finish_camera_keyframe(viewer: &mut (impl ViewerLike + ?Sized)) {
+    if viewer.settings().movie.movie_auto_interpolate {
+        viewer.movie_interpolate();
+    } else {
+        viewer.request_redraw();
     }
 }
 

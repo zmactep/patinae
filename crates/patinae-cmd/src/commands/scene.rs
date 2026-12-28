@@ -348,12 +348,11 @@ fn scene_restores_movie_position_and_independent_object_state() {
 }
 
 #[test]
-fn scene_without_view_preserves_animation_and_uses_current_camera_for_mview() {
+fn scene_recall_without_view_preserves_animation() {
     let mut session = patinae_scene::Session::new();
     let mut redraw = false;
     let mut viewer = scene_viewer(&mut session, &mut redraw);
     let mut executor = crate::CommandExecutor::new();
-    executor.do_(&mut viewer, "mset 3").unwrap();
     viewer.camera_mut().view_mut().origin.x = 2.;
     executor.do_(&mut viewer, "scene full, store").unwrap();
     executor
@@ -372,14 +371,9 @@ fn scene_without_view_preserves_animation_and_uses_current_camera_for_mview() {
     viewer.camera_mut().update(1.);
     assert_eq!(viewer.camera().current_view().origin.x, 7.);
     executor
-        .do_(&mut viewer, "mview store, 2, scene=partial")
-        .unwrap();
-    executor
         .do_(&mut viewer, "scene full, recall, animate=0")
         .unwrap();
     assert_eq!(viewer.camera().current_view().origin.x, 2.);
-    executor.do_(&mut viewer, "frame 2").unwrap();
-    assert_eq!(viewer.camera().current_view().origin.x, 7.);
 }
 
 #[test]
