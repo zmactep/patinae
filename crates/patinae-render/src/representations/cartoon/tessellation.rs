@@ -1311,7 +1311,7 @@ mod tests {
 fn gpu_indexed_cartoon_preserves_every_corner() {
     use crate::compute::cartoon_extrude::{CartoonExtrudeCompute, ExtrudeParams};
     use crate::compute::{read_words, readback_buffer};
-    use crate::representations::mesh::StdVertex;
+    use crate::representations::mesh::{oct_encode, StdVertex};
     use wgpu::util::DeviceExt;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1353,6 +1353,36 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
             .collect();
         output.append_run(&samples, shape, &geom);
     }
+    // One tilted section between two level ones, with the arrow join at section 2.
+    let mut twist = [0, 1, 2, 3].map(|i| ExtrudePoint {
+        position: Vec3::new(i as f32, 0., 0.),
+        orientation: Vec3::new(0., 1., 0.),
+        atom_idx: i,
+    });
+    twist[1].orientation = Vec3::new(0., 0.8, 0.6);
+    let shapes = [
+        CartoonType::Rect,
+        CartoonType::Arrow,
+        CartoonType::NucleicRect,
+    ];
+    let [rect, arrow, nucleic] = shapes.map(|shape| {
+        let start = output.total_corners as usize;
+        output.append_run(&twist, shape, &geom);
+        start
+    });
+    // At half-angstrom spacing, alternating tilts two sections apart should
+    // cancel at the center without rotating the edges of the sheet.
+    let ripple = [0, 1, 2, 3, 4, 5, 6].map(|i| ExtrudePoint {
+        position: Vec3::new(i as f32 * 0.5, 0., 0.),
+        orientation: match i {
+            1 | 5 => Vec3::new(0., 0.8, -0.6),
+            3 => twist[1].orientation,
+            _ => twist[0].orientation,
+        },
+        atom_idx: i,
+    });
+    let dense = output.total_corners as usize;
+    output.append_run(&ripple, CartoonType::Rect, &geom);
     let compact = output.compact_vertex_count;
     let backbone = u32::try_from(output.total_corners).unwrap();
     let total = backbone + 3;
@@ -1468,6 +1498,28 @@ fn gpu_indexed_cartoon_preserves_every_corner() {
     };
     let flat = extrude(false);
     let indexed = extrude(true);
+
+    let vertices: &[StdVertex] = bytemuck::cast_slice(&indexed);
+    // Each body pair has four six-corner faces: top, bottom, left, right.
+    let normal =
+        |start: usize, pair: usize, face: usize| vertices[start + pair * 24 + face * 6].normal_oct;
+    for start in [rect, arrow] {
+        // The 1-2-1 sum of the top normals is (0, -1.2, 3.6).
+        assert_eq!(normal(start, 1, 0), oct_encode([0., -1., 3.]));
+        assert_eq!(normal(start, 1, 1), oct_encode([0., 1., -3.]));
+        assert_eq!(normal(start, 1, 2), oct_encode([0., 0.8, 0.6]));
+        assert_eq!(normal(start, 0, 0), oct_encode([0., 0., 1.]));
+        assert_eq!(
+            vertices[start + 24].position,
+            vertices[nucleic + 24].position
+        );
+    }
+    assert_eq!(normal(nucleic, 1, 0), oct_encode([0., -0.6, 0.8]));
+    assert_eq!(normal(dense, 3, 0), oct_encode([0., 0., 1.]));
+    assert_eq!(normal(dense, 3, 2), normal(rect, 1, 2));
+    // The final body section must still match the fixed frame of the arrowhead.
+    assert_eq!(vertices[arrow + 24 + 2].normal_oct, normal(arrow, 2, 0));
+
     // Check the production frame and local-to-world transform on the first ring.
     for k in 0..geom.quality {
         let angle = std::f32::consts::TAU * k as f32 / geom.quality as f32;

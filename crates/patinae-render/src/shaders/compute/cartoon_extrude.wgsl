@@ -358,6 +358,30 @@ fn sheet_corners(p: vec3<f32>, n: vec3<f32>, b: vec3<f32>, hw: f32, half_thick: 
     return c;
 }
 
+// Average symmetric pairs over roughly one residue (4 angstroms) so coarse
+// samples do not blur a longer stretch of the sheet. Three pairs cover the
+// seven samples per residue at High. Near either end the window shrinks.
+fn sheet_body_normal(run: RunDescriptor, s: u32, prev: Frame, center: Frame) -> vec3<f32> {
+    let body_end = select(run.sample_end, run.sample_start + run.body_end, run.car_type == SS_ARROW);
+    let radius = min(3u, min(s - run.sample_start, body_end - s));
+    var sum = center.binormal;
+    for (var k = 1u; k <= radius; k++) {
+        let left = s - k;
+        let right = s + k;
+        let span = distance(extrude_points[left].position, center.position)
+                 + distance(extrude_points[right].position, center.position);
+        // Keep at least the 1-2-1 filter on the nearest pair.
+        let weight = max(select(0.0, 0.5, k == 1u), 1.0 - span / 4.0);
+        if weight <= 0.0 { break; }
+        var a = prev.binormal;
+        if k > 1u { a = frame_at(left, run.sample_start, run.sample_end).binormal; }
+        let b = frame_at(right, run.sample_start, run.sample_end).binormal;
+        sum += weight * (a + b);
+    }
+    // oct_encode normalizes the result. Keep the local direction on a fold.
+    return select(center.binormal, sum, dot(sum, center.binormal) > 1e-6);
+}
+
 // Emit one vertex of a face strip (4 face strips × 6 verts/quad = 24 verts/pair).
 fn emit_sheet_body_vertex(
     run: RunDescriptor,
@@ -383,6 +407,14 @@ fn emit_sheet_body_vertex(
     //   18..23 RIGHT (face normal = -normal):   tr1, tr0, br0, tr1, br0, br1
     let face = in_pair / 6u;
     let tri_v = in_pair - face * 6u;
+
+    // sheet_corner emits each interior section as s1 of the preceding pair.
+    // Positions, narrow sides and the fixed arrowhead keep the original frame.
+    var broad_normal = f1.binormal;
+    if face < 2u && run.car_type != SS_NUCLEIC_RECT {
+        broad_normal = sheet_body_normal(run, s1, f0, f1);
+    }
+
     var pos: vec3<f32>;
     var nrm: vec3<f32>;
     var atom: u32;
@@ -391,8 +423,8 @@ fn emit_sheet_body_vertex(
             switch tri_v {
                 case 0u, 3u: { pos = c0.tl; nrm = f0.binormal; atom = id0; }
                 case 1u: { pos = c0.tr; nrm = f0.binormal; atom = id0; }
-                case 2u, 4u: { pos = c1.tr; nrm = f1.binormal; atom = id1; }
-                case 5u: { pos = c1.tl; nrm = f1.binormal; atom = id1; }
+                case 2u, 4u: { pos = c1.tr; nrm = broad_normal; atom = id1; }
+                case 5u: { pos = c1.tl; nrm = broad_normal; atom = id1; }
                 default: { pos = c0.tl; nrm = f0.binormal; atom = id0; }
             }
         }
@@ -400,8 +432,8 @@ fn emit_sheet_body_vertex(
             switch tri_v {
                 case 0u, 3u: { pos = c0.br; nrm = -f0.binormal; atom = id0; }
                 case 1u: { pos = c0.bl; nrm = -f0.binormal; atom = id0; }
-                case 2u, 4u: { pos = c1.bl; nrm = -f1.binormal; atom = id1; }
-                case 5u: { pos = c1.br; nrm = -f1.binormal; atom = id1; }
+                case 2u, 4u: { pos = c1.bl; nrm = -broad_normal; atom = id1; }
+                case 5u: { pos = c1.br; nrm = -broad_normal; atom = id1; }
                 default: { pos = c0.br; nrm = -f0.binormal; atom = id0; }
             }
         }
