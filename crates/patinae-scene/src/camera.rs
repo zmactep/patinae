@@ -610,6 +610,48 @@ impl Camera {
         view.clip_back = (center + half).max(view.clip_front.next_up());
     }
 
+    /// Fit both clip planes to world-space points at the current camera pose.
+    ///
+    /// Returns `None` if no finite depths produce a usable interval. The caller
+    /// can apply the view with [`Self::set_view`] after the selection borrow ends.
+    pub fn clipped_to_points(
+        &self,
+        points: impl IntoIterator<Item = Vec3>,
+        padding: f32,
+    ) -> Option<SceneView> {
+        let mut view = self.current_view();
+        // Depth is negative view-space Z, before projection.
+        let m = view.view_matrix().data;
+        let axis = Vec3::new(-m[2], -m[6], -m[10]);
+        let mut nearest = f32::INFINITY;
+        let mut farthest = f32::NEG_INFINITY;
+        for point in points {
+            let depth = axis.dot(point) - m[14];
+            if depth.is_finite() {
+                nearest = nearest.min(depth);
+                farthest = farthest.max(depth);
+            }
+        }
+        if !nearest.is_finite() || !padding.is_finite() {
+            return None;
+        }
+        let mut near = nearest - padding;
+        let mut far = farthest + padding;
+        // Keep a one-angstrom slice even for a single atom or a negative buffer.
+        if far - near < 1.0 {
+            let center = nearest.midpoint(farthest);
+            near = center - 0.5;
+            far = center + 0.5;
+        }
+        near = near.max(Self::MIN_NEAR);
+        if !far.is_finite() || far <= near {
+            return None;
+        }
+        view.clip_front = near;
+        view.clip_back = far;
+        Some(view)
+    }
+
     /// Center a clipping slab of the requested thickness on the rotation pivot.
     pub fn set_slab(&mut self, thickness: f32) {
         self.set_slab_bounds(self.view.position.z, thickness * 0.5, Self::MIN_NEAR);
@@ -949,6 +991,36 @@ pub fn normalize_matrix(m: &mut Mat4) {
         for v in &mut m.data {
             *v /= w;
         }
+    }
+}
+
+#[test]
+fn clip_atoms_keeps_the_near_limit_and_existing_scroll_minimum() {
+    let mut camera = Camera::new();
+    let view = camera
+        .clipped_to_points([Vec3::new(0., 0., 49.75)], 0.)
+        .unwrap();
+    assert_eq!((view.clip_front, view.clip_back), (Camera::MIN_NEAR, 0.75));
+
+    camera.set_view(camera.clipped_to_points([Vec3::default()], 0.).unwrap());
+    camera.scale_slab(0.96);
+    assert_eq!(
+        (camera.view().clip_front, camera.view().clip_back),
+        (48., 52.)
+    );
+}
+
+#[test]
+fn clip_atoms_limits_the_front_plane_and_rejects_unusable_depths() {
+    let camera = Camera::new();
+    let point = |z| Vec3::new(0., 0., z);
+    let view = camera
+        .clipped_to_points([point(f32::NAN), point(49.)], 2.)
+        .unwrap();
+    assert_eq!((view.clip_front, view.clip_back), (Camera::MIN_NEAR, 3.));
+
+    for z in [f32::NAN, f32::INFINITY, 60.] {
+        assert!(camera.clipped_to_points([point(z)], 2.).is_none());
     }
 }
 

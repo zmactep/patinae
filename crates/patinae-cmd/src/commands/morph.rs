@@ -4,7 +4,7 @@ use patinae_mol::morph::{morph, Endpoint, Options};
 use patinae_scene::MoleculeObject;
 use patinae_select::SelectionResult;
 
-use super::selecting::visit_selected_instances_at_state;
+use super::selecting;
 use crate::args::{ArgValue, ParsedCommand};
 use crate::command::{ArgHint, Command, CommandContext, CommandRegistry, ViewerLike};
 use crate::command_help;
@@ -126,23 +126,20 @@ struct Selection<'a> {
 
 impl<'a> Selection<'a> {
     fn read(viewer: &'a dyn ViewerLike, expr: &str, state: Option<usize>) -> CmdResult<Self> {
-        let mut found = None;
-        let mut ambiguous = false;
-        visit_selected_instances_at_state(viewer, expr, state, |name, _, copy, atoms| {
-            if atoms.any() {
-                ambiguous |= found.replace((name.to_owned(), copy, atoms)).is_some();
-            }
-        })?;
-        if ambiguous {
+        let mut rows = selecting::query(viewer, expr, state)?
+            .into_rows()
+            .filter(|(_, _, atoms)| atoms.any());
+        let (name, copy, atoms) = rows
+            .next()
+            .ok_or_else(|| CmdError::selection(format!("no atoms match '{expr}'")))?;
+        if rows.next().is_some() {
             return Err(CmdError::selection(format!(
                 "'{expr}' spans multiple objects or assembly copies"
             )));
         }
-        let (name, copy, atoms) =
-            found.ok_or_else(|| CmdError::selection(format!("no atoms match '{expr}'")))?;
         let object = viewer
             .objects()
-            .get_molecule(&name)
+            .get_molecule(name)
             .ok_or_else(|| CmdError::object_not_found(name))?;
         Ok(Self {
             object,
@@ -377,6 +374,29 @@ mod tests {
         assert_eq!(out.bond_count(), 1);
         assert_eq!(out.get_coord(AtomIndex(0), 2), Some(Vec3::new(1., 0., 0.)));
     }
+}
+
+#[test]
+fn morph_rejects_multiple_copies_of_one_source() {
+    use patinae_mol::{InstanceGroup, InstanceTable, ObjectInstance, IDENTITY_INSTANCE};
+    use patinae_scene::{Object, Session};
+
+    let mut s = Session::new();
+    let mut mol = tests::ligand("mol", ["C1", "C2"]);
+    mol.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup::default()],
+        copies: vec![
+            ObjectInstance {
+                group: 0,
+                transform: IDENTITY_INSTANCE
+            };
+            2
+        ],
+    });
+    s.registry.add(mol);
+    let error = tests::run(&mut s, "morph out, mol, (mol and instance 1), 1").unwrap_err();
+    assert!(error.to_string().contains("spans multiple"), "{error}");
+    assert!(!s.registry.contains("out"));
 }
 
 #[test]

@@ -14,7 +14,7 @@ use patinae_scene::{DirtyFlags, MoleculeObject, ObjectRegistry};
 use patinae_select::SelectionResult;
 
 use crate::command::ViewerLike;
-use crate::commands::selecting::{evaluate_selection, visit_selected_instances};
+use crate::commands::selecting::{self, evaluate_selection};
 use crate::error::{CmdError, CmdResult};
 
 // ============================================================================
@@ -224,10 +224,15 @@ pub fn selection_extent(
     viewer: &dyn ViewerLike,
     selection: &str,
 ) -> CmdResult<Option<(Vec3, Vec3)>> {
+    let selected = selecting::query(viewer, selection, None)?;
+    Ok(coord_extent(selected.world_coords(false)))
+}
+
+pub(crate) fn coord_extent(coords: impl Iterator<Item = Vec3>) -> Option<(Vec3, Vec3)> {
     let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
     let mut max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
     let mut has_coords = false;
-    visit_selection_coords(viewer, selection, |coord| {
+    for coord in coords {
         min.x = min.x.min(coord.x);
         min.y = min.y.min(coord.y);
         min.z = min.z.min(coord.z);
@@ -235,32 +240,16 @@ pub fn selection_extent(
         max.y = max.y.max(coord.y);
         max.z = max.z.max(coord.z);
         has_coords = true;
-    })?;
-    Ok(has_coords.then_some((min, max)))
+    }
+    has_coords.then_some((min, max))
 }
 
 /// Collect all 3D coordinates of atoms matching a selection expression
 /// from the current coordinate state of each molecule.
 pub fn collect_selection_coords(viewer: &dyn ViewerLike, selection: &str) -> CmdResult<Vec<Vec3>> {
-    let mut coords = Vec::new();
-
-    visit_selection_coords(viewer, selection, |coord| coords.push(coord))?;
-    Ok(coords)
-}
-
-/// Consume world coordinates without constructing persistent atom identities.
-pub(crate) fn visit_selection_coords(
-    viewer: &dyn ViewerLike,
-    selection: &str,
-    mut visit: impl FnMut(Vec3),
-) -> CmdResult {
-    visit_selected_instances(viewer, selection, |_, object, instance, atoms| {
-        for atom in atoms.indices() {
-            if let Some(coord) = object.instance_world_coord(atom, instance) {
-                visit(coord);
-            }
-        }
-    })
+    Ok(selecting::query(viewer, selection, None)?
+        .world_coords(false)
+        .collect())
 }
 
 #[cfg(test)]

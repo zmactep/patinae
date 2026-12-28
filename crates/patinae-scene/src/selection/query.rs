@@ -1,8 +1,9 @@
 //! Resolve names and coordinates once for a selection over the scene.
 
 use ahash::AHashMap;
+use lin_alg::f32::Vec3;
 use patinae_mol::AtomIndex;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 
 use patinae_select::{
     format_exact_selector_value, parse, EvalContext, SelectionExpr, SelectionOptions,
@@ -40,9 +41,8 @@ struct Bindings<'a, 'e> {
     labels: AtomLabels<'a>,
 }
 
-/// One physical copy: its evaluation context and where its coordinates live.
+/// One physical copy and the coordinate state used to evaluate it.
 struct Row<'a> {
-    ctx: EvalContext<'a>,
     name: &'a str,
     object: &'a MoleculeObject,
     copy: Option<u32>,
@@ -50,14 +50,8 @@ struct Row<'a> {
     local: bool,
 }
 
-impl<'a> Borrow<EvalContext<'a>> for Row<'a> {
-    fn borrow(&self) -> &EvalContext<'a> {
-        &self.ctx
-    }
-}
-
 impl Row<'_> {
-    fn position(&self, atom: AtomIndex) -> Option<lin_alg::f32::Vec3> {
+    fn position(&self, atom: AtomIndex) -> Option<Vec3> {
         if self.local {
             self.object.molecule().get_coord(atom, self.state)
         } else {
@@ -69,8 +63,10 @@ impl Row<'_> {
 
 /// One source-indexed mask per physical copy, in registry order.
 pub struct SceneSelection<'a> {
-    /// Object, zero-based assembly copy (if any), and local atom indices.
-    rows: Vec<(&'a str, Option<u32>, SelectionResult)>,
+    rows: Vec<Row<'a>>,
+    // Keep the evaluator's masks in row order without repacking or cloning them.
+    masks: Vec<SelectionResult>,
+    explicit_state: bool,
     // Assemblies with no copies have a source table but no physical row.
     empty_objects: Vec<(usize, &'a str, usize)>,
     /// Bindings used when retaining a printable definition of a saved selection.
@@ -80,13 +76,45 @@ pub struct SceneSelection<'a> {
 impl<'a> SceneSelection<'a> {
     /// Yields source masks in registry order, then by zero-based copy number.
     pub fn into_rows(self) -> impl Iterator<Item = (&'a str, Option<u32>, SelectionResult)> {
-        self.rows.into_iter()
+        self.rows
+            .into_iter()
+            .zip(self.masks)
+            .map(|(row, atoms)| (row.name, row.copy, atoms))
+    }
+
+    /// Iterate selected atom centers in world space, preserving assembly copies.
+    ///
+    /// Read the displayed state or the explicit state resolved for each object.
+    /// With `all_states`, visit every state without reevaluating membership.
+    pub fn world_coords(&self, all_states: bool) -> impl Iterator<Item = Vec3> + '_ {
+        self.rows
+            .iter()
+            .zip(&self.masks)
+            .flat_map(move |(row, atoms)| {
+                let states = if all_states {
+                    0..row.object.molecule().state_count()
+                } else {
+                    // A deleted display state must not silently select the last frame.
+                    let state = if self.explicit_state {
+                        row.state
+                    } else {
+                        row.object.display_state()
+                    };
+                    state..state + 1
+                };
+                atoms.indices().flat_map(move |atom| {
+                    states.clone().filter_map(move |state| {
+                        row.object.instance_world_coord_at(atom, row.copy, state)
+                    })
+                })
+            })
     }
 
     /// Project only at the boundary of a source-indexed consumer.
     pub fn project(self) -> Vec<(String, SelectionResult)> {
         let mut results: Vec<(String, SelectionResult)> = Vec::with_capacity(self.rows.len());
-        for (name, _, atoms) in self.rows {
+        for (row, atoms) in self.rows.into_iter().zip(self.masks) {
+            let name = row.name;
             if let Some((_, prev)) = results.last_mut().filter(|(n, _)| n == name) {
                 prev.union_with(&atoms);
             } else {
@@ -252,6 +280,7 @@ impl<'a> SelectionQuery<'a> {
             }
         }
         let mut rows = Vec::with_capacity(self.registry.len());
+        let mut contexts = Vec::with_capacity(self.registry.len());
         let mut empty_objects = Vec::new();
         let molecules = self
             .registry
@@ -301,8 +330,8 @@ impl<'a> SelectionQuery<'a> {
                 }
                 let local = copy.is_none()
                     && object.state().transform.data == lin_alg::f32::Mat4::new_identity().data;
+                contexts.push(ctx);
                 rows.push(Row {
-                    ctx,
                     name,
                     object,
                     copy,
@@ -311,22 +340,18 @@ impl<'a> SelectionQuery<'a> {
                 });
             }
         }
-        let mut result = SceneSelection {
-            rows: Vec::new(),
+        let masks = if rows.is_empty() {
+            Vec::new()
+        } else {
+            patinae_select::evaluate_scene(expr, &contexts, |i, atom| rows[i].position(atom))
+                .map_err(|e| e.to_string())?
+        };
+        Ok(SceneSelection {
+            rows,
+            masks,
+            explicit_state: state.is_some(),
             empty_objects,
             aliases,
-        };
-        if rows.is_empty() {
-            return Ok(result);
-        }
-        let masks =
-            patinae_select::evaluate_scene(expr, &rows, |row, atom| rows[row].position(atom))
-                .map_err(|e| e.to_string())?;
-        result.rows = rows
-            .into_iter()
-            .zip(masks)
-            .map(|(row, atoms)| (row.name, row.copy, atoms))
-            .collect();
-        Ok(result)
+        })
     }
 }

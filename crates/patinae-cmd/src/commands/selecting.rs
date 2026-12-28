@@ -44,7 +44,7 @@ pub fn select_with_context(
     Ok((count, results))
 }
 
-fn query<'a>(
+pub(crate) fn query<'a>(
     viewer: &'a dyn ViewerLike,
     selection: &str,
     state: Option<usize>,
@@ -54,31 +54,6 @@ fn query<'a>(
         .selection_query()
         .evaluate(selection, state)
         .map_err(|message| CmdError::invalid_arg("selection", message))
-}
-
-/// Visit physical atoms, retaining assembly copies until the consumer decides
-/// whether to project them. Evaluation finishes before any callback is invoked.
-pub(crate) fn visit_selected_instances(
-    viewer: &dyn ViewerLike,
-    selection: &str,
-    visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
-) -> CmdResult {
-    visit_selected_instances_at_state(viewer, selection, None, visit)
-}
-
-/// Read coordinates from an explicit state without changing the displayed frame.
-pub(crate) fn visit_selected_instances_at_state(
-    viewer: &dyn ViewerLike,
-    selection: &str,
-    state: Option<usize>,
-    mut visit: impl FnMut(&str, &patinae_scene::MoleculeObject, Option<u32>, SelectionResult),
-) -> CmdResult {
-    for (name, copy, atoms) in query(viewer, selection, state)?.into_rows() {
-        if let Some(object) = viewer.objects().get_molecule(name) {
-            visit(name, object, copy, atoms);
-        }
-    }
-    Ok(())
 }
 
 fn store_selection(
@@ -95,23 +70,38 @@ fn store_selection(
     Ok(count)
 }
 
-/// One-based `state` argument; `-1` and `0` keep each object's displayed state.
-fn state_arg(args: &ParsedCommand) -> CmdResult<Option<usize>> {
-    let invalid = || {
-        CmdError::invalid_arg(
-            "state",
-            "expected a one-based state number, or -1 for the displayed state",
-        )
-    };
-    let n: i64 = match args.arg(5, "state") {
-        None | Some(ArgValue::None) => return Ok(None),
+/// Coordinate states to visit after resolving a selection.
+#[derive(Clone, Copy)]
+pub(super) enum SelectionState {
+    All,
+    Displayed,
+    Index(usize),
+}
+
+impl SelectionState {
+    /// Even for an all-state extent, resolve membership once at the displayed state.
+    pub(super) fn query_index(self) -> Option<usize> {
+        match self {
+            Self::All | Self::Displayed => None,
+            Self::Index(index) => Some(index),
+        }
+    }
+}
+
+pub(super) fn selection_state(args: &ParsedCommand, pos: usize) -> CmdResult<SelectionState> {
+    let invalid = || CmdError::invalid_arg("state", "expected -1, 0, or a one-based state number");
+    let n: i64 = match args.arg(pos, "state") {
+        None | Some(ArgValue::None) => 0,
         Some(ArgValue::Int(n)) => *n,
         Some(ArgValue::String(text)) => text.trim().parse().map_err(|_| invalid())?,
         Some(_) => return Err(invalid()),
     };
     match n {
-        -1 | 0 => Ok(None),
-        1.. => usize::try_from(n - 1).map(Some).map_err(|_| invalid()),
+        -1 => Ok(SelectionState::Displayed),
+        0 => Ok(SelectionState::All),
+        1.. => usize::try_from(n - 1)
+            .map(SelectionState::Index)
+            .map_err(|_| invalid()),
         _ => Err(invalid()),
     }
 }
@@ -185,7 +175,8 @@ impl Command for SelectCommand {
             .str_arg(1, "selection")
             .ok_or_else(|| CmdError::missing_argument("selection".to_string()))?;
 
-        let count = store_selection(ctx.viewer, name, selection, state_arg(args)?)?;
+        let state = selection_state(args, 5)?.query_index();
+        let count = store_selection(ctx.viewer, name, selection, state)?;
         if !ctx.quiet {
             ctx.print(&format!(
                 " Selector: selection \"{name}\" defined with {count} atoms."
@@ -341,13 +332,13 @@ pub fn evaluate_atom_anchors(
     selection: &str,
 ) -> CmdResult<Vec<patinae_scene::AtomAnchor>> {
     let mut anchors = Vec::new();
-    visit_selected_instances(viewer, selection, |name, _, instance, atoms| {
+    for (name, instance, atoms) in query(viewer, selection, None)?.into_rows() {
         anchors.extend(
             atoms
                 .indices()
                 .map(|index| patinae_scene::AtomAnchor::with_instance(name, index, instance)),
         );
-    })?;
+    }
     Ok(anchors)
 }
 

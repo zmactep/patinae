@@ -6,13 +6,13 @@ use lin_alg::f32::{Mat4, Vec3};
 use patinae_algos::svd3;
 use patinae_scene::Object;
 
-use crate::args::ParsedCommand;
+use super::selecting::{self, selection_state, SelectionState};
+use crate::args::{ArgValue, ParsedCommand};
 use crate::command::{ArgHint, Command, CommandContext, CommandRegistry, ViewerLike};
 use crate::command_help;
 use crate::error::{CmdError, CmdResult};
 use crate::helpers::{
-    collect_selection_coords, resolve_object_names, selection_extent, visit_selection_coords,
-    ResolvedNames,
+    collect_selection_coords, coord_extent, resolve_object_names, selection_extent, ResolvedNames,
 };
 
 /// Apply an axis-angle rotation to the camera's rotation matrix.
@@ -113,15 +113,15 @@ impl Command for ZoomCommand {
             ResolvedNames::Unresolved => {}
         }
 
-        let (min, max) = selection_extent(ctx.viewer, selection)?
+        let selected = selecting::query(ctx.viewer, selection, None)?;
+        let (min, max) = coord_extent(selected.world_coords(false))
             .ok_or_else(|| CmdError::selection(format!("No atoms matching '{selection}'")))?;
         if complete {
-            // Use the same displayed instances and world space as the bounding box.
             let center = (min + max) * 0.5;
-            let mut radius_sq = 0.0_f32;
-            visit_selection_coords(ctx.viewer, selection, |coord| {
-                radius_sq = radius_sq.max((coord - center).magnitude_squared());
-            })?;
+            let radius_sq = selected
+                .world_coords(false)
+                .map(|coord| (coord - center).magnitude_squared())
+                .fold(0.0, f32::max);
             ctx.viewer.zoom_to_sphere(center, radius_sq.sqrt(), buffer);
         } else {
             ctx.viewer.zoom_to(min, max, buffer);
@@ -439,6 +439,31 @@ impl Command for ResetCommand {
 
 struct ClipCommand;
 
+fn clip_atoms(viewer: &mut dyn ViewerLike, args: &ParsedCommand, distance: f32) -> CmdResult {
+    let selection = match args.arg(2, "selection") {
+        None | Some(ArgValue::None) => "all",
+        Some(ArgValue::String(text)) if text.trim().is_empty() => "all",
+        Some(ArgValue::String(text)) => text.as_str(),
+        _ => {
+            return Err(CmdError::invalid_arg(
+                "selection",
+                "expected an atom selection",
+            ))
+        }
+    };
+    let state = selection_state(args, 3)?;
+    let selected = selecting::query(viewer, selection, state.query_index())?;
+    let points = selected.world_coords(matches!(state, SelectionState::All));
+    let view = viewer
+        .camera()
+        .clipped_to_points(points, distance)
+        .ok_or_else(|| {
+            CmdError::selection(format!("No usable clipping interval for '{selection}'"))
+        })?;
+    viewer.camera_mut().set_view(view);
+    Ok(())
+}
+
 impl Command for ClipCommand {
     fn name(&self) -> &str {
         "clip"
@@ -455,24 +480,28 @@ impl Command for ClipCommand {
                 "far: adjust far clipping plane",
                 "move: move both planes",
                 "slab: set thickness around the rotation center",
-                "atoms: clip to atoms",
+                "atoms: pad the depth range of selected atom centers on both sides",
             ],
-            { "distance", "float", "clipping distance adjustment" },
+            { "distance", "float", "distance in angstroms (per-side padding for atoms)" },
         ]
         OPTIONAL [
-            { "selection", "string", "selection for reference", "all" },
+            { "selection", "string", "reference atoms for atoms mode", "all" },
+            { "state", "integer", "atoms mode: 0 = all states, -1 = displayed, positive = one-based state", "0" },
         ]
         EXAMPLES [
             "clip near, -5",
             "clip far, 10",
             "clip slab, 20",
+            "clip atoms, 5, organic",
+            "clip atoms, 2, chain A, state=-1",
         ]
     }
 
     fn arg_hints(&self) -> &[ArgHint] {
         &[
-            ArgHint::Keywords(&["near", "far", "move", "slab"]),
+            ArgHint::Keywords(&["near", "far", "move", "slab", "atoms"]),
             ArgHint::None,
+            ArgHint::Selection,
         ]
     }
 
@@ -499,6 +528,7 @@ impl Command for ClipCommand {
             "near" => ctx.viewer.camera_mut().adjust_clip(distance, 0.),
             "far" => ctx.viewer.camera_mut().adjust_clip(0., distance),
             "move" => ctx.viewer.camera_mut().adjust_clip(distance, distance),
+            "atoms" => clip_atoms(ctx.viewer, args, distance)?,
             "slab" if distance > 0. => ctx.viewer.camera_mut().set_slab(distance),
             "slab" => {
                 return Err(CmdError::invalid_arg(
@@ -1294,6 +1324,169 @@ fn viewport_frames_orient_and_zoom_without_a_renderer() {
         assert!(viewer.camera().view().position.z > wide * 1.7, "{command}");
         assert_eq!(viewer.viewport_size(), (1080, 1920));
     }
+}
+
+#[test]
+fn clip_atoms_fits_selected_depths_in_the_current_view() {
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut framing_session(),
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    executor
+        .do_(
+            &mut viewer,
+            "set_view (0,0,1, 0,1,0, -1,0,0, 3,4,50, 2,1,0, 5,10,30)",
+        )
+        .unwrap();
+    let mut expected = viewer.camera().current_view();
+    // Depth is 50 - (x - 2). Both selected centers lie outside the old slab.
+    expected.clip_front = 42. - 3.;
+    expected.clip_back = 52. + 3.;
+    viewer.session.viewport_image = Some(patinae_scene::ViewportImage {
+        data: vec![255; 4],
+        width: 1,
+        height: 1,
+    });
+    *viewer.needs_redraw = false;
+    for _ in 0..2 {
+        executor
+            .do_(&mut viewer, "clip atoms, 3, index 1+2")
+            .unwrap();
+        assert_eq!(
+            viewer.camera().current_view().to_pymol_array(),
+            expected.to_pymol_array()
+        );
+        assert!(viewer.get_viewport_image().is_none());
+        assert!(*viewer.needs_redraw);
+    }
+}
+
+#[test]
+fn clip_atoms_resolves_copies_and_states_without_changing_the_frame() {
+    use patinae_mol::{
+        Atom, CoordSet, Element, InstanceGroup, InstanceTable, ObjectInstance, ObjectMolecule,
+        IDENTITY_INSTANCE,
+    };
+    use patinae_scene::MoleculeObject;
+
+    let mut session = framing_session();
+    let mol = session.registry.get_molecule_mut("mol").unwrap();
+    mol.molecule_mut()
+        .add_coord_set(CoordSet::from_vec3(&[Vec3::new(0., 0., -8.); 4]));
+    assert!(mol.set_display_state(1));
+    let mut fixed = ObjectMolecule::new("fixed");
+    fixed.add_atom(Atom::new("N", Element::Nitrogen));
+    fixed.add_coord_set(CoordSet::from_vec3(&[Vec3::default()]));
+    let mut fixed = MoleculeObject::new(fixed);
+    fixed.state_mut().transform.data[14] = 2.;
+    fixed.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup::default()],
+        copies: [20., 3.]
+            .map(|z| {
+                let mut transform = IDENTITY_INSTANCE;
+                transform[3][2] = z;
+                ObjectInstance {
+                    group: 0,
+                    transform,
+                }
+            })
+            .into(),
+    });
+    session.registry.add(fixed);
+    // State 3 exists in the scene. The shorter trajectory keeps its last state.
+    let mut longer = ObjectMolecule::new("longer");
+    longer.add_atom(Atom::new("C", Element::Carbon));
+    for z in [0., 1., 2.] {
+        longer.add_coord_set(CoordSet::from_vec3(&[Vec3::new(0., 0., z)]));
+    }
+    session.registry.add(MoleculeObject::new(longer));
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    executor
+        .do_(&mut viewer, "select saved, model fixed and instance 2")
+        .unwrap();
+    for (command, near, far) in [
+        ("clip atoms, 1", 27., 59.),
+        ("clip atoms, 1, mol and z < 0, 0", 49., 59.),
+        ("clip atoms, 1, mol, -1", 57., 59.),
+        ("clip atoms, 1, mol and z = 0, 1", 49., 51.),
+        ("clip atoms, 1, (mol or longer) and present, 3", 47., 59.),
+        (
+            "clip atoms, distance=1, selection=saved or mol, state=2",
+            44.,
+            59.,
+        ),
+        ("clip atoms, 0, saved", 44.5, 45.5),
+        ("clip atoms, -2, mol", 52., 56.),
+        ("clip atoms, -10, mol", 53.5, 54.5),
+    ] {
+        executor
+            .do_(&mut viewer, command)
+            .unwrap_or_else(|e| panic!("{command}: {e}"));
+        let view = viewer.camera().view();
+        assert_eq!((view.clip_front, view.clip_back), (near, far), "{command}");
+        assert_eq!(
+            viewer
+                .objects()
+                .get_molecule("mol")
+                .unwrap()
+                .display_state(),
+            1
+        );
+    }
+
+    // A deleted display state has no coordinates. An explicit state still
+    // follows the query's fallback for a shorter trajectory.
+    executor.do_(&mut viewer, "delete_states mol, 2").unwrap();
+    assert!(executor.do_(&mut viewer, "clip atoms, 1, mol, -1").is_err());
+    executor.do_(&mut viewer, "clip atoms, 1, mol, 2").unwrap();
+    let view = viewer.camera().view();
+    assert_eq!((view.clip_front, view.clip_back), (49., 51.));
+}
+
+#[test]
+fn clip_atoms_only_commits_a_valid_fit_at_the_displayed_pose() {
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut framing_session(),
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    let mut target = viewer.camera().current_view();
+    target.position.z = 10.;
+    viewer.camera_mut().animate_to(target, 1.);
+    assert!(viewer.camera_mut().update(0.5));
+    let before = viewer.camera().current_view();
+    let mut executor = crate::CommandExecutor::new();
+    for command in [
+        "clip atoms, 1, none",
+        "clip atoms, 1, missing_object",
+        "clip atoms, 1, all, 2",
+        "clip atoms, 1, state=-2",
+        "clip atoms, 1, state=1.5",
+        "clip atoms, nan",
+    ] {
+        assert!(executor.do_(&mut viewer, command).is_err(), "{command}");
+        assert!(viewer.camera().is_animating());
+        assert_eq!(
+            viewer.camera().current_view().to_pymol_array(),
+            before.to_pymol_array()
+        );
+        assert!(!*viewer.needs_redraw);
+    }
+    executor.do_(&mut viewer, "clip atoms, 2").unwrap();
+    assert!(!viewer.camera().is_animating());
+    let view = viewer.camera().view();
+    assert_eq!(view.position, before.position);
+    assert_eq!((view.clip_front, view.clip_back), (28., 32.));
 }
 
 #[test]
