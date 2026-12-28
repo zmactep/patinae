@@ -4,6 +4,7 @@
 //! Supports view interpolation, object state changes, and command execution.
 
 use ahash::AHashMap;
+use lin_alg::f32::Vec3;
 use serde::{Deserialize, Serialize};
 use web_time::Duration;
 
@@ -585,8 +586,7 @@ impl Movie {
 
     /// Get the view for the current frame.
     ///
-    /// Prefers precomputed interpolated views. Falls back to per-frame views
-    /// or simple linear interpolation between adjacent frames.
+    /// Prefers precomputed views and falls back to the stored frame view.
     pub fn interpolated_view(&self) -> Option<SceneView> {
         if self.frames.is_empty() {
             return None;
@@ -693,166 +693,37 @@ impl Movie {
     // Keyframe Interpolation
     // =========================================================================
 
-    /// Compute smooth interpolated views for all frames between keyframes.
-    ///
-    /// Uses Catmull-Rom cubic Hermite splines for position/origin/clip/fov
-    /// and quaternion SLERP for rotation.
+    /// Precompute camera views using frame-time Hermite and spherical cubic curves.
     pub fn interpolate_keyframes(&mut self, loop_movie: bool) {
         let n = self.frames.len();
-        if n == 0 {
-            return;
-        }
-
-        // Collect camera keyframe indices and views
-        let keyframes: Vec<(usize, SceneView)> = self
-            .frames
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_camera_keyframe && f.view.is_some())
-            .map(|(i, f)| (i, f.view.clone().unwrap()))
-            .collect();
-
-        if keyframes.is_empty() {
-            self.precomputed_views = vec![None; n];
-            return;
-        }
-
-        // Single keyframe: all frames get that view
-        if keyframes.len() == 1 {
-            let view = &keyframes[0].1;
-            self.precomputed_views = vec![Some(view.clone()); n];
-            return;
-        }
-
-        let mut views: Vec<Option<SceneView>> = vec![None; n];
-
-        // Extract quaternions and scalar data for each keyframe
-        let kf_quats: Vec<Quat> = keyframes
-            .iter()
-            .map(|(_, v)| Quat::from_mat4(&v.rotation).normalized())
-            .collect();
-
-        let kf_count = keyframes.len();
-
-        // Interpolate between each consecutive pair of keyframes
-        for seg in 0..kf_count {
-            let next_seg = if seg + 1 < kf_count {
-                seg + 1
-            } else if loop_movie {
-                0 // wrap around
-            } else {
-                break; // no more segments
-            };
-
-            let (start_frame, ref start_view) = keyframes[seg];
-            let (end_frame, ref end_view) = keyframes[next_seg];
-
-            // Compute span (number of frames in this segment)
-            let span = if end_frame > start_frame {
-                end_frame - start_frame
-            } else if loop_movie && next_seg == 0 {
-                // Wrap-around: frames from start to end of movie, then from 0 to end_frame
-                n - start_frame + end_frame
-            } else {
-                continue;
-            };
-
-            if span == 0 {
-                continue;
-            }
-
-            // Get tangent control points for Catmull-Rom
-            let prev_seg = if seg > 0 {
-                seg - 1
-            } else if loop_movie {
-                kf_count - 1
-            } else {
-                seg
-            };
-            let next_next_seg = if next_seg + 1 < kf_count {
-                next_seg + 1
-            } else if loop_movie {
-                0
-            } else {
-                next_seg
-            };
-
-            let prev_view = &keyframes[prev_seg].1;
-            let next_next_view = &keyframes[next_next_seg].1;
-
-            // Catmull-Rom tangents for position
-            let m0_pos = quat::catmull_rom_tangent_vec3(&prev_view.position, &end_view.position);
-            let m1_pos =
-                quat::catmull_rom_tangent_vec3(&start_view.position, &next_next_view.position);
-
-            // Catmull-Rom tangents for origin
-            let m0_org = quat::catmull_rom_tangent_vec3(&prev_view.origin, &end_view.origin);
-            let m1_org = quat::catmull_rom_tangent_vec3(&start_view.origin, &next_next_view.origin);
-
-            // Scalar tangents
-            let m0_cf = quat::catmull_rom_tangent(prev_view.clip_front, end_view.clip_front);
-            let m1_cf = quat::catmull_rom_tangent(start_view.clip_front, next_next_view.clip_front);
-            let m0_cb = quat::catmull_rom_tangent(prev_view.clip_back, end_view.clip_back);
-            let m1_cb = quat::catmull_rom_tangent(start_view.clip_back, next_next_view.clip_back);
-            let m0_fov = quat::catmull_rom_tangent(prev_view.fov, end_view.fov);
-            let m1_fov = quat::catmull_rom_tangent(start_view.fov, next_next_view.fov);
-
-            let q0 = &kf_quats[seg];
-            let q1 = &kf_quats[next_seg];
-
-            for step in 0..=span {
-                let frame_idx = (start_frame + step) % n;
-                let t = step as f32 / span as f32;
-
-                let position = quat::hermite_vec3(
-                    &start_view.position,
-                    &m0_pos,
-                    &end_view.position,
-                    &m1_pos,
-                    t,
-                );
-                let origin =
-                    quat::hermite_vec3(&start_view.origin, &m0_org, &end_view.origin, &m1_org, t);
-                let clip_front =
-                    quat::hermite(start_view.clip_front, m0_cf, end_view.clip_front, m1_cf, t);
-                let clip_back =
-                    quat::hermite(start_view.clip_back, m0_cb, end_view.clip_back, m1_cb, t);
-                let fov = quat::hermite(start_view.fov, m0_fov, end_view.fov, m1_fov, t);
-
-                let rotation = Quat::slerp(q0, q1, t).to_mat4();
-
-                views[frame_idx] = Some(SceneView {
-                    rotation,
-                    position,
-                    origin,
-                    clip_front,
-                    clip_back,
-                    fov,
-                });
+        let views = &mut self.precomputed_views;
+        views.clear();
+        views.resize(n, None);
+        let mut keys = Vec::new();
+        for (frame, f) in self.frames.iter().enumerate() {
+            if let Some(view) = f.view.as_ref().filter(|_| f.is_camera_keyframe) {
+                views[frame] = Some(view.clone());
+                keys.push((frame, view));
             }
         }
 
-        // Fill frames before the first keyframe (hold first keyframe view)
-        let first_kf_frame = keyframes[0].0;
-        let first_view = keyframes[0].1.clone();
-        for view in views.iter_mut().take(first_kf_frame) {
-            if view.is_none() {
-                *view = Some(first_view.clone());
-            }
+        let Some(&(first, start)) = keys.first() else {
+            return;
+        };
+        if keys.len() == 1 {
+            views.fill(Some(start.clone()));
+            return;
         }
-
-        // Fill frames after the last keyframe (hold last keyframe view)
+        let (last, end) = keys[keys.len() - 1];
         if !loop_movie {
-            let last_kf_frame = keyframes[kf_count - 1].0;
-            let last_view = keyframes[kf_count - 1].1.clone();
-            for view in views.iter_mut().take(n).skip(last_kf_frame + 1) {
-                if view.is_none() {
-                    *view = Some(last_view.clone());
-                }
-            }
+            views[..first].fill(Some(start.clone()));
+            views[last + 1..].fill(Some(end.clone()));
         }
-
-        self.precomputed_views = views;
+        // Dense, baked tracks already contain every view in their range.
+        let range = if loop_movie { n } else { last - first + 1 };
+        if keys.len() < range {
+            interpolate_camera(&keys, loop_movie, views);
+        }
     }
 
     /// Compute smooth interpolated object transforms for all frames between keyframes.
@@ -1078,6 +949,492 @@ impl Movie {
         self.rock_offset = next_offset;
         delta
     }
+}
+
+// Keep the transformed channels in f64 until the final conversion to SceneView:
+// log/exp and subtracting nearby clipping distances would otherwise lose precision.
+type CameraChannels = [f64; 9];
+
+// Coordinates for the entire track. Switching coordinate systems at a key
+// would make its incoming and outgoing derivatives incompatible.
+struct CameraSpace {
+    log_distance: bool,
+    log_fov: bool,
+    relative_clip: bool,
+}
+
+impl CameraSpace {
+    fn for_keys(keys: &[(usize, &SceneView)], segments: usize) -> Self {
+        let mut relative_clip = true;
+        for i in 0..segments {
+            let a = keys[i].1;
+            let b = keys[(i + 1) % keys.len()].1;
+            if a.position.z != b.position.z
+                && (a.clip_front == b.clip_front || a.clip_back == b.clip_back)
+            {
+                relative_clip = false;
+                break;
+            }
+            // Bound the near plane over the full segment using monotonicity of
+            // distance, center offset and half-width, even for asymmetric cuts.
+            let (ca, wa) = Self::relative_slab(a);
+            let (cb, wb) = Self::relative_slab(b);
+            let depth = f64::from(a.position.z.min(b.position.z));
+            if depth + ca.min(cb) <= wa.max(wb) {
+                relative_clip = false;
+                break;
+            }
+        }
+        Self {
+            log_distance: keys.iter().all(|(_, v)| v.position.z > 0.0),
+            log_fov: keys.iter().all(|(_, v)| v.fov > 0.0 && v.fov < 180.0),
+            relative_clip,
+        }
+    }
+
+    fn relative_slab(view: &SceneView) -> (f64, f64) {
+        let front = f64::from(view.clip_front);
+        let back = f64::from(view.clip_back);
+        (
+            (front + back) * 0.5 - f64::from(view.position.z),
+            (back - front) * 0.5,
+        )
+    }
+
+    fn encode(&self, view: &SceneView) -> CameraChannels {
+        let d = f64::from(view.position.z);
+        let fov = f64::from(view.fov);
+        let (clip, width) = if self.relative_clip {
+            Self::relative_slab(view)
+        } else {
+            let front = f64::from(view.clip_front);
+            (front, f64::from(view.clip_back) - front)
+        };
+        [
+            f64::from(view.position.x),
+            f64::from(view.position.y),
+            if self.log_distance { d.ln() } else { d },
+            f64::from(view.origin.x),
+            f64::from(view.origin.y),
+            f64::from(view.origin.z),
+            if self.log_fov {
+                (fov.to_radians() * 0.5).tan().ln()
+            } else {
+                fov
+            },
+            clip,
+            width,
+        ]
+    }
+
+    fn decode(
+        &self,
+        values: CameraChannels,
+        rotation: lin_alg::f32::Mat4,
+        from: &SceneView,
+        to: &SceneView,
+    ) -> SceneView {
+        let [x, y, z, ox, oy, oz, angle, clip, width] = values;
+        let d = if self.log_distance { z.exp() } else { z };
+        let fov = if self.log_fov {
+            (2.0 * angle.exp().atan()).to_degrees()
+        } else {
+            angle
+        };
+        let (front, back) = if self.relative_clip {
+            (d + clip - width, d + clip + width)
+        } else if from.position.z != to.position.z {
+            // Both planes must travel the same fraction of the depth interval
+            // as the camera. This preserves fixed planes and interpolates the
+            // clearance on either side of the target as a convex combination.
+            let start = f64::from(from.position.z);
+            let u = ((d - start) / (f64::from(to.position.z) - start)).clamp(0.0, 1.0);
+            let plane = |a: f32, b: f32| f64::from(a) * (1.0 - u) + f64::from(b) * u;
+            (
+                plane(from.clip_front, to.clip_front),
+                plane(from.clip_back, to.clip_back),
+            )
+        } else {
+            (clip, clip + width)
+        };
+        // A thin slab can round to a single f32 plane, making projection singular.
+        let clip_front = front as f32;
+        let mut clip_back = back as f32;
+        if width > 0.0 && clip_back == clip_front {
+            clip_back = clip_front.next_up();
+        }
+        SceneView {
+            rotation,
+            position: Vec3::new(x as f32, y as f32, d as f32),
+            origin: Vec3::new(ox as f32, oy as f32, oz as f32),
+            clip_front,
+            clip_back,
+            fov: fov as f32,
+        }
+    }
+}
+
+struct CameraKey {
+    values: CameraChannels,
+    slopes: CameraChannels,
+    rotation: Quat,
+    velocity: Vec3,
+}
+
+fn interpolate_camera(
+    keys: &[(usize, &SceneView)],
+    loop_movie: bool,
+    views: &mut [Option<SceneView>],
+) {
+    let count = keys.len();
+    let segments = if loop_movie { count } else { count - 1 };
+    let space = CameraSpace::for_keys(keys, segments);
+    let mut curve = Vec::with_capacity(count);
+    let mut previous = Quat::identity();
+    for &(_, view) in keys {
+        let rotation = previous.align(Quat::from_mat4(&view.rotation).normalized());
+        curve.push(CameraKey {
+            values: space.encode(view),
+            slopes: [0.0; 9],
+            rotation,
+            velocity: Vec3::default(),
+        });
+        previous = rotation;
+    }
+
+    let n = views.len();
+    let span = |i: usize| {
+        if i + 1 < count {
+            keys[i + 1].0 - keys[i].0
+        } else {
+            n - keys[i].0 + keys[0].0
+        }
+    };
+    // Open tracks start and end at rest. In a cycle even the first and last
+    // keys have two neighbors, with the time across the seam included.
+    let first_interior = usize::from(!loop_movie);
+    for i in first_interior..segments {
+        let prev = (i + count - 1) % count;
+        let next = (i + 1) % count;
+        let before = span(prev) as f64;
+        let after = span(i) as f64;
+        let a = &curve[prev];
+        let b = &curve[i];
+        let c = &curve[next];
+        let slopes = std::array::from_fn(|j| {
+            quat::monotone_slope(
+                (b.values[j] - a.values[j]) / before,
+                (c.values[j] - b.values[j]) / after,
+                before,
+                after,
+            )
+        });
+        let q = b.rotation;
+        let incoming = q.rotation_to(q.align(a.rotation)) * (-1.0 / before as f32);
+        let outgoing = q.rotation_to(q.align(c.rotation)) * (1.0 / after as f32);
+        curve[i].velocity = quat::angular_velocity(incoming, outgoing, before as f32, after as f32);
+        curve[i].slopes = slopes;
+    }
+
+    for i in 0..segments {
+        let h = span(i);
+        if h == 1 {
+            continue;
+        }
+        let next = (i + 1) % count;
+        let (start, from) = keys[i];
+        let to = keys[next].1;
+        let a = &curve[i];
+        let b = &curve[next];
+        // A full turn can end at -q. Align the closing arc locally without
+        // changing the lift chosen for the rest of the track.
+        let rotation = (from.rotation.data != to.rotation.data).then(|| {
+            quat::RotationCurve::new(
+                a.rotation,
+                a.rotation.align(b.rotation),
+                a.velocity,
+                b.velocity,
+                h as f32,
+            )
+        });
+        for step in 1..h {
+            let t = step as f32 / h as f32;
+            let values = std::array::from_fn(|j| {
+                let left = a.values[j];
+                let delta = b.values[j] - left;
+                if delta == 0.0 {
+                    return left;
+                }
+                // Normalize the interval to keep the Hermite basis well scaled.
+                let scale = h as f64 / delta;
+                let u = quat::hermite(
+                    0.0,
+                    (a.slopes[j] * scale) as f32,
+                    1.0,
+                    (b.slopes[j] * scale) as f32,
+                    t,
+                );
+                let u = f64::from(u.clamp(0.0, 1.0));
+                left * (1.0 - u) + b.values[j] * u
+            });
+            let matrix = match &rotation {
+                Some(r) => r.sample(t).to_mat4(),
+                None => from.rotation.clone(),
+            };
+            views[(start + step) % n] = Some(space.decode(values, matrix, from, to));
+        }
+    }
+}
+
+#[cfg(test)]
+fn camera_at(movie: &mut Movie, frame: usize) -> SceneView {
+    movie.goto_frame(frame);
+    movie.interpolated_view().unwrap()
+}
+
+#[test]
+fn camera_constant_speed_survives_unequal_key_intervals() {
+    let mut movie = Movie::with_frames(76);
+    for frame in [0, 15, 45, 75] {
+        let mut view = SceneView::default();
+        view.position.x = frame as f32;
+        view.origin.y = -2.0 * frame as f32;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    for frame in 15..=45 {
+        let view = camera_at(&mut movie, frame);
+        assert!((view.position.x - frame as f32).abs() < 1e-5);
+        assert!((view.origin.y + 2.0 * frame as f32).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn camera_holds_identical_poses_without_extra_keys() {
+    let mut movie = Movie::with_frames(82);
+    let mut pose = SceneView::default();
+    pose.position.z = 150.0;
+    pose.origin.x = 2.0;
+    pose.clip_front = 30.0;
+    pose.clip_back = 270.0;
+    movie.store_camera_keyframe(0, SceneView::default());
+    movie.store_camera_keyframe(10, pose.clone());
+    movie.store_scene_keyframe(80, "next", pose.clone());
+    movie.store_camera_keyframe(81, SceneView::default());
+    movie.interpolate_keyframes(false);
+    for frame in 10..=80 {
+        assert_eq!(
+            camera_at(&mut movie, frame).to_pymol_array(),
+            pose.to_pymol_array()
+        );
+    }
+    assert_eq!(movie.current_scene_name(), Some("next"));
+}
+
+#[test]
+fn camera_zoom_preserves_relative_clipping_and_optical_midpoint() {
+    let mut movie = Movie::with_frames(61);
+    for (frame, z) in [(0, 750.0), (60, 150.0)] {
+        let mut view = SceneView::default();
+        view.position.z = z;
+        view.clip_front = z - 120.0;
+        view.clip_back = z + 100.0;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    let mid = camera_at(&mut movie, 30);
+    assert!((mid.position.z - (750.0_f32 * 150.0).sqrt()).abs() < 1e-4);
+    for frame in 0..=60 {
+        let view = camera_at(&mut movie, frame);
+        assert!((view.position.z - view.clip_front - 120.0).abs() < 1e-4);
+        assert!((view.clip_back - view.position.z - 100.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn camera_zoom_keeps_the_target_visible_as_the_slab_shrinks() {
+    use crate::camera::{Camera, Projection};
+
+    let mut camera = Camera::new();
+    let mut movie = Movie::with_frames(61);
+    for (frame, radius) in [(0, 88.0), (60, 2.7)] {
+        camera.zoom_to_sphere(Vec3::default(), radius, 0.0);
+        movie.store_camera_keyframe(frame, camera.current_view());
+    }
+    movie.interpolate_keyframes(false);
+    for frame in 0..=60 {
+        let view = camera_at(&mut movie, frame);
+        camera.set_view(view);
+        for projection in [Projection::Orthographic, Projection::Perspective] {
+            camera.set_projection(projection);
+            assert!(
+                camera
+                    .project_to_screen(Vec3::default(), (0.0, 0.0, 480.0, 360.0))
+                    .is_some(),
+                "target clipped at frame {frame} in {projection:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn camera_zoom_keeps_the_near_margin_when_the_far_plane_is_fixed() {
+    let mut movie = Movie::with_frames(61);
+    for (frame, z) in [(0, 750.0), (60, 150.0)] {
+        let mut view = SceneView::default();
+        view.position.z = z;
+        view.clip_front = z - 50.0;
+        view.clip_back = 1000.0;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    for frame in 0..=60 {
+        let view = camera_at(&mut movie, frame);
+        assert_eq!(view.clip_back, 1000.0);
+        assert!((view.position.z - view.clip_front - 50.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn camera_rotation_slows_to_a_stop_at_a_hold() {
+    let mut movie = Movie::with_frames(81);
+    let half = std::f32::consts::FRAC_PI_4;
+    let pose = SceneView {
+        rotation: Quat::new(half.cos(), 0.0, half.sin(), 0.0).to_mat4(),
+        ..SceneView::default()
+    };
+    movie.store_camera_keyframe(0, SceneView::default());
+    movie.store_camera_keyframe(60, pose.clone());
+    movie.store_camera_keyframe(80, pose.clone());
+    movie.interpolate_keyframes(false);
+    let before = camera_at(&mut movie, 59).rotation;
+    let remaining = before.data[0].atan2(before.data[8]).to_degrees();
+    assert!((0.0..0.1).contains(&remaining), "{remaining} degrees left");
+    for frame in 60..=80 {
+        assert_eq!(
+            camera_at(&mut movie, frame).rotation.data,
+            pose.rotation.data
+        );
+    }
+}
+
+#[test]
+fn camera_cycle_completes_a_turn_across_the_seam() {
+    let mut movie = Movie::with_frames(100);
+    for (frame, degrees) in [(5, 0.0_f32), (30, 90.0), (55, 180.0), (80, 270.0)] {
+        let half = degrees.to_radians() * 0.5;
+        let view = SceneView {
+            rotation: Quat::new(half.cos(), 0.0, half.sin(), 0.0).to_mat4(),
+            ..SceneView::default()
+        };
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(true);
+    for frame in 0..100 {
+        let view = camera_at(&mut movie, frame);
+        let angle = ((frame as f32 - 5.0) * 3.6).to_radians();
+        assert!((view.rotation.data[0] - angle.cos()).abs() < 1e-5);
+        assert!((view.rotation.data[8] - angle.sin()).abs() < 1e-5);
+        assert_eq!(view.position.z, 50.0);
+    }
+    movie.interpolate_keyframes(false);
+    for (frame, key) in [(0, 5), (99, 80)] {
+        assert_eq!(
+            camera_at(&mut movie, frame).rotation.data,
+            camera_at(&mut movie, key).rotation.data
+        );
+    }
+}
+
+#[test]
+fn camera_preserves_fixed_planes_during_dolly_zoom() {
+    let mut movie = Movie::with_frames(21);
+    for (frame, distance, tangent) in [(0, 100.0, 1.0_f32), (20, 400.0, 0.25)] {
+        let mut view = SceneView::default();
+        view.position.z = distance;
+        view.fov = 2.0 * tangent.atan().to_degrees();
+        view.clip_front = 80.0;
+        view.clip_back = 500.0;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    for frame in 0..=20 {
+        let view = camera_at(&mut movie, frame);
+        assert_eq!((view.clip_front, view.clip_back), (80.0, 500.0));
+        let half_height = view.position.z * (view.fov.to_radians() * 0.5).tan();
+        assert!((half_height - 100.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn camera_handles_signed_distance_and_narrow_moving_slabs() {
+    let mut movie = Movie::with_frames(21);
+    for (frame, distance) in [(0, -50.0), (10, 0.0), (20, 50.0)] {
+        let mut view = SceneView::default();
+        view.position.z = distance;
+        view.clip_front = distance + 51.0;
+        view.clip_back = view.clip_front + 0.5;
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    let mut previous = -50.0;
+    for frame in 0..=20 {
+        let view = camera_at(&mut movie, frame);
+        assert!((previous..=50.0).contains(&view.position.z));
+        assert!(view.clip_front > 0.0 && view.clip_front < view.clip_back);
+        previous = view.position.z;
+    }
+    assert_eq!(camera_at(&mut movie, 10).position.z, 0.0);
+}
+
+#[test]
+fn camera_keeps_distinct_clip_planes_after_rounding() {
+    let mut movie = Movie::with_frames(3);
+    for (frame, front) in [(0, 1.0 + 6.0 * f32::EPSILON), (2, 3.0)] {
+        let view = SceneView {
+            position: Vec3::new(0.0, 0.0, 1.0),
+            clip_front: front,
+            clip_back: front.next_up(),
+            ..SceneView::default()
+        };
+        movie.store_camera_keyframe(frame, view);
+    }
+    movie.interpolate_keyframes(false);
+    let mid = camera_at(&mut movie, 1);
+    assert!(mid.clip_front < mid.clip_back);
+}
+
+#[test]
+fn camera_keeps_exact_keys_when_baked_resized_or_cleared() {
+    let mut movie = Movie::with_frames(3);
+    let mut pose = SceneView::default();
+    // A round trip through a normalized quaternion would change the stored bits.
+    pose.rotation.data[0] = 0.9999999;
+    movie.store_camera_keyframe(1, pose.clone());
+    movie.interpolate_keyframes(false);
+    assert_eq!(
+        camera_at(&mut movie, 2).to_pymol_array(),
+        pose.to_pymol_array()
+    );
+    for frame in [0, 2] {
+        movie.store_camera_keyframe(frame, SceneView::default());
+    }
+    for looping in [false, true] {
+        movie.interpolate_keyframes(looping);
+        assert_eq!(
+            camera_at(&mut movie, 1).to_pymol_array(),
+            pose.to_pymol_array()
+        );
+    }
+    movie.set_frame_count(7);
+    movie.interpolate_keyframes(true);
+    assert_eq!(
+        camera_at(&mut movie, 1).to_pymol_array(),
+        pose.to_pymol_array()
+    );
+    movie.clear_camera_keyframes(None);
+    movie.interpolate_keyframes(true);
+    assert!(movie.interpolated_view().is_none());
 }
 
 #[cfg(test)]

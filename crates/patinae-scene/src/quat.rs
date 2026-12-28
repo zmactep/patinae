@@ -1,7 +1,6 @@
 //! Quaternion math for smooth rotation interpolation
 //!
-//! Provides quaternion-matrix conversion and SLERP for use in
-//! movie keyframe interpolation.
+//! Provides rotation and scalar curves for movie keyframe interpolation.
 
 use lin_alg::f32::{Mat4, Vec3};
 
@@ -163,18 +162,8 @@ impl Quat {
     ///
     /// Always takes the shortest path (flips if dot product is negative).
     pub fn slerp(a: &Self, b: &Self, t: f32) -> Self {
-        let mut dot = a.dot(b);
-
-        // If dot is negative, negate one quaternion to take the shorter path
-        let b = if dot < 0.0 {
-            dot = -dot;
-            b.negated()
-        } else {
-            *b
-        };
-
-        // Clamp dot to valid range for acos
-        let dot = dot.min(1.0);
+        let b = a.align(*b);
+        let dot = a.dot(&b);
 
         if dot > 0.9995 {
             // Very close: use linear interpolation for stability
@@ -186,19 +175,113 @@ impl Quat {
             }
             .normalized()
         } else {
-            let theta = dot.acos();
-            let sin_theta = theta.sin();
-            let s0 = ((1.0 - t) * theta).sin() / sin_theta;
-            let s1 = (t * theta).sin() / sin_theta;
-
-            Self {
-                w: a.w * s0 + b.w * s1,
-                x: a.x * s0 + b.x * s1,
-                y: a.y * s0 + b.y * s1,
-                z: a.z * s0 + b.z * s1,
-            }
+            a.arc(b, dot, t)
         }
     }
+
+    // The cubic chooses its lift to the unit sphere once per segment. Flipping
+    // signs again inside de Casteljau can switch arcs in the middle of a turn.
+    fn arc(self, end: Self, dot: f32, t: f32) -> Self {
+        if dot >= 1.0 {
+            // Rounding can hide a small but nonzero angle.
+            return self.rotated(self.rotation_to(end) * t);
+        }
+        let theta = dot.acos();
+        let sin_theta = theta.sin();
+        let s0 = ((1.0 - t) * theta).sin() / sin_theta;
+        let s1 = (t * theta).sin() / sin_theta;
+        Self {
+            w: self.w * s0 + end.w * s1,
+            x: self.x * s0 + end.x * s1,
+            y: self.y * s0 + end.y * s1,
+            z: self.z * s0 + end.z * s1,
+        }
+    }
+
+    fn product(self, b: Self) -> Self {
+        Self {
+            w: self.w * b.w - self.x * b.x - self.y * b.y - self.z * b.z,
+            x: self.w * b.x + self.x * b.w + (self.y * b.z - self.z * b.y),
+            y: self.w * b.y + self.y * b.w + (self.z * b.x - self.x * b.z),
+            z: self.w * b.z + self.z * b.w + (self.x * b.y - self.y * b.x),
+        }
+    }
+
+    /// Return the representative of the next rotation on the shorter arc.
+    pub(crate) fn align(self, next: Self) -> Self {
+        if self.dot(&next) < 0.0 {
+            next.negated()
+        } else {
+            next
+        }
+    }
+
+    /// Local rotation from this orientation to an aligned neighbor, in radians.
+    pub(crate) fn rotation_to(self, end: Self) -> Vec3 {
+        let delta = Self::new(self.w, -self.x, -self.y, -self.z).product(end);
+        let axis = Vec3::new(delta.x, delta.y, delta.z);
+        let sin_half = axis.magnitude();
+        if sin_half == 0.0 {
+            Vec3::default()
+        } else {
+            axis * (2.0 * sin_half.atan2(delta.w) / sin_half)
+        }
+    }
+
+    fn rotated(self, rotation: Vec3) -> Self {
+        let angle = rotation.magnitude();
+        if angle == 0.0 {
+            return self;
+        }
+        let (sin, cos) = (angle * 0.5).sin_cos();
+        let v = rotation * (sin / angle);
+        self.product(Self::new(cos, v.x, v.y, v.z)).normalized()
+    }
+}
+
+/// Shared local angular velocity at a key, in radians per frame.
+pub(crate) fn angular_velocity(incoming: Vec3, outgoing: Vec3, before: f32, after: f32) -> Vec3 {
+    if incoming.dot(outgoing) <= 0.0 {
+        return Vec3::default();
+    }
+    let velocity = (incoming * after + outgoing * before) * (1.0 / (before + after));
+    // A cubic handle spans one third of the interval. Keep it within half
+    // of either adjoining turn even when the frame counts differ sharply.
+    let limit = 1.5 * incoming.magnitude().min(outgoing.magnitude());
+    velocity * (limit / velocity.magnitude()).min(1.0)
+}
+
+/// Cubic spherical Bézier segment with prescribed endpoint velocities.
+pub(crate) struct RotationCurve([Quat; 4]);
+
+impl RotationCurve {
+    pub(crate) fn new(start: Quat, end: Quat, v0: Vec3, v1: Vec3, span: f32) -> Self {
+        Self([
+            start,
+            start.rotated(v0 * (span / 3.0)),
+            end.rotated(v1 * (-span / 3.0)),
+            end,
+        ])
+    }
+
+    pub(crate) fn sample(&self, t: f32) -> Quat {
+        let arc = |a: Quat, b: Quat| a.arc(b, a.dot(&b), t);
+        let [a, b, c, d] = self.0;
+        let ab = arc(a, b);
+        let bc = arc(b, c);
+        let cd = arc(c, d);
+        arc(arc(ab, bc), arc(bc, cd)).normalized()
+    }
+}
+
+/// Monotone Hermite slope per frame on a nonuniform grid (Fritsch–Butland).
+pub(crate) fn monotone_slope(left: f64, right: f64, before: f64, after: f64) -> f64 {
+    if left * right <= 0.0 {
+        return 0.0;
+    }
+    let w1 = 2.0 * after + before;
+    let w2 = after + 2.0 * before;
+    (w1 + w2) / (w1 / left + w2 / right)
 }
 
 /// Linearly interpolate two f32 values.
@@ -249,6 +332,61 @@ pub fn catmull_rom_tangent_vec3(prev: &Vec3, next: &Vec3) -> Vec3 {
         catmull_rom_tangent(prev.y, next.y),
         catmull_rom_tangent(prev.z, next.z),
     )
+}
+
+#[test]
+fn monotone_slopes_handle_holds_reversals_and_short_intervals() {
+    assert_eq!(monotone_slope(0.0, 3.0, 1.0, 70.0), 0.0);
+    assert_eq!(monotone_slope(-1.0, 2.0, 15.0, 30.0), 0.0);
+    assert_eq!(monotone_slope(-2.0, -2.0, 15.0, 30.0), -2.0);
+    for (before, after) in [(1.0, 70.0), (70.0, 1.0), (10.0, 10.0)] {
+        let slope = monotone_slope(1.0, 100.0, before, after);
+        assert!(slope > 1.0 && slope < 3.0);
+        assert_eq!(slope, monotone_slope(100.0, 1.0, after, before));
+    }
+}
+
+#[test]
+fn rotation_curve_takes_short_arcs_for_both_quaternion_signs() {
+    let start = Quat::identity();
+    for degrees in [0.0_f32, 0.001, 179.0, 180.0, 181.0] {
+        let end = start.rotated(Vec3::new(0.0, 0.0, degrees.to_radians()));
+        for q in [end, end.negated()] {
+            let curve = RotationCurve::new(
+                start,
+                start.align(q),
+                Vec3::default(),
+                Vec3::default(),
+                10.0,
+            );
+            let mid = curve.sample(0.5);
+            assert!((mid.dot(&mid) - 1.0).abs() < 1e-6);
+            let angle = start.rotation_to(mid).z.to_degrees();
+            let expected = 0.5 * degrees.min(360.0 - degrees);
+            assert!((angle.abs() - expected).abs() < 2e-5, "{degrees}: {angle}");
+            if degrees == 181.0 {
+                assert!(angle < 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_curve_matches_local_velocity_on_both_sides_of_a_key() {
+    let key = Quat::identity().rotated(Vec3::new(0.3, -0.5, 0.7));
+    let prev = key.rotated(Vec3::new(-0.4, -0.2, 0.0));
+    let next = key.rotated(Vec3::new(0.3, 0.0, 0.5));
+    let incoming = key.rotation_to(prev) * (-1.0 / 15.0);
+    let outgoing = key.rotation_to(next) * (1.0 / 30.0);
+    let v = angular_velocity(incoming, outgoing, 15.0, 30.0);
+    assert!(v.magnitude() > 0.01);
+    let left = RotationCurve::new(prev, key, Vec3::default(), v, 15.0);
+    let right = RotationCurve::new(key, next, v, Vec3::default(), 30.0);
+    let dt = 0.01;
+    let before = key.rotation_to(left.sample(1.0 - dt / 15.0)) * (-1.0 / dt);
+    let after = key.rotation_to(right.sample(dt / 30.0)) * (1.0 / dt);
+    assert!((before - v).magnitude() < 1e-4);
+    assert!((after - v).magnitude() < 1e-4);
 }
 
 #[cfg(test)]
