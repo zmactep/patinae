@@ -3,6 +3,7 @@ export global StartState {
     in-out property <bool> fetch-pdb-valid: false;
     in-out property <string> fetch-status: "";
 
+    callback is-holiday-season() -> bool;
     callback fetch-pdb-edited(string);
     callback fetch-submit(string);
     callback open-example(string);

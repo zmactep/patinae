@@ -4,6 +4,8 @@ use crate::app::{
     events::{EventSender, GuiEvent},
     App,
 };
+use chrono::{Datelike, Local, NaiveDate};
+
 #[derive(Debug)]
 pub(crate) enum Event {
     FetchClose,
@@ -29,6 +31,7 @@ pub(crate) fn setup_callbacks(sender: EventSender, window: &AppWindow) {
     let s = sender.clone();
     menu.on_fetch_format_selected(move |v| s.send(GuiEvent::Menu(Event::FetchFormat(v))));
     let start = window.global::<StartState>();
+    start.on_is_holiday_season(|| is_holiday_season(Local::now().date_naive()));
     {
         let sender = sender.clone();
         menu.on_action(move |action| sender.send(GuiEvent::Menu(Event::MenuAction(action))));
@@ -84,6 +87,27 @@ pub(crate) fn setup_callbacks(sender: EventSender, window: &AppWindow) {
         });
     }
 }
+
+fn is_holiday_season(date: NaiveDate) -> bool {
+    (date.month() == 12 && date.day() >= 15) || (date.month() == 1 && date.day() <= 15)
+}
+
+#[test]
+fn holiday_season_includes_december_15_through_january_15() {
+    for (year, month, day, expected) in [
+        (2026, 12, 14, false),
+        (2026, 12, 15, true),
+        (2026, 12, 31, true),
+        (2027, 1, 1, true),
+        (2027, 1, 15, true),
+        (2027, 1, 16, false),
+        (2027, 7, 1, false),
+    ] {
+        let date = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        assert_eq!(is_holiday_season(date), expected, "{date}");
+    }
+}
+
 pub(in crate::app) fn dispatch(event: Event, app: &mut App, window: &AppWindow) {
     let weak = window.as_weak();
     match event {

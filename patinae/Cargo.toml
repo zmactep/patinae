@@ -32,6 +32,7 @@ lin_alg = { workspace = true }
 pollster = { workspace = true }
 image = { workspace = true }
 ab_glyph = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 copypasta = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.18"

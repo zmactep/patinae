@@ -8,6 +8,7 @@ import { MenuState } from "../../states/menu-state.slint";
 import { StartState } from "../../states/start-state.slint";
 
 component PatinaeMark inherits Rectangle {
+    in property <bool> holiday;
     width: 58px;
     height: 58px;
     background: transparent;
@@ -17,6 +18,44 @@ component PatinaeMark inherits Rectangle {
         height: parent.height;
         source: @image-url("../../../../images/patinae.png");
         image-fit: contain;
+    }
+
+    if root.holiday: Image {
+        x: 18px;
+        y: -25px;
+        width: 60px;
+        height: 44px;
+        source: @image-url("../../icons/holiday-hat.svg");
+    }
+}
+
+component Snowfall inherits Rectangle {
+    property <duration> elapsed: animation-tick();
+    property <int> count: min(160, round((root.width / 1px) * (root.height / 1px) / 12000));
+    property <color> snow: Theme.dark-mode ? #e4f4ff : #6597b4;
+
+    for i in root.count: flake := Rectangle {
+        // Different fractional steps spread flakes across the view without storing a particle list.
+        property <float> depth: mod(i * 0.4142, 1);
+        property <duration> fall: 42s - depth * 24s;
+        property <float> phase: mod(i * 0.5698 + root.elapsed / fall, 1);
+        property <bool> crystal: mod(i, 7) == 0;
+        property <color> tint: root.snow.with-alpha(0.18 + 0.42 * depth);
+
+        x: mod(i * 0.7549, 1) * root.width
+            + 15px * sin(root.elapsed / (7s + depth * 6s) * 360deg + i * 137deg);
+        y: phase * (root.height + self.height) - self.height;
+        width: crystal ? 8px + depth * 5px : 1.5px + depth * 2.5px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: crystal ? transparent : tint;
+
+        if crystal: UiIcon {
+            width: parent.width;
+            height: parent.height;
+            source: @image-url("../../icons/snowflake.svg");
+            tint: flake.tint;
+        }
     }
 }
 
@@ -454,12 +493,25 @@ export component EmptyState inherits Surface {
     level: viewport;
     clip: true;
 
+    property <bool> holiday;
+    init => { root.holiday = StartState.is-holiday-season(); }
+    Timer {
+        interval: 1s;
+        running: true;
+        triggered => { root.holiday = StartState.is-holiday-season(); }
+    }
+
     property <length> content-w: min(590px, root.width - 2 * Spacing.lg);
     property <length> content-x: (root.width - content-w) / 2;
     property <length> hero-y: max(42px, (root.height - 660px) / 2);
     property <length> drop-y: hero-y + 150px;
     property <length> recent-y: drop-y + 214px;
     property <length> examples-y: recent-y + (MenuState.has-recent-files ? 172px : 0px);
+
+    if root.holiday: Snowfall {
+        width: parent.width;
+        height: parent.height;
+    }
 
     Flickable {
         width: parent.width; height: parent.height;
@@ -468,6 +520,7 @@ export component EmptyState inherits Surface {
         Rectangle {
             width: parent.width; height: parent.height;
     PatinaeMark {
+        holiday: root.holiday;
         x: root.content-x + (root.content-w - self.width) / 2;
         y: root.hero-y;
     }
