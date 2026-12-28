@@ -9,9 +9,9 @@ use patinae_color::NamedPalette;
 use patinae_settings::Settings;
 
 use super::{
-    AtomAnchor, LabelAlignment, LinePattern, MeasurementEntity, MeasurementKind, MeasurementObject,
-    MeasurementResolveOptions, Object, ObjectRegistry, RenderObjectId, ResolvedStrokePath,
-    StrokePath, StrokeStyle,
+    include_point, AtomAnchor, LabelAlignment, LinePattern, MeasurementEntity, MeasurementKind,
+    MeasurementObject, MeasurementResolveOptions, Object, ObjectRegistry, RenderObjectId,
+    ResolvedStrokePath, StrokePath, StrokeStyle,
 };
 
 const EPSILON: f32 = 1.0e-6;
@@ -813,23 +813,6 @@ fn component_value(vector: Vec3, component: usize) -> f32 {
 fn angle_on_sweep(angle: f32, sweep: f32) -> bool {
     let directed = if sweep >= 0.0 { angle } else { -angle };
     directed.rem_euclid(TAU) <= sweep.abs() + EPSILON
-}
-
-fn include_point(bounds: &mut Option<(Vec3, Vec3)>, point: Vec3) {
-    if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
-        return;
-    }
-    match bounds {
-        None => *bounds = Some((point, point)),
-        Some((min, max)) => {
-            min.x = min.x.min(point.x);
-            min.y = min.y.min(point.y);
-            min.z = min.z.min(point.z);
-            max.x = max.x.max(point.x);
-            max.y = max.y.max(point.y);
-            max.z = max.z.max(point.z);
-        }
-    }
 }
 
 fn geometry_revision(

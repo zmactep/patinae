@@ -22,7 +22,7 @@ use patinae_render::{
 };
 use patinae_scene::bridge::{CachedRenderScene, ProjectedAnnotationLabel, ProjectedSceneLabels};
 use patinae_scene::{
-    label_object_view, resolve_annotation_bundles, AnnotationColorSummary, CameraDelta, InputState,
+    label_object_view, resolve_annotation_bundles, AnnotationColorSummary, InputState,
     MeasurementKind, Object, PickHit, ResolvedAnnotationBundle, Session, SessionAdapter,
 };
 
@@ -1306,45 +1306,11 @@ impl WebState {
 
     /// Process accumulated input deltas and update the camera.
     pub fn process_input(&mut self) {
-        let deltas = self.input.take_camera_deltas();
-        let screen_vertex_scale = self.session.camera.screen_vertex_scale(self.height as f32);
-        for delta in deltas {
-            match delta {
-                CameraDelta::Rotate { x, y } => {
-                    self.session.camera.rotate_x(x);
-                    self.session.camera.rotate_y(y);
-                }
-                CameraDelta::Translate(v) => {
-                    let scaled = lin_alg::f32::Vec3::new(
-                        v.x * screen_vertex_scale * self.input.pan_sensitivity,
-                        v.y * screen_vertex_scale * self.input.pan_sensitivity,
-                        v.z * screen_vertex_scale * self.input.pan_sensitivity,
-                    );
-                    self.session.camera.translate(scaled);
-                }
-                CameraDelta::Zoom(z) => {
-                    self.session.camera.zoom(z);
-                }
-                CameraDelta::Clip { front, back } => {
-                    let view = self.session.camera.view_mut();
-                    view.clip_front = (view.clip_front + front).max(0.01);
-                    view.clip_back = (view.clip_back + back).max(view.clip_front + 0.01);
-                }
-                CameraDelta::SlabScale(raw_delta) => {
-                    let mws = self.session.settings.ui.mouse_wheel_scale;
-                    let scale = (1.0 + 0.04 * mws * raw_delta).clamp(0.5, 2.0);
-
-                    let view = self.session.camera.view_mut();
-                    let distance = view.position.z;
-                    let half = ((view.clip_back - view.clip_front) * 0.5).max(0.1);
-                    let new_half = (half * scale).max(2.0);
-
-                    view.clip_front = (distance - new_half).max(0.01);
-                    view.clip_back = (distance + new_half).max(view.clip_front + 0.1);
-                }
-            }
-            self.needs_redraw = true;
-        }
+        self.needs_redraw |= self.input.apply_camera_deltas(
+            &mut self.session.camera,
+            self.height as f32,
+            self.session.settings.ui.mouse_wheel_scale,
+        );
     }
 
     // =======================================================================

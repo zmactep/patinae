@@ -217,24 +217,6 @@ fn ripple_z(x: f32, y: f32) -> f32 {
     (x * 0.11).sin() * 1.2 + (y * 0.09).cos() * 0.8
 }
 
-fn identity() -> [[f32; 4]; 4] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-fn translate_z(z: f32) -> [[f32; 4]; 4] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, z, 1.0],
-    ]
-}
-
 fn raytrace_params(width: u32, height: u32, antialias: u32) -> RaytraceParams {
     let camera_z = 80.0;
     let settings = RaytraceSettings {
@@ -244,16 +226,14 @@ fn raytrace_params(width: u32, height: u32, antialias: u32) -> RaytraceParams {
         ..Default::default()
     };
 
-    RaytraceParams::new(width, height)
+    // Keep the standalone 90° perspective on both axes, including non-square runs.
+    let mut params = RaytraceParams::new(width, height)
         .with_antialias(antialias)
-        .with_camera(
-            translate_z(-camera_z),
-            identity(),
-            translate_z(camera_z),
-            identity(),
-            [0.0, 0.0, camera_z, 1.0],
-        )
-        .with_settings(settings)
+        .with_settings(settings);
+    params.view_matrix[3][2] = -camera_z;
+    params.view_inv_matrix[3][2] = camera_z;
+    params.camera_pos[2] = camera_z;
+    params
 }
 
 fn print_profile(label: &str, profile: &RaytraceProfile) {

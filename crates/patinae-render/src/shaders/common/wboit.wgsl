@@ -15,17 +15,15 @@ struct TranslucentOut {
     @location(1) reveal: f32,
 };
 
-// `z_view` is positive view-space depth (i.e. -view.z for a right-handed
-// camera looking down -Z). `scene_max_depth` (frame.clip.w) normalises
-// the depth bias so the weight is scale-invariant across scenes.
-fn wboit_weight(z_view: f32, alpha: f32, scene_max_depth: f32) -> f32 {
-    let d = z_view / max(scene_max_depth, 1.0);
+// Scale positive view depth by the pivot distance, independent of clipping.
+fn wboit_weight(z_view: f32, alpha: f32) -> f32 {
+    let d = z_view / max(frame.clip.w, 1.0);
     let denom = 1e-5 + pow(d, 4.0);
     return alpha * clamp(0.03 / denom, 1e-2, 3e3);
 }
 
-fn write_translucent(color: vec3<f32>, alpha: f32, z_view: f32, scene_max_depth: f32) -> TranslucentOut {
-    let w = wboit_weight(z_view, alpha, scene_max_depth);
+fn write_translucent(color: vec3<f32>, alpha: f32, z_view: f32) -> TranslucentOut {
+    let w = wboit_weight(z_view, alpha);
     var out: TranslucentOut;
     out.accum  = vec4<f32>(color * alpha * w, alpha * w);
     out.reveal = alpha;

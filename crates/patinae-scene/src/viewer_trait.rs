@@ -10,12 +10,13 @@
 
 use std::path::Path;
 
+use lin_alg::f32::Vec3;
 use patinae_color::NamedPalette;
 use patinae_select::SelectionResult;
 use patinae_settings::Settings;
 use serde::{Deserialize, Serialize};
 
-use crate::camera::Camera;
+use crate::camera::{Camera, Projection};
 use crate::error::SceneResult;
 use crate::movie::{LoopMode, Movie};
 use crate::object::{MeasurementResolveOptions, Object, ObjectRegistry};
@@ -201,13 +202,23 @@ pub trait ViewerLike {
     // Camera / View — Default Implementations
     // =========================================================================
 
+    /// Fit world-space bounds and include nearby displayed geometry in the clip interval.
+    fn zoom_to(&mut self, min: Vec3, max: Vec3, buffer: f32) {
+        self.camera_mut().zoom_to(min, max, buffer);
+        finish_zoom(self);
+    }
+
+    /// Fit a world-space sphere and include nearby displayed geometry in the clip interval.
+    fn zoom_to_sphere(&mut self, center: Vec3, radius: f32, buffer: f32) {
+        self.camera_mut().zoom_to_sphere(center, radius, buffer);
+        finish_zoom(self);
+    }
+
     /// Zoom to fit all objects while preserving rotation
     fn zoom_all(&mut self, buffer: f32) {
         let options = MeasurementResolveOptions::from_settings(&self.settings().measurement);
         if let Some((min, max)) = self.objects().extent_with_options(options) {
-            self.camera_mut().zoom_to(min, max, buffer);
-            self.set_viewport_image_internal(None);
-            self.request_redraw();
+            self.zoom_to(min, max, buffer);
         }
     }
 
@@ -222,9 +233,7 @@ pub trait ViewerLike {
             self.objects().object_extent_with_options(name, options)
         };
         if let Some((min, max)) = extent {
-            self.camera_mut().zoom_to(min, max, buffer);
-            self.set_viewport_image_internal(None);
-            self.request_redraw();
+            self.zoom_to(min, max, buffer);
         }
     }
 
@@ -258,11 +267,11 @@ pub trait ViewerLike {
     /// Reset the camera to default view
     fn reset_view(&mut self) {
         self.camera_mut().reset_pose();
-        self.set_viewport_image_internal(None);
         let options = MeasurementResolveOptions::from_settings(&self.settings().measurement);
         if let Some((min, max)) = self.objects().extent_with_options(options) {
-            self.camera_mut().reset_view(min, max);
-            self.request_redraw();
+            self.zoom_to(min, max, 0.0);
+        } else {
+            self.set_viewport_image_internal(None);
         }
     }
 
@@ -1068,4 +1077,237 @@ pub trait ViewerLike {
     fn toggle_fullscreen(&mut self) {
         // Default: no-op
     }
+}
+
+fn finish_zoom(viewer: &mut (impl ViewerLike + ?Sized)) {
+    let camera = viewer.camera();
+    let settings = viewer.settings();
+    let radius = viewer.objects().visible_molecule_radius(
+        camera.view().origin,
+        camera.framing_matrix(Projection::from_settings(settings)),
+        settings,
+    );
+    viewer.camera_mut().extend_zoom_clip(radius);
+    viewer.set_viewport_image(None);
+}
+
+#[cfg(test)]
+fn clip_spheres(name: &str, points: &[Vec3]) -> crate::MoleculeObject {
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule, RepMask};
+
+    let mut mol = ObjectMolecule::new(name);
+    for _ in points {
+        let mut atom = Atom::new("C", Element::Carbon);
+        atom.repr.visible_reps = RepMask::SPHERES;
+        mol.add_atom(atom);
+    }
+    mol.add_coord_set(CoordSet::from_vec3(points));
+    crate::MoleculeObject::from_raw_with_name(mol, name)
+}
+
+#[test]
+fn automatic_clip_covers_scaled_spheres_on_zoom_all_and_reset() {
+    use patinae_mol::Element;
+
+    let end = Vec3::new(0., 0., 12.);
+    let mut object = clip_spheres("ends", &[-end, end]);
+    for atom in object.molecule_mut().atoms_mut() {
+        atom.repr.sphere_scale = Some(2.);
+    }
+    object.get_or_create_overrides().sphere.scale = Some(1.5);
+    let mut viewer = crate::SessionAdapter {
+        session: &mut Session::new(),
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    viewer.objects_mut().add(object);
+    let mut reference = Camera::new();
+    reference.zoom_to(-end, end, 0.);
+    let distance = reference.view().position.z;
+    let reach = end.z + Element::Carbon.vdw_radius() * 2. * 1.5;
+    for reset in [false, true] {
+        viewer.camera_mut().set_clip_planes(1., 2.);
+        if reset {
+            viewer.reset_view();
+        } else {
+            viewer.zoom_all(0.);
+        }
+        let view = viewer.camera().view();
+        assert_eq!(view.position.z, distance);
+        assert!(view.clip_front <= distance - reach, "{view:?}");
+        assert!(view.clip_back >= distance + reach, "{view:?}");
+    }
+}
+
+#[test]
+fn automatic_clip_follows_whole_bonds_only_within_the_displayed_group() {
+    use patinae_mol::{
+        AtomIndex, BondOrder, InstanceGroup, InstanceTable, ObjectInstance, RepMask,
+        IDENTITY_INSTANCE,
+    };
+
+    for rep in [RepMask::STICKS, RepMask::LINES] {
+        let mut source = clip_spheres(
+            "source",
+            &[
+                Vec3::new(0., 0., 5.),
+                Vec3::new(0., 0., 7.),
+                Vec3::new(0., 0., 30.),
+            ],
+        );
+        let mol = source.molecule_mut();
+        for atom in mol.atoms_mut() {
+            atom.repr.visible_reps = RepMask::NONE;
+        }
+        mol.atoms_slice_mut()[0].repr.visible_reps = rep;
+        mol.add_bond(AtomIndex(0), AtomIndex(1), BondOrder::Single)
+            .unwrap();
+        mol.add_bond(AtomIndex(1), AtomIndex(2), BondOrder::Single)
+            .unwrap();
+        source.set_visible_reps(rep);
+        let mut viewer = crate::SessionAdapter {
+            session: &mut Session::new(),
+            render_context: None,
+            default_size: (800, 600),
+            needs_redraw: &mut false,
+        };
+        viewer.objects_mut().add(source);
+        for (indices, visible) in [
+            (None, true),
+            (Some(vec![0, 1]), true),
+            (Some(vec![1, 2]), false),
+        ] {
+            let source = viewer.objects_mut().get_molecule_mut("source").unwrap();
+            source.state_mut().instances = indices.map(|indices| InstanceTable {
+                groups: vec![InstanceGroup { indices }],
+                copies: vec![ObjectInstance {
+                    group: 0,
+                    transform: IDENTITY_INSTANCE,
+                }],
+            });
+            viewer.zoom_to_sphere(Vec3::default(), 0., 0.);
+            let view = viewer.camera().view();
+            if !visible {
+                assert_eq!(view.clip_front, 5.);
+            } else {
+                let thickness = if rep == RepMask::STICKS {
+                    viewer.settings().stick.radius
+                } else {
+                    0.
+                };
+                assert!(view.clip_front <= 3. - thickness, "{rep:?} {view:?}");
+                assert!(
+                    view.clip_back >= 17. + thickness && view.clip_back < 25.,
+                    "{rep:?} {view:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn automatic_clip_uses_displayed_subset_and_rejects_side_copies() {
+    use lin_alg::f32::Mat4;
+    use patinae_mol::{
+        CoordSet, InstanceGroup, InstanceTable, ObjectInstance, RepMask, IDENTITY_INSTANCE,
+    };
+
+    let mut session = Session::new();
+    session
+        .registry
+        .add(clip_spheres("target", &[Vec3::default()]));
+    let far = Vec3::new(0., 0., -500.);
+    let mut source = clip_spheres("source", &[far; 3]);
+    source
+        .molecule_mut()
+        .add_coord_set(CoordSet::from_vec3(&[Vec3::new(2., 0., 0.), far, far]));
+    assert!(source.set_display_state(1));
+    source.molecule_mut().atoms_slice_mut()[1].repr.visible_reps = RepMask::NONE;
+    source
+        .state_mut()
+        .set_transform(Mat4::new_translation(Vec3::new(-2., 0., -8.)));
+    let mut on_axis = IDENTITY_INSTANCE;
+    on_axis[3][2] = -12.;
+    let mut side = on_axis;
+    side[3][0] = 1000.;
+    source.state_mut().instances = Some(InstanceTable {
+        groups: vec![InstanceGroup {
+            indices: vec![0, 1],
+        }],
+        copies: [on_axis, side]
+            .map(|transform| ObjectInstance {
+                group: 0,
+                transform,
+            })
+            .into(),
+    });
+    session.registry.add(source);
+    let mut viewer = crate::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    viewer.zoom_on("target", 0.);
+    let view = viewer.camera().view();
+    assert!(
+        (view.position.z + 20. ..view.position.z + 24.).contains(&view.clip_back),
+        "{view:?}"
+    );
+    assert_eq!(view.clip_front, 0.1);
+    viewer
+        .objects_mut()
+        .get_molecule_mut("source")
+        .unwrap()
+        .set_draw_reps(RepMask::NONE);
+    viewer.zoom_on("target", 0.);
+    let mut expected = Camera::new();
+    expected.zoom_to(Vec3::default(), Vec3::default(), 0.);
+    assert_eq!(
+        viewer.camera().view().to_pymol_array(),
+        expected.view().to_pymol_array()
+    );
+}
+
+#[test]
+fn automatic_clip_tests_only_sides_and_eye_at_the_framing_aspect() {
+    let mut session = Session::new();
+    session.camera.resize_viewport(800, 400);
+    session.camera.set_framing_viewport(400, 800);
+    session
+        .registry
+        .add(clip_spheres("target", &[Vec3::default()]));
+    session
+        .registry
+        .add(clip_spheres("side", &[Vec3::new(5., 0., -25.)]));
+    let mut disabled = clip_spheres("disabled", &[Vec3::new(0., 0., -500.)]);
+    disabled.disable();
+    session.registry.add(disabled);
+    session.registry.add(clip_spheres(
+        "behind",
+        &[Vec3::new(-50., -50., 30.), Vec3::new(50., 50., 30.)],
+    ));
+    let mut viewer = crate::SessionAdapter {
+        session: &mut session,
+        render_context: None,
+        default_size: (800, 400),
+        needs_redraw: &mut false,
+    };
+    viewer.zoom_on("target", 0.);
+    let reference = viewer.camera().current_view();
+    assert_eq!(reference.clip_back, 15.);
+    viewer
+        .objects_mut()
+        .add(clip_spheres("edge", &[Vec3::new(3., 0., -25.)]));
+    viewer.zoom_on("target", 0.);
+    assert!(viewer.camera().view().clip_back > 35.);
+    viewer.settings_mut().ui.orthoscopic = true;
+    viewer
+        .objects_mut()
+        .get_molecule_mut("behind")
+        .unwrap()
+        .disable();
+    viewer.zoom_on("target", 0.);
+    assert_eq!(viewer.camera().view().clip_back, reference.clip_back);
 }

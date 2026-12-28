@@ -137,14 +137,6 @@ fn stick_lod_viewport_full_detail(visible_count: u32, currently_full_detail: boo
     }
 }
 
-fn stick_viewport_radius_pad(radius: f32, valence_scale: f32, valence_enabled: bool) -> f32 {
-    if valence_enabled {
-        radius + valence_scale.abs()
-    } else {
-        radius
-    }
-}
-
 fn can_reuse_stick_instances(dirty: DirtyFlags) -> bool {
     dirty.is_lut_only()
 }
@@ -401,8 +393,6 @@ impl Representation for StickRep {
         let s = input.object_settings.as_ref().unwrap_or(settings);
         let radius = s.stick.radius;
         let valence_enabled = s.stick.valence;
-        // Per-bond perpendicular offset for the split-cylinder valence join.
-        let valence_scale_factor = radius * 1.5 * s.stick.valence_scale;
         let stick_transparency = super::representation_transparency(self.kind(), s).clamp(0.0, 1.0);
         let alpha_mul = 1.0 - stick_transparency;
         let bond_count = input.molecule.bonds().count() as u32;
@@ -426,13 +416,12 @@ impl Representation for StickRep {
         self.sample_shift = sample_shift;
         self.last_bond_count = Some(bond_count);
         self.max_slots_per_bond = max_slots_per_bond;
-        self.viewport_radius_pad =
-            stick_viewport_radius_pad(radius, valence_scale_factor, valence_enabled);
+        self.viewport_radius_pad = s.stick.bond_padding();
         self.refresh_lod_bounds(bond_count);
         if self.budget_sample_shift.is_some() {
             self.budget_capacity_count = Some(self.cull_upper_bound);
         }
-        self.upload_build_params(queue, radius, valence_scale_factor);
+        self.upload_build_params(queue, radius, s.stick.valence_offset());
         queue.write_buffer(
             &self.render_params_buffer,
             0,

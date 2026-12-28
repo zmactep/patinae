@@ -12,6 +12,7 @@
 // visible (wireframe) don't render as solid surface here.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
@@ -104,9 +105,7 @@ fn surface_color(input: VsOut, global_id: u32) -> vec4<f32> {
     let base = surface_blended_color(global_id, input.flags, input.world_pos);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
     return vec4<f32>(lit, base.a);
 }
 
@@ -115,7 +114,7 @@ fn fs_main(input: VsOut) -> TranslucentOut {
     let global_id = obj.atom_offset + input.group;
     let color = surface_color(input, global_id);
     let alpha = color.a * scene_atom_surface_alpha(scene_atom(global_id), surface_params.alpha_mul);
-    return write_translucent(color.rgb, alpha, -input.view_pos.z, frame.clip.w);
+    return write_translucent(color.rgb, alpha, -input.view_pos.z);
 }
 
 @fragment

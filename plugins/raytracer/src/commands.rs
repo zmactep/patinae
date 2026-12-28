@@ -369,6 +369,19 @@ fn gpu_headless_ray_exports_follow_scene_changes() {
         red == read("ray-restored.png"),
         "scene recall did not restore the ray image"
     );
+    let ortho = read("ortho-ray.png");
+    let raster = read("ortho-raster.png");
+    let silhouette_difference = |ray: &image::RgbaImage| {
+        assert_eq!(ray.dimensions(), raster.dimensions());
+        ray.pixels()
+            .zip(raster.pixels())
+            .filter(|(a, b)| (a[3] > 128) != (b[3] > 128))
+            .count()
+    };
+    assert!(
+        silhouette_difference(&ortho) < silhouette_difference(&red),
+        "switching projection should bring the ray silhouette closer to the orthographic raster"
+    );
 }
 
 // ---------------------------------------------------------------------------

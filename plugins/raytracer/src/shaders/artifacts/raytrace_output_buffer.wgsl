@@ -36,10 +36,7 @@ struct Uniforms {
     _pad_light2: f32,
     _pad_light3: f32,
     bg_color: vec4<f32>,
-    fog_start: f32,
-    fog_end: f32,
-    fog_density: f32,
-    _pad0: f32,
+    fog: vec4<f32>,
     fog_color: vec4<f32>,
     sphere_count: u32,
     cylinder_count: u32,
@@ -116,12 +113,6 @@ struct BvhNode {
     left_or_first: u32,
     max: vec3<f32>,
     count: u32,
-}
-
-// Ray structure
-struct Ray {
-    origin: vec3<f32>,
-    direction: vec3<f32>,
 }
 
 // Hit information
@@ -759,169 +750,16 @@ fn shade(ray: Ray, hit: HitInfo) -> vec3<f32> {
     return color;
 }
 
-// Apply fog
-fn apply_fog(color: vec3<f32>, depth: f32) -> vec3<f32> {
-    if uniforms.fog_density <= 0.0 || uniforms.ray_trace_fog == 0u {
-        return color;
-    }
-    let fog_factor = clamp((uniforms.fog_end - depth) / (uniforms.fog_end - uniforms.fog_start), 0.0, 1.0);
-    return mix(uniforms.fog_color.rgb, color, fog_factor);
-}
-
-// Generate primary ray from pixel coordinates
-fn generate_ray(pixel: vec2<f32>) -> Ray {
-    // Convert pixel to NDC (x,y: -1 to 1)
-    let ndc = vec2<f32>(
-        (pixel.x + 0.5) / uniforms.viewport.x * 2.0 - 1.0,
-        1.0 - (pixel.y + 0.5) / uniforms.viewport.y * 2.0
-    );
-
-    // Extract FOV parameters from projection matrix
-    // For perspective: proj[0][0] = 1/(aspect*tan(fov/2)), proj[1][1] = 1/tan(fov/2)
-    // So tan(fov/2) = 1/proj[1][1], and aspect-scaled x = ndc.x * aspect * tan(fov/2)
-    let tan_half_fov = 1.0 / uniforms.proj_matrix[1][1];
-    let aspect = uniforms.proj_matrix[1][1] / uniforms.proj_matrix[0][0];
-
-    // Ray direction in view space: looking down -Z, with X right and Y up
-    let ray_dir_view = normalize(vec3<f32>(
-        ndc.x * aspect * tan_half_fov,
-        ndc.y * tan_half_fov,
-        -1.0  // Looking down negative Z in view space
-    ));
-
-    // Camera is at origin in view space, transform to world space
-    let origin = (uniforms.view_inv_matrix * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xyz;
-
-    // Transform direction to world space (w=0 for direction)
-    let direction = normalize((uniforms.view_inv_matrix * vec4<f32>(ray_dir_view, 0.0)).xyz);
-
-    return Ray(origin, direction);
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let pixel = vec2<f32>(f32(global_id.x), f32(global_id.y));
-    let pixel_coord = vec2<i32>(global_id.xy);
 
     // Bounds check
     if pixel.x >= uniforms.viewport.x || pixel.y >= uniforms.viewport.y {
         return;
     }
 
-    // Generate ray
-    var current_ray = generate_ray(pixel);
-
-    var final_color = vec3<f32>(0.0, 0.0, 0.0);
-    var accumulated_alpha = 0.0;
-    var depth: f32 = 1.0;
-    var normal = vec3<f32>(0.5, 0.5, 1.0);
-    var first_hit = true;
-
-    // Determine background behavior
-    let use_transparent_bg = uniforms.ray_opaque_background == 0u;
-
-    // Transparency mode handling:
-    // Mode 0: fast/ugly - treat everything as opaque, single pass
-    // Mode 1: multi-layer - trace through and composite all transparent layers
-    // Mode 2: uni-layer - only first transparent layer contributes, then find what's behind
-
-    var max_passes = max(uniforms.ray_max_passes, 1u);
-    if uniforms.transparency_mode == 2u {
-        max_passes = max(max_passes, 2u);
-    }
-    var opaque_only_trace = false;
-
-    for (var layer_idx = 0u; layer_idx < max_passes; layer_idx++) {
-        let hit = trace_ray(current_ray, opaque_only_trace);
-
-        if !hit.hit {
-            // No hit - add background color weighted by remaining transparency
-            let remaining = 1.0 - accumulated_alpha;
-            if remaining > 0.001 {
-                if use_transparent_bg {
-                    // Transparent background - don't add color, leave alpha as is
-                } else {
-                    final_color += uniforms.bg_color.rgb * remaining;
-                    accumulated_alpha = 1.0;
-                }
-            }
-            break;
-        }
-
-        // Store depth and normal from first hit only
-        if first_hit {
-            // Compute proper NDC depth using the projection matrix.
-            // wgpu uses [0, 1] depth range: near → 0, far → 1.
-            // This gives edge detection sufficient resolution to find internal edges.
-            let hit_point_ws = current_ray.origin + hit.t * current_ray.direction;
-            let hit_view = uniforms.view_matrix * vec4<f32>(hit_point_ws, 1.0);
-            let hit_clip = uniforms.proj_matrix * hit_view;
-            let ndc_z = hit_clip.z / hit_clip.w; // [0, 1] in wgpu
-            depth = clamp(ndc_z, 0.001, 0.998);
-            normal = hit.normal * 0.5 + 0.5;
-            first_hit = false;
-        }
-
-        // Shade the hit point
-        var hit_color = shade(current_ray, hit);
-        hit_color = apply_fog(hit_color, hit.t);
-
-        // Check if this is a transparent surface
-        let is_transparent = hit.transparency > 0.001;
-
-        // Calculate this layer's contribution based on transparency_mode
-        var layer_alpha: f32;
-        if uniforms.transparency_mode == 0u {
-            // Mode 0: fast/ugly - ignore transparency, treat as fully opaque
-            layer_alpha = 1.0;
-        } else {
-            // Mode 1: multi-layer, or first transparent layer in mode 2
-            layer_alpha = 1.0 - hit.transparency;
-        }
-
-        let remaining = 1.0 - accumulated_alpha;
-        let contribution = remaining * layer_alpha;
-
-        // Add this layer's color contribution
-        final_color += hit_color * contribution;
-        accumulated_alpha += contribution;
-
-        // If we've accumulated enough opacity, stop
-        if accumulated_alpha > 0.999 {
-            accumulated_alpha = 1.0;
-            break;
-        }
-
-        // Mode 0: always stop after first hit (treat as opaque)
-        if uniforms.transparency_mode == 0u {
-            break;
-        }
-
-        // If this surface is opaque, stop
-        if !is_transparent {
-            break;
-        }
-
-        if uniforms.transparency_mode == 2u {
-            opaque_only_trace = true;
-        }
-
-        // Continue ray from hit point (with small offset to avoid self-intersection)
-        let hit_point = current_ray.origin + hit.t * current_ray.direction;
-        current_ray.origin = hit_point + current_ray.direction * EPSILON * 10.0;
-        // Direction stays the same for transparency (no refraction)
-    }
-
-    // If we didn't hit anything and haven't filled alpha yet, add background
-    if accumulated_alpha < 0.999 && !use_transparent_bg {
-        let remaining = 1.0 - accumulated_alpha;
-        final_color += uniforms.bg_color.rgb * remaining;
-        accumulated_alpha = 1.0;
-    }
-
-    // Clamp and output color with alpha
-    final_color = clamp(final_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let result = trace_layers(generate_ray(pixel));
     let output_index = global_id.y * u32(uniforms.viewport.x) + global_id.x;
-    output_pixels[output_index] = pack4x8unorm(vec4<f32>(final_color, accumulated_alpha));
-
+    output_pixels[output_index] = pack4x8unorm(result.color);
 }

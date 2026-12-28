@@ -53,7 +53,7 @@ pub(super) fn build_shadow_frame_for_direction(
             [0.0, 0.0, -proj[3][2] / proj[2][2], 1.0],
         ],
         view_proj,
-        clip: [near, far, frame.clip[2], far],
+        clip: [near, far, frame.clip[2], distance],
         ..FrameUniforms::default()
     };
     shadow_frame.set_viewport(shadow_size, shadow_size);

@@ -39,7 +39,10 @@ pub use annotations::{
 };
 pub use cache::{with_export_input, CachedRenderFrame, CachedRenderScene};
 pub use colors::ResolvedSceneColors;
-pub use frame::{configure_frame_effects, frame_uniforms_from_camera, frame_uniforms_from_session};
+pub use frame::{
+    configure_frame_effects, fog_parameters, frame_uniforms_from_camera,
+    frame_uniforms_from_session, CameraMatrices,
+};
 pub use markers::{ResolvedSceneMarkers, MARKER_RECENT};
 pub use objects::{visit_render_objects, visit_render_scene, visit_render_scene_deferred};
 pub use picking::resolve_pick;

@@ -190,13 +190,12 @@ impl Representation for LineRep {
         queue: &wgpu::Queue,
     ) {
         let s = input.object_settings.as_ref().unwrap_or(settings);
-        let valence_scale_factor = s.stick.radius * 1.5 * s.stick.valence_scale;
 
         queue.write_buffer(
             &self.build_params_buffer,
             0,
             bytemuck::bytes_of(&LineBuildParams {
-                valence_scale: valence_scale_factor,
+                valence_scale: s.stick.valence_offset(),
                 valence_enabled: if s.stick.valence { 1 } else { 0 },
                 line_width: s.line.width,
                 _pad: 0,

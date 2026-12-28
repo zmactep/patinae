@@ -28,3 +28,19 @@ define_settings_group! {
         }
     }
 }
+
+impl StickSettings {
+    /// Return the perpendicular spacing used to split multiple bonds.
+    pub fn valence_offset(&self) -> f32 {
+        if self.valence {
+            self.radius * 1.5 * self.valence_scale
+        } else {
+            0.
+        }
+    }
+
+    /// Bound a bond endpoint including the outermost valence cylinder.
+    pub fn bond_padding(&self) -> f32 {
+        self.radius + self.valence_offset().abs()
+    }
+}

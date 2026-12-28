@@ -19,6 +19,17 @@ pub enum Projection {
     Orthographic,
 }
 
+impl Projection {
+    /// Resolve the frame projection from the current orthoscopic setting.
+    pub fn from_settings(settings: &patinae_settings::Settings) -> Self {
+        if settings.ui.orthoscopic {
+            Self::Orthographic
+        } else {
+            Self::Perspective
+        }
+    }
+}
+
 /// 25-value view state (PSE format compatible)
 ///
 /// Stored as a flat array of 25 floats:
@@ -289,6 +300,9 @@ impl Default for Camera {
 }
 
 impl Camera {
+    const FIT_NEAR: f32 = 0.1;
+    const MIN_NEAR: f32 = 0.01;
+
     /// Create a new camera with default settings
     pub fn new() -> Self {
         Self::default()
@@ -381,6 +395,16 @@ impl Camera {
         self.framing_override.or(self.host_viewport)
     }
 
+    fn framing_aspect(&self) -> f32 {
+        self.framing_viewport().map_or(self.aspect, viewport_aspect)
+    }
+
+    pub(crate) fn framing_matrix(&self, projection: Projection) -> Mat4 {
+        self.view
+            .projection_matrix(self.framing_aspect(), projection)
+            * self.view.view_matrix()
+    }
+
     pub(crate) fn set_framing_viewport(&mut self, width: u32, height: u32) -> bool {
         let size = (width.max(1), height.max(1));
         self.framing_override.replace(size) != Some(size)
@@ -465,16 +489,11 @@ impl Camera {
         let old_distance = self.view.position.z;
         let new_distance = (old_distance * (1.0 - factor * 0.1)).max(1.0);
 
-        if old_distance > 0.0 {
-            // Scale slab proportionally, enforce minimum, re-center on new distance
-            let old_half = ((self.view.clip_back - self.view.clip_front) * 0.5).max(0.1);
-            let scale = new_distance / old_distance;
-            let new_half = (old_half * scale).max(new_distance * 0.1).max(5.0);
-            self.view.clip_front = (new_distance - new_half).max(0.01);
-            self.view.clip_back = new_distance + new_half;
-        }
-
+        let (_, half) = self.slab();
         self.view.position.z = new_distance;
+        if old_distance > 0.0 {
+            self.set_zoom_clip(half * (new_distance / old_distance), Self::MIN_NEAR);
+        }
     }
 
     /// Zoom by changing the field of view
@@ -542,7 +561,7 @@ impl Camera {
         self.view.origin = center;
 
         // The narrower pair of frustum planes must be tangent to the sphere.
-        let aspect = self.framing_viewport().map_or(self.aspect, viewport_aspect);
+        let aspect = self.framing_aspect();
         let half_y = (self.view.fov * PI / 180.0) * 0.5;
         let half_angle = if aspect < 1.0 {
             (aspect * half_y.tan()).atan()
@@ -552,10 +571,60 @@ impl Camera {
         let distance = (radius / half_angle.sin()).max(10.0);
         self.view.position = Vec3::new(0.0, 0.0, distance);
 
-        // Symmetric clipping centered on camera distance
-        let slab_half = radius.max(distance * 0.1).max(5.0);
-        self.view.clip_front = (distance - slab_half).max(0.1);
-        self.view.clip_back = distance + slab_half;
+        self.set_zoom_clip(radius, Self::FIT_NEAR);
+    }
+
+    /// Preserve the fit's minimum depth interval when adding surrounding geometry.
+    pub(crate) fn extend_zoom_clip(&mut self, radius: f32) {
+        let far = self.view.position.z + radius;
+        if far.is_finite() && far > self.view.clip_back {
+            self.set_zoom_clip(radius, Self::FIT_NEAR);
+        }
+    }
+
+    fn set_zoom_clip(&mut self, radius: f32, min_front: f32) {
+        let half = radius.max(self.view.position.z * 0.1).max(5.0);
+        self.set_slab_bounds(self.view.position.z, half, min_front);
+    }
+
+    // A fitted slab may have lost its front half at the near limit. In that
+    // case the pivot and back plane still describe its full extent. Otherwise
+    // the two planes retain the center of a manually moved slab.
+    fn slab(&self) -> (f32, f32) {
+        let view = &self.view;
+        let half = (view.clip_back - view.clip_front) * 0.5;
+        let pivot = view.position.z;
+        if (view.clip_front == Self::FIT_NEAR || view.clip_front == Self::MIN_NEAR)
+            && pivot >= view.clip_front
+            && view.clip_back - pivot > half
+        {
+            (pivot, view.clip_back - pivot)
+        } else {
+            (view.clip_front + half, half)
+        }
+    }
+
+    fn set_slab_bounds(&mut self, center: f32, half: f32, min_front: f32) {
+        let view = self.view_mut();
+        view.clip_front = (center - half).max(min_front);
+        view.clip_back = (center + half).max(view.clip_front.next_up());
+    }
+
+    /// Center a clipping slab of the requested thickness on the rotation pivot.
+    pub fn set_slab(&mut self, thickness: f32) {
+        self.set_slab_bounds(self.view.position.z, thickness * 0.5, Self::MIN_NEAR);
+    }
+
+    pub(crate) fn scale_slab(&mut self, scale: f32) {
+        let (center, half) = self.slab();
+        self.set_slab_bounds(center, (half * scale).max(2.0), Self::MIN_NEAR);
+    }
+
+    /// Shift the two clipping planes by signed distances in view space.
+    pub fn adjust_clip(&mut self, front: f32, back: f32) {
+        let view = self.view_mut();
+        view.clip_front = (view.clip_front + front).max(Self::MIN_NEAR);
+        view.clip_back = (view.clip_back + back).max(view.clip_front + 0.01);
     }
 
     /// Center on a bounding box without changing zoom level or rotation
@@ -881,6 +950,27 @@ pub fn normalize_matrix(m: &mut Mat4) {
             *v /= w;
         }
     }
+}
+
+#[test]
+fn automatic_clip_resizing_a_moved_slab_preserves_its_center() {
+    let mut camera = Camera::new();
+    camera.set_slab(10.);
+    camera.adjust_clip(8., 8.);
+    camera.scale_slab(0.8);
+    let view = camera.view();
+    assert_eq!((view.clip_front, view.clip_back), (54., 62.));
+}
+
+#[test]
+fn automatic_clip_zoom_preserves_depth_proportions_when_near_is_clamped() {
+    let mut camera = Camera::new();
+    camera.view_mut().position.z = 10.;
+    camera.set_clip_planes(0.1, 40.);
+    camera.zoom(-1.);
+    let view = camera.view();
+    assert!((view.clip_back - 44.).abs() < 1e-4, "{view:?}");
+    assert!(view.clip_front > 0. && view.clip_front <= 0.1);
 }
 
 #[test]

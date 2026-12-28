@@ -40,10 +40,7 @@ pub struct RaytraceUniforms {
     pub bg_color: [f32; 4],
 
     // Fog
-    pub fog_start: f32,
-    pub fog_end: f32,
-    pub fog_density: f32,
-    pub _pad0: f32,
+    pub fog: [f32; 4],
     pub fog_color: [f32; 4],
 
     // Primitive counts
@@ -118,10 +115,7 @@ impl RaytraceUniforms {
             _pad_light2: 0.0,
             _pad_light3: 0.0,
             bg_color: settings.bg_color,
-            fog_start: settings.fog_start,
-            fog_end: settings.fog_end,
-            fog_density: settings.fog_density,
-            _pad0: 0.0,
+            fog: settings.fog,
             fog_color: settings.fog_color,
             sphere_count,
             cylinder_count,

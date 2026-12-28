@@ -7,6 +7,7 @@
 // entries.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
@@ -73,12 +74,10 @@ fn fs_main(input: VsOut) -> TranslucentOut {
     let base = scene_mesh_color(global_id);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
     let alpha = base.a * mesh_params.alpha_mul;
     let z_view = -input.view_pos.z;
-    return write_translucent(lit, alpha, z_view, frame.clip.w);
+    return write_translucent(lit, alpha, z_view);
 }
 
 @fragment
@@ -92,8 +91,6 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     let base = scene_mesh_color(global_id);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
     return vec4<f32>(lit, 1.0);
 }

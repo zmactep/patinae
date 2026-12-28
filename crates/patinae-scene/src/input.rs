@@ -283,6 +283,36 @@ impl InputState {
         self.mouse_pos
     }
 
+    /// Apply pending camera gestures and report whether the host needs a redraw.
+    pub fn apply_camera_deltas(
+        &mut self,
+        camera: &mut crate::Camera,
+        viewport_height: f32,
+        mouse_wheel_scale: f32,
+    ) -> bool {
+        let deltas = self.take_camera_deltas();
+        if deltas.is_empty() {
+            return false;
+        }
+        let pan = camera.screen_vertex_scale(viewport_height) * self.pan_sensitivity;
+        for delta in deltas {
+            match delta {
+                CameraDelta::Rotate { x, y } => {
+                    camera.rotate_x(x);
+                    camera.rotate_y(y);
+                }
+                CameraDelta::Translate(v) => camera.translate(v * pan),
+                CameraDelta::Zoom(z) => camera.zoom(z),
+                CameraDelta::Clip { front, back } => camera.adjust_clip(front, back),
+                CameraDelta::SlabScale(delta) => {
+                    let scale = (1.0 + 0.04 * mouse_wheel_scale * delta).clamp(0.5, 2.0);
+                    camera.scale_slab(scale);
+                }
+            }
+        }
+        true
+    }
+
     /// Process accumulated input and return camera deltas
     ///
     /// This consumes the accumulated deltas and returns the corresponding

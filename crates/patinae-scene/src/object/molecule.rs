@@ -4,12 +4,12 @@
 
 use lin_alg::f32::Vec3;
 use patinae_mol::{
-    Atom, AtomColorTarget, AtomIndex, CoordSet, DirtyFlags, ObjectMolecule, RepMask,
+    Atom, AtomColorTarget, AtomIndex, CoordSet, DirtyFlags, InstanceTable, ObjectMolecule, RepMask,
 };
 use patinae_select::SelectionResult;
 use patinae_settings::ObjectOverrides;
 
-use super::{Object, ObjectState, ObjectType};
+use super::{include_point, Object, ObjectState, ObjectType};
 
 const MOLECULAR_REPS: RepMask = RepMask(RepMask::ALL.0 & !RepMask::LABELS.0);
 
@@ -79,9 +79,7 @@ impl MoleculeObject {
         state: usize,
     ) -> Option<Vec3> {
         let point = self.instance_coord_at(atom, instance, state)?;
-        let world =
-            self.state.transform.clone() * lin_alg::f32::Vec4::new(point.x, point.y, point.z, 1.0);
-        Some(Vec3::new(world.x, world.y, world.z))
+        Some(self.world_point(point))
     }
 
     /// Returns displayed atom count, counting source subsets once per copy.
@@ -94,6 +92,60 @@ impl MoleculeObject {
                     .displayed_count(self.molecule.atom_count())
                     .unwrap_or(0)
             })
+    }
+
+    /// Visit world-space corners and maximum padding once per copy.
+    /// A missing padding excludes that atom from the shared source bounds.
+    pub(super) fn visit_copy_bounds(
+        &self,
+        table: &InstanceTable,
+        padding: impl Fn(AtomIndex, &[u32]) -> Option<f32>,
+        mut visit: impl FnMut([Vec3; 8], f32),
+    ) {
+        let Some(coords) = self.display_coord_set() else {
+            return;
+        };
+        let groups: Vec<_> = table
+            .groups
+            .iter()
+            .map(|group| {
+                let mut bounds = None;
+                let mut pad = 0.0_f32;
+                let mut include = |(index, point)| {
+                    if let Some(radius) = padding(index, &group.indices).filter(|r| r.is_finite()) {
+                        include_point(&mut bounds, point);
+                        pad = pad.max(radius);
+                    }
+                };
+                if group.indices.is_empty() {
+                    coords.iter_with_atoms().for_each(include);
+                } else {
+                    for &index in &group.indices {
+                        let index = AtomIndex(index);
+                        if let Some(point) = coords.get_atom_coord(index) {
+                            include((index, point));
+                        }
+                    }
+                }
+                bounds.map(|bounds| (bounds, pad))
+            })
+            .collect();
+        for copy in &table.copies {
+            let Some(&Some((bounds, pad))) = groups.get(copy.group as usize) else {
+                continue;
+            };
+            let corners = bounds_corners(bounds).map(|p| {
+                self.world_point(patinae_mol::transform_instance_point(&copy.transform, p))
+            });
+            visit(corners, pad);
+        }
+    }
+
+    #[inline]
+    pub(super) fn world_point(&self, point: Vec3) -> Vec3 {
+        let world =
+            self.state.transform.clone() * lin_alg::f32::Vec4::new(point.x, point.y, point.z, 1.0);
+        Vec3::new(world.x, world.y, world.z)
     }
 
     /// Rejects structural edits until the user materializes the object.
@@ -607,59 +659,23 @@ impl Object for MoleculeObject {
     }
 
     fn extent(&self) -> Option<(Vec3, Vec3)> {
-        let mut minimum = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-        let mut maximum = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let mut include = |point: Vec3| {
-            minimum.x = minimum.x.min(point.x);
-            minimum.y = minimum.y.min(point.y);
-            minimum.z = minimum.z.min(point.z);
-            maximum.x = maximum.x.max(point.x);
-            maximum.y = maximum.y.max(point.y);
-            maximum.z = maximum.z.max(point.z);
-        };
-        // Cache each subset's bounds locally, avoiding an atom walk per copy.
+        let mut bounds = None;
         if let Some(table) = &self.state.instances {
-            let group_bounds: Vec<_> = table
-                .groups
-                .iter()
-                .map(|group| {
-                    if group.indices.is_empty() {
-                        return self.molecule.bounding_box(self.display_state);
+            self.visit_copy_bounds(
+                table,
+                |_, _| Some(0.),
+                |corners, _| {
+                    for point in corners {
+                        include_point(&mut bounds, point);
                     }
-                    let points = group
-                        .indices
-                        .iter()
-                        .filter_map(|&atom| self.display_coord(AtomIndex(atom)));
-                    points.fold(None, |bounds: Option<(Vec3, Vec3)>, p| {
-                        Some(match bounds {
-                            None => (p, p),
-                            Some((min, max)) => (
-                                Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z)),
-                                Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z)),
-                            ),
-                        })
-                    })
-                })
-                .collect();
-            for copy in &table.copies {
-                let Some(Some(bounds)) = group_bounds.get(copy.group as usize) else {
-                    continue;
-                };
-                for point in bounds_corners(*bounds) {
-                    let point = patinae_mol::transform_instance_point(&copy.transform, point);
-                    let world = self.state.transform.clone()
-                        * lin_alg::f32::Vec4::new(point.x, point.y, point.z, 1.0);
-                    include(Vec3::new(world.x, world.y, world.z));
-                }
-            }
+                },
+            );
         } else {
             for point in bounds_corners(self.molecule.bounding_box(self.display_state)?) {
-                let world = self.state.transform.clone()
-                    * lin_alg::f32::Vec4::new(point.x, point.y, point.z, 1.0);
-                include(Vec3::new(world.x, world.y, world.z));
+                include_point(&mut bounds, self.world_point(point));
             }
         }
-        minimum.x.is_finite().then_some((minimum, maximum))
+        bounds
     }
 
     fn n_states(&self) -> usize {

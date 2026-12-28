@@ -246,3 +246,110 @@ impl RenderState {
         self.record_raster_aa(&frame, encoder, has_selection_overlay);
     }
 }
+
+#[test]
+#[ignore = "requires a real GPU"]
+fn gpu_fog_uses_linear_depth_for_lit_and_unlit_geometry() {
+    use super::sync_flow::{instance_test_device, instance_test_molecule, instance_test_object};
+    use crate::{capture::capture_rgba, FrameUniforms, RenderInput, SceneLod};
+    use patinae_mol::RepMask;
+    use patinae_settings::{ResolvedSettings, Settings};
+
+    let (device, queue) = instance_test_device();
+    let mut state = RenderState::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (128, 128));
+    for (rep, width) in [
+        (RepMask::LINES, 1.0),
+        (RepMask::LINES, 4.0),
+        (RepMask::DOTS, 1.0),
+        (RepMask::SPHERES, 1.0),
+        (RepMask::STICKS, 1.0),
+    ] {
+        let molecule = instance_test_molecule(rep);
+        let colors = vec![[1.; 4]; molecule.atom_count()];
+        let mut object = instance_test_object(&molecule, &colors, rep, 1, None);
+        object.transform[3][0] = -1001.;
+        object.transform[3][1] = -5.;
+        let mut settings = ResolvedSettings::resolve(&Settings::default(), None);
+        settings.line.width = width;
+        let input = RenderInput {
+            objects: &[object],
+            maps: &[],
+            strokes: &[],
+            settings: &settings,
+            lod: SceneLod::Auto,
+        };
+        for perspective in [false, true] {
+            let mut draw = |clip, amount, pivot| {
+                let mut frame = FrameUniforms::default()
+                    .with_test_camera(40., 12., perspective, clip)
+                    .with_flat_lighting();
+                frame.fog = [pivot, 12., amount, 0.];
+                capture_rgba(&mut state, 128, 128, &frame, &input).unwrap()
+            };
+            let clear = draw((30., 50.), 0., 40.);
+            let fogged = draw((30., 50.), 1., 40.);
+            let wide = draw((0.1, 1000.), 1., 40.);
+            let distant = draw((0.1, 1000.), 1., 28.);
+            let red = |pixels: &[u8]| pixels.iter().step_by(4).map(|&v| f32::from(v)).sum::<f32>();
+            // At the pivot, a ramp starting at zero mixes 50% background.
+            let ratio = red(&fogged) / red(&clear);
+            assert!(red(&distant) < red(&fogged) * 0.5);
+            assert!(
+                (0.3..0.7).contains(&ratio),
+                "{rep:?} width={width}, perspective={perspective}: {ratio}"
+            );
+            assert!(
+                (red(&wide) / red(&fogged) - 1.).abs() < 0.01,
+                "{rep:?} width={width}"
+            );
+            assert!(clear[3..]
+                .iter()
+                .step_by(4)
+                .eq(fogged[3..].iter().step_by(4)));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a real GPU"]
+fn gpu_fog_on_overlapping_dots_uses_the_nearest_sample_in_either_order() {
+    use super::sync_flow::{instance_test_device, instance_test_molecule, instance_test_object};
+    use crate::{capture::capture_rgba, FrameUniforms, RenderInput, SceneLod};
+    use patinae_mol::RepMask;
+    use patinae_settings::{ResolvedSettings, Settings};
+
+    let (device, queue) = instance_test_device();
+    let mut state = RenderState::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (128, 128));
+    let molecule = instance_test_molecule(RepMask::DOTS);
+    let colors = vec![[1.; 4]; molecule.atom_count()];
+    let settings = ResolvedSettings::resolve(&Settings::default(), None);
+    let mut frame = FrameUniforms::default().with_test_camera(40., 12., false, (1., 80.));
+    frame.fog = [40., 12., 1., 0.];
+    // In orthographic projection the two layers cover exactly the same pixels.
+    for offsets in [[10., -10.], [-10., 10.]] {
+        let objects = [0, 1].map(|i| {
+            let mut object = instance_test_object(&molecule, &colors, RepMask::DOTS, i + 1, None);
+            object.transform[3] = [-1001., -5., offsets[i as usize], 1.];
+            object
+        });
+        let input = RenderInput {
+            objects: &objects,
+            maps: &[],
+            strokes: &[],
+            settings: &settings,
+            lod: SceneLod::Auto,
+        };
+        let pixels = capture_rgba(&mut state, 128, 128, &frame, &input).unwrap();
+        let mut covered = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[3] != 0)
+            .peekable();
+        assert!(covered.peek().is_some());
+        assert!(
+            covered.all(|pixel| pixel[0] > 128),
+            "far layer won: {offsets:?}"
+        );
+    }
+}

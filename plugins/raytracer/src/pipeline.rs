@@ -132,7 +132,7 @@ impl RaytracePipeline {
         // Create shader module
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Raytrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(shaders::RAYTRACE.into()),
+            source: wgpu::ShaderSource::Wgsl(shaders::raytrace().into()),
         });
 
         // Create pipeline layout

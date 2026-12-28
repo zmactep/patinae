@@ -10,6 +10,9 @@ pub mod uniforms;
 
 use std::time::Instant;
 
+use patinae_render::frame::DepthRange;
+use patinae_scene::{bridge::CameraMatrices, Projection, SceneView};
+
 use crate::bvh::Bvh;
 use crate::edge_pipeline::{CompositePipeline, DownsamplePipeline, EdgeDetectPipeline};
 use crate::error::{RaytraceError, RaytraceResult};
@@ -47,37 +50,30 @@ pub struct RaytraceParams {
 }
 
 impl RaytraceParams {
-    /// Create new raytracing parameters with default settings.
+    /// Create parameters with a 90° perspective field of view on both axes.
     pub fn new(width: u32, height: u32) -> Self {
+        // Standalone callers historically sample a square frustum even on
+        // rectangular outputs. Scene renders supply their own projection.
+        let view = SceneView {
+            fov: 90.,
+            position: lin_alg::f32::Vec3::new(0., 0., 0.),
+            ..SceneView::default()
+        };
+        let camera =
+            CameraMatrices::from_view(&view, (1, 1), Projection::Perspective, DepthRange::Standard);
+        Self::from_camera(width, height, camera)
+    }
+
+    pub(crate) fn from_camera(width: u32, height: u32, camera: CameraMatrices) -> Self {
         Self {
             width,
             height,
             antialias: 1,
-            view_matrix: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            proj_matrix: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            view_inv_matrix: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            proj_inv_matrix: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            camera_pos: [0.0, 0.0, 10.0, 1.0],
+            view_matrix: camera.view,
+            proj_matrix: camera.proj,
+            view_inv_matrix: camera.view_inv,
+            proj_inv_matrix: camera.proj_inv,
+            camera_pos: camera.view_inv[3],
             settings: RaytraceSettings::default(),
         }
     }

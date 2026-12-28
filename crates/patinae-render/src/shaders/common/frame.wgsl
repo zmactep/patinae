@@ -19,15 +19,15 @@ struct FrameUniforms {
     light_dirs:       array<vec4<f32>, MAX_LIGHTS>,
     // (ambient, direct, reflect, specular)
     light_intensity:  vec4<f32>,
-    // (shininess, spec_direct, spec_direct_power, depth_cue_factor)
+    // (shininess, spec_direct, spec_direct_power, _)
     light_spec:       vec4<f32>,
     // (light_count_as_f32, spec_count_as_f32, _, _) — cast to i32 in shader.
     light_counts:     vec4<f32>,
-    // (start, end, density, _)
+    // (pivot_depth, half_height_at_pivot, amount, start)
     fog:              vec4<f32>,
     // (r, g, b, _)
     fog_color:        vec4<f32>,
-    // (near, far, picking_scale, scene_max_depth) — scene_max_depth rescales WBOIT.
+    // (near, far, picking_scale, wboit_depth_scale)
     clip:             vec4<f32>,
     // (width, height, 1/width, 1/height) in physical pixels.
     viewport:         vec4<f32>,

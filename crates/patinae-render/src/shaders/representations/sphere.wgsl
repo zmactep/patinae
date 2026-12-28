@@ -7,6 +7,7 @@
 // the host expects.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
@@ -44,9 +45,7 @@ fn shade_sphere(input: SphereVertex, global_id: u32) -> SphereShade {
     let hit = input.center_view + normal;
     let base = scene_sphere_color(global_id);
     let view_dir = view_direction(hit);
-    var lit = classic_lighting(normal, view_dir, base.rgb);
-    lit = apply_fog(lit, -hit.z);
-    lit = apply_depth_cue(lit, -hit.z);
+    let lit = classic_lighting(normal, view_dir, base.rgb);
 
     let clip_z = sphere_depth(hit);
 
@@ -75,8 +74,8 @@ fn fs_main(input: SphereVertex) -> SphereTranslucentOut {
         discard;
     }
     let s = shade_sphere(input, global_id);
-    let lit = apply_shadow(s.lit, s.world);
-    let wboit = write_translucent(lit, s.alpha, s.z_view, frame.clip.w);
+    let lit = apply_shadow_and_fog(s.lit, s.world, s.z_view);
+    let wboit = write_translucent(lit, s.alpha, s.z_view);
     return SphereTranslucentOut(wboit.accum, wboit.reveal, s.clip_z);
 }
 
@@ -89,7 +88,7 @@ fn fs_opaque(input: SphereVertex) -> OpaqueOut {
     let s = shade_sphere(input, global_id);
     var out: OpaqueOut;
     out.depth = s.clip_z;
-    out.color = vec4<f32>(apply_shadow(s.lit, s.world), 1.0);
+    out.color = vec4<f32>(apply_shadow_and_fog(s.lit, s.world, s.z_view), 1.0);
     return out;
 }
 

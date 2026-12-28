@@ -3,6 +3,7 @@
 // to look it up in the scene store.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
@@ -106,9 +107,7 @@ fn cartoon_color(input: VsOut, front_facing: bool, global_id: u32) -> vec4<f32> 
     let base = cartoon_base_color(global_id);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, base.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
     return vec4<f32>(lit, base.a);
 }
 
@@ -146,7 +145,7 @@ fn fs_main(input: VsOut, @builtin(front_facing) front_facing: bool) -> Transluce
     check_cartoon_visibility(global_id);
     let color = cartoon_color(input, front_facing, global_id);
     let alpha = color.a * backbone_alpha(global_id);
-    return write_translucent(color.rgb, alpha, -input.view_pos.z, frame.clip.w);
+    return write_translucent(color.rgb, alpha, -input.view_pos.z);
 }
 
 @fragment

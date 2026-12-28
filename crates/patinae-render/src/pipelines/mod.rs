@@ -100,10 +100,12 @@ impl DrawShader {
                 MAIN_DEPTH.closer_or_equal(),
                 &translucent_color_targets(),
             ),
+            // Opaque dot samples overlap in arbitrary GPU compaction order.
+            // Keep the nearest sample's color and fog depth, as in picking.
             DrawPass::Color(DrawPhase::FastOverlay) => (
                 "fast_overlay.pipeline",
                 "fs_opaque",
-                false,
+                true,
                 MAIN_DEPTH.closer_or_equal(),
                 &opaque_color_target(ctx.color_format),
             ),

@@ -1,7 +1,7 @@
-// Multi-light Phong shading, fog, depth-cue, directional depth occlusion,
+// Multi-light Phong shading, directional depth occlusion,
 // and multi-directional atlas ambient occlusion.
 // Reads `frame.*` from group 0 and occlusion resources from group 1. Every
-// consumer must include `// {{INCLUDE_FRAME}}` before `// {{INCLUDE_LIGHTING}}`.
+// consumer must include the frame and fog helpers before lighting.
 //
 // The model:
 //   - Headlight (camera-attached) controlled by `direct` / `spec_direct`.
@@ -126,11 +126,15 @@ fn shadow_visibility(world_pos: vec3<f32>) -> f32 {
     return mix(1.0 - intensity, 1.0, lit);
 }
 
-fn apply_shadow(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+// Shadows and ambient occlusion affect the material, never the fog tint.
+fn apply_shadow_and_fog(color: vec3<f32>, world_pos: vec3<f32>, depth: f32) -> vec3<f32> {
+    var visibility: f32;
     if occlusion.atlas.z == OCCLUSION_MODE_ATLAS_AO {
-        return color * atlas_ambient_occlusion(world_pos);
+        visibility = atlas_ambient_occlusion(world_pos);
+    } else {
+        visibility = shadow_visibility(world_pos);
     }
-    return color * shadow_visibility(world_pos);
+    return apply_fog(color * visibility, depth);
 }
 
 fn atlas_tile_depth(world_pos: vec3<f32>, index: u32) -> vec2<f32> {
@@ -175,35 +179,4 @@ fn atlas_ambient_occlusion(world_pos: vec3<f32>) -> f32 {
     }
     let fraction_lit = lit_count / f32(count);
     return clamp(mix(1.0, fraction_lit, intensity), 0.0, 1.0);
-}
-
-// Linear fog blend. `depth` is view-space distance to the fragment.
-fn apply_fog(color: vec3<f32>, depth: f32) -> vec3<f32> {
-    let density = frame.fog.z;
-    if density <= 0.0 {
-        return color;
-    }
-    let start = frame.fog.x;
-    let end = frame.fog.y;
-    if end <= start {
-        return color;
-    }
-    let fog_factor = clamp((end - depth) / (end - start), 0.0, 1.0);
-    return mix(frame.fog_color.rgb, color, fog_factor);
-}
-
-// Depth cue scales colour by `1 - factor * normalized_depth * 0.5`.
-fn apply_depth_cue(color: vec3<f32>, depth: f32) -> vec3<f32> {
-    let factor = frame.light_spec.w;
-    if factor <= 0.0 {
-        return color;
-    }
-    let near = frame.clip.x;
-    let far = frame.clip.y;
-    if far <= near {
-        return color;
-    }
-    let normalized_depth = clamp((depth - near) / (far - near), 0.0, 1.0);
-    let cue = 1.0 - factor * normalized_depth * 0.5;
-    return color * cue;
 }

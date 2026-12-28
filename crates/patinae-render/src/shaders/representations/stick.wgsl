@@ -8,6 +8,7 @@
 // host's expectations.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_CAPSULE}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
@@ -134,12 +135,10 @@ fn fs_main(input: VsOut) -> StickFsOut {
     let view_dir = view_direction(h.point);
     var lit = classic_lighting(h.normal, view_dir, s.base.rgb);
     let world_pos = (frame.view_inv * vec4<f32>(h.point, 1.0)).xyz;
-    lit = apply_shadow(lit, world_pos);
-    lit = apply_fog(lit, -h.point.z);
-    lit = apply_depth_cue(lit, -h.point.z);
+    lit = apply_shadow_and_fog(lit, world_pos, -h.point.z);
     let alpha = s.base.a * s.alpha;
     let z_view = -h.point.z;
-    let wboit = write_translucent(lit, alpha, z_view, frame.clip.w);
+    let wboit = write_translucent(lit, alpha, z_view);
 
     let depth = hit_depth_or_discard(h.point);
 
@@ -174,9 +173,7 @@ fn fs_opaque(input: VsOut) -> StickOpaqueOut {
     let view_dir = view_direction(h.point);
     var lit = classic_lighting(h.normal, view_dir, s.base.rgb);
     let world_pos = (frame.view_inv * vec4<f32>(h.point, 1.0)).xyz;
-    lit = apply_shadow(lit, world_pos);
-    lit = apply_fog(lit, -h.point.z);
-    lit = apply_depth_cue(lit, -h.point.z);
+    lit = apply_shadow_and_fog(lit, world_pos, -h.point.z);
 
     let depth = hit_depth_or_discard(h.point);
     var out: StickOpaqueOut;

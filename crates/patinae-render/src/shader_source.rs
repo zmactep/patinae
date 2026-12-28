@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! // {{INCLUDE_FRAME}}
+//! // {{INCLUDE_FOG}}
 //! // {{INCLUDE_WBOIT}}
 //! // {{INCLUDE_LIGHTING}}
 //! // {{INCLUDE_SCENE}}
@@ -15,10 +16,12 @@
 //!
 //! `expand` substitutes the directive line with the corresponding source.
 //!
-//! `INCLUDE_LIGHTING` requires `INCLUDE_FRAME` to come first — the
-//! lighting helpers reference `frame.light_intensity` etc.
+//! `INCLUDE_LIGHTING` and `INCLUDE_FOG` both read `frame` from `INCLUDE_FRAME`.
 
 const FRAME_WGSL: &str = include_str!("shaders/common/frame.wgsl");
+/// View-space fog blending without global uniforms or binding requirements.
+pub const FOG_CURVE_WGSL: &str = include_str!("shaders/common/fog_curve.wgsl");
+const FOG_WGSL: &str = include_str!("shaders/common/fog.wgsl");
 const SPHERE_IMPOSTOR_WGSL: &str = include_str!("shaders/common/sphere.wgsl");
 const SPHERE_GEOMETRY_WGSL: &str = include_str!("shaders/common/sphere_geometry.wgsl");
 const CAPSULE_WGSL: &str = include_str!("shaders/common/capsule.wgsl");
@@ -99,14 +102,24 @@ pub const CULL_ELLIPSOID_WGSL: &str = include_str!("shaders/compute/cull_ellipso
 /// Expand `{{INCLUDE_*}}` directives. Unknown directives pass through
 /// unchanged so future additions don't silently break.
 pub fn expand(src: &str) -> String {
-    let cap =
-        src.len() + FRAME_WGSL.len() + WBOIT_WGSL.len() + LIGHTING_WGSL.len() + SCENE_WGSL.len();
+    let cap = src.len()
+        + FRAME_WGSL.len()
+        + FOG_CURVE_WGSL.len()
+        + FOG_WGSL.len()
+        + WBOIT_WGSL.len()
+        + LIGHTING_WGSL.len()
+        + SCENE_WGSL.len();
     let mut out = String::with_capacity(cap);
     for line in src.lines() {
         let trimmed = line.trim();
         match trimmed {
             "// {{INCLUDE_FRAME}}" => {
                 out.push_str(FRAME_WGSL);
+                out.push('\n');
+            }
+            "// {{INCLUDE_FOG}}" => {
+                out.push_str(FOG_CURVE_WGSL);
+                out.push_str(FOG_WGSL);
                 out.push('\n');
             }
             "// {{INCLUDE_SPHERE_IMPOSTOR}}" => {

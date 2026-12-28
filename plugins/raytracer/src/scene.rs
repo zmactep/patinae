@@ -5,7 +5,8 @@
 
 use patinae_color::NamedPalette;
 use patinae_plugin::prelude::*;
-use patinae_scene::normalize_matrix;
+use patinae_render::frame::DepthRange;
+use patinae_scene::{bridge::CameraMatrices, Projection};
 
 /// Reflect-scale adjustment for classic shading so multiple positional lights
 /// do not pile up.
@@ -63,6 +64,7 @@ fn resolve_raytrace_settings(
     named_palette: &NamedPalette,
     clear_color: [f32; 3],
     ray: &ResolvedRaySettings,
+    fog: [f32; 4],
 ) -> RaytraceSettings {
     let classic = &settings.shading.classic;
 
@@ -129,9 +131,7 @@ fn resolve_raytrace_settings(
         specular,
         shininess,
         bg_color: [clear_color[0], clear_color[1], clear_color[2], 1.0],
-        fog_start: settings.shading.common.fog_start,
-        fog_end: 1.0,
-        fog_density: settings.shading.common.fog,
+        fog,
         fog_color: [clear_color[0], clear_color[1], clear_color[2], 1.0],
         ray_shadow: ray.shadow,
         ray_max_passes: ray.max_passes as u32,
@@ -154,42 +154,8 @@ fn resolve_raytrace_settings(
     }
 }
 
-/// Camera matrices needed by the raytracing pipeline.
-struct CameraMatrices {
-    view: [[f32; 4]; 4],
-    proj: [[f32; 4]; 4],
-    view_inv: [[f32; 4]; 4],
-    proj_inv: [[f32; 4]; 4],
-    camera_pos: [f32; 4],
-}
-
-/// Compute camera matrices from a view matrix and a projection matrix.
-fn extract_camera_matrices(
-    view_matrix: lin_alg::f32::Mat4,
-    proj_matrix: lin_alg::f32::Mat4,
-) -> CameraMatrices {
-    let mut view_inv = view_matrix
-        .inverse()
-        .unwrap_or(lin_alg::f32::Mat4::new_identity());
-    normalize_matrix(&mut view_inv);
-    let camera_pos = [view_inv.data[12], view_inv.data[13], view_inv.data[14], 1.0];
-
-    let mut proj_inv = proj_matrix
-        .inverse()
-        .unwrap_or(lin_alg::f32::Mat4::new_identity());
-    normalize_matrix(&mut proj_inv);
-
-    CameraMatrices {
-        view: matrix_to_array(view_matrix),
-        proj: matrix_to_array(proj_matrix),
-        view_inv: matrix_to_array(view_inv),
-        proj_inv: matrix_to_array(proj_inv),
-        camera_pos,
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Scene raytracing (mutable viewer — sets camera aspect temporarily)
+// Scene raytracing
 // ---------------------------------------------------------------------------
 
 pub(crate) fn raytrace_scene(
@@ -200,29 +166,25 @@ pub(crate) fn raytrace_scene(
     antialias: u32,
     target: RaytraceDispatchTarget,
 ) -> Result<RaytraceSceneOutput, RaytraceSceneError> {
+    let view = viewer.camera().current_view();
+    let settings = viewer.settings();
+    let cam = CameraMatrices::from_view(
+        &view,
+        (final_width, final_height),
+        Projection::from_settings(settings),
+        // The outline pass uses increasing depth and clears to 1.
+        DepthRange::Standard,
+    );
     let rt_settings = resolve_raytrace_settings(
-        viewer.settings(),
+        settings,
         viewer.named_palette(),
         viewer.clear_color(),
         ray,
+        patinae_scene::bridge::fog_parameters(&view, &cam.proj, settings),
     );
 
-    // Camera matrices — temporarily set aspect ratio for the output dimensions
-    let camera = viewer.camera_mut();
-    let original_aspect = camera.aspect();
-    camera.set_aspect(final_width as f32 / final_height as f32);
-    let cam = extract_camera_matrices(camera.view_matrix(), camera.projection_matrix());
-    camera.set_aspect(original_aspect);
-
-    let params = RaytraceParams::new(final_width, final_height)
+    let params = RaytraceParams::from_camera(final_width, final_height, cam)
         .with_antialias(antialias)
-        .with_camera(
-            cam.view,
-            cam.proj,
-            cam.view_inv,
-            cam.proj_inv,
-            cam.camera_pos,
-        )
         .with_settings(rt_settings);
 
     let output =
@@ -258,13 +220,4 @@ pub(crate) fn raytrace_scene(
             })
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helper
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn matrix_to_array(m: lin_alg::f32::Mat4) -> [[f32; 4]; 4] {
-    <[[f32; 4]; 4]>::from(m)
 }

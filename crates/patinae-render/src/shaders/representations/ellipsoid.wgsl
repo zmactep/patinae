@@ -14,6 +14,7 @@
 // view space for shading + depth.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
@@ -116,9 +117,7 @@ fn shade_ellipsoid(input: VsOut, global_id: u32) -> EllipsoidShade {
 
     let base = scene_ellipsoid_color(global_id);
     let view_dir = -hit_view;
-    var lit = classic_lighting(normal, view_dir, base.rgb);
-    lit = apply_fog(lit, -hit_view.z);
-    lit = apply_depth_cue(lit, -hit_view.z);
+    let lit = classic_lighting(normal, view_dir, base.rgb);
 
     let clip = frame.proj * vec4<f32>(hit_view, 1.0);
     let atom = scene_atom(global_id);
@@ -140,8 +139,8 @@ fn fs_main(input: VsOut) -> TranslucentOut {
         discard;
     }
     let s = shade_ellipsoid(input, global_id);
-    let lit = apply_shadow(s.lit, s.world);
-    return write_translucent(lit, s.alpha, s.z_view, frame.clip.w);
+    let lit = apply_shadow_and_fog(s.lit, s.world, s.z_view);
+    return write_translucent(lit, s.alpha, s.z_view);
 }
 
 struct EllipsoidOpaqueOut {
@@ -158,7 +157,7 @@ fn fs_opaque(input: VsOut) -> EllipsoidOpaqueOut {
     let s = shade_ellipsoid(input, global_id);
     var out: EllipsoidOpaqueOut;
     out.depth = s.clip_z;
-    out.color = vec4<f32>(apply_shadow(s.lit, s.world), 1.0);
+    out.color = vec4<f32>(apply_shadow_and_fog(s.lit, s.world, s.z_view), 1.0);
     return out;
 }
 

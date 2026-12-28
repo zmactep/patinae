@@ -363,7 +363,7 @@ fn scene_atoms_descriptor(id: u64, element_count: u64) -> RenderArtifactBufferDe
 #[test]
 fn artifact_wgsl_modules_parse_and_validate() {
     let modules: [(&str, String); 11] = [
-        ("ray.main", shaders::RAYTRACE.to_string()),
+        ("ray.main", shaders::raytrace()),
         (
             "ray.standalone.downsample",
             shaders::STANDALONE_DOWNSAMPLE.to_string(),
@@ -1220,6 +1220,123 @@ fn gpu_artifact_bvh_and_raytrace_obey_metadata_nearest_hit_normals_and_alpha() {
 
 #[test]
 #[ignore = "requires a real GPU; run make test-gpu"]
+fn gpu_fog_uses_camera_depth_for_each_layer_in_both_paths() {
+    use crate::bvh::Bvh;
+    use crate::gpu::{uniforms::RaytraceUniforms, RaytraceContext, RaytraceParams};
+    use crate::primitive::Primitives;
+    use bytemuck::Zeroable;
+    use patinae_render::frame::DepthRange;
+    use patinae_scene::{bridge::CameraMatrices, Projection, SceneView};
+
+    let gpu = ArtifactGpu::new();
+    let mut standalone = RaytraceContext::new(&gpu.device).unwrap();
+    // Two planes at depths 0.3 and 0.6. Oblique rays travel further to
+    // reach the same depths, and the second ray starts on the first plane.
+    let layers = [(1.7, 0.5), (1.4, 0.5)];
+    let mut primitives = Primitives::new();
+    for (z, alpha) in layers {
+        primitives.triangles.push(GpuTriangle::flat(
+            [-1., -1., z],
+            [1., -1., z],
+            [0., 1., z],
+            [0.2, 0.4, 0.8, alpha],
+            1. - alpha,
+        ));
+    }
+    let bvh = Bvh::build(&primitives).unwrap();
+    let nodes = gpu.buffer(&bvh.nodes, false);
+    let indices = gpu.buffer(&bvh.primitive_indices, false);
+    let triangles = gpu.buffer(&layers.map(|(z, a)| compact_triangle(z, a)), false);
+    let spheres = gpu.buffer(&[GpuSphere::zeroed()], false);
+    let cylinders = gpu.buffer(&[GpuCylinder::zeroed()], false);
+    let capsules = gpu.buffer(&[GpuCapsule::zeroed()], false);
+    let metadata = gpu.buffer(
+        &[ArtifactPrimitiveMetadata {
+            triangle_count: 2,
+            primitive_count: 2,
+            triangle_capacity: 2,
+            ..ArtifactPrimitiveMetadata::zeroed()
+        }],
+        false,
+    );
+    let output = gpu.buffer(&[0_u32; 3], false);
+    let mut params = RaytraceParams::new(3, 1);
+    params.view_matrix[3][2] = -2.;
+    params.view_inv_matrix[3][2] = 2.;
+    params.camera_pos[2] = 2.;
+    params.settings.ambient = 1.;
+    params.settings.direct = 0.;
+    params.settings.specular = 0.;
+    params.settings.light_count = 1;
+    params.settings.ray_shadow = false;
+    params.settings.ray_opaque_background = false;
+    params.settings.transparency_mode = 1;
+    params.settings.fog = [0.3, 0.3, 1., 0.];
+    let perspective = (params.proj_matrix, params.proj_inv_matrix);
+    let mut view = SceneView::new();
+    view.position.z = 2.;
+    view.fov = 90.;
+    let ortho = CameraMatrices::from_view(
+        &view,
+        (1, 1),
+        Projection::Orthographic,
+        DepthRange::Standard,
+    );
+    let ortho = (ortho.proj, ortho.proj_inv);
+    // With fog, smoothstep at 0.5 and 0.75 leaves 50% and 15.625%
+    // of the color respectively. The layers contribute 1/2 and 1/4
+    // to the premultiplied color, with a combined alpha of 3/4.
+    let fogged = [15, 29, 59, 191];
+    for (proj, enabled, tint, expected) in [
+        (perspective, false, 0., [[38, 77, 153, 191]; 3]),
+        (perspective, true, 0., [fogged; 3]),
+        // Parallel side rays start at x = ±4/3 and miss both layers.
+        (ortho, true, 0., [[0; 4], fogged, [0; 4]]),
+        (perspective, true, 1., [[132, 147, 177, 191]; 3]),
+    ] {
+        (params.proj_matrix, params.proj_inv_matrix) = proj;
+        params.settings.ray_trace_fog = enabled;
+        params.settings.fog_color = [tint, tint, tint, 1.];
+        let rgba = standalone
+            .raytrace(&gpu.device, &gpu.queue, &primitives, &bvh, &params)
+            .unwrap();
+        let uniforms = gpu.buffer(
+            &[RaytraceUniforms::from_params(&params, &primitives, &bvh)],
+            true,
+        );
+        gpu.dispatch(
+            &shaders::artifact_raytrace_output_buffer(),
+            "main",
+            &[
+                (0, &uniforms),
+                (1, &spheres),
+                (2, &cylinders),
+                (3, &capsules),
+                (4, &triangles),
+                (5, &nodes),
+                (6, &indices),
+                (7, &output),
+                (8, &metadata),
+            ],
+        );
+        let packed = gpu.read::<u32>(&output);
+        for (path, pixels) in [
+            ("standalone", rgba.as_slice()),
+            ("artifact", bytemuck::cast_slice(&packed)),
+        ] {
+            assert_eq!(pixels.len(), 12);
+            for (pixel, expected) in pixels.as_chunks::<4>().0.iter().zip(expected) {
+                assert!(
+                    pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "{path} fog={enabled} tint={tint}: {pixel:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a real GPU; run make test-gpu"]
 fn gpu_artifact_and_standalone_transparent_receivers_gate_shadows() {
     use crate::bvh::BvhNode;
     use crate::gpu::uniforms::RaytraceUniforms;
@@ -1318,7 +1435,7 @@ fn shadow_probe() {
                         shaders::artifact_raytrace_output_buffer() + probe
                     } else {
                         bindings.push((10, &output));
-                        format!("{}\n@group(0) @binding(10) var<storage, read_write> output_pixels: array<u32>;\n{probe}", shaders::RAYTRACE)
+                        format!("{}\n@group(0) @binding(10) var<storage, read_write> output_pixels: array<u32>;\n{probe}", shaders::raytrace())
                     };
                     gpu.dispatch(&source, "shadow_probe", &bindings);
                     let shadowed = shadows && (alpha == 1.0 || transparent_shadows);

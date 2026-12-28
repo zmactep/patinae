@@ -4,16 +4,13 @@
 //! and message bus. Can be used headless (tests, CLI) or wrapped by any GUI
 //! frontend (Slint, egui, web).
 
-use lin_alg::f32::Vec3;
 use patinae_cmd::script::ScriptExecution;
 use patinae_cmd::tasks::{TaskId, TaskSpec, TaskStartError};
 use patinae_cmd::{
     AnnotationOutcome, AnnotationRequest, AsyncCommandAcceptance, AsyncCommandRequest, CmdError,
     CommandAction, CommandExecution, CommandExecutor, CommandOutput, FetchRequest, ViewerLike,
 };
-use patinae_scene::{
-    AnimationUpdate, CameraDelta, CaptureRenderer, Session, SessionAdapter, ViewportImage,
-};
+use patinae_scene::{AnimationUpdate, CaptureRenderer, Session, SessionAdapter, ViewportImage};
 
 use crate::message::{AppMessage, MessageBus};
 use crate::model::command_line::CommandLineModel;
@@ -647,47 +644,11 @@ impl AppKernel {
     ///
     /// Returns `true` if the camera moved (i.e. a redraw is warranted).
     pub fn process_input(&mut self, viewport_height: f32) -> bool {
-        let deltas = self.viewport.input.take_camera_deltas();
-        if deltas.is_empty() {
-            return false;
-        }
-
-        let screen_vertex_scale = self.session.camera.screen_vertex_scale(viewport_height);
-
-        for delta in deltas {
-            match delta {
-                CameraDelta::Rotate { x, y } => {
-                    self.session.camera.rotate_x(x);
-                    self.session.camera.rotate_y(y);
-                }
-                CameraDelta::Translate(v) => {
-                    let s = screen_vertex_scale * self.viewport.input.pan_sensitivity;
-                    self.session
-                        .camera
-                        .translate(Vec3::new(v.x * s, v.y * s, 0.0));
-                }
-                CameraDelta::Zoom(z) => {
-                    self.session.camera.zoom(z);
-                }
-                CameraDelta::Clip { front, back } => {
-                    let view = self.session.camera.view_mut();
-                    view.clip_front = (view.clip_front + front).max(0.01);
-                    view.clip_back = (view.clip_back + back).max(view.clip_front + 0.01);
-                }
-                CameraDelta::SlabScale(raw_delta) => {
-                    let mws = self.session.settings.ui.mouse_wheel_scale;
-                    let scale = (1.0 + 0.04 * mws * raw_delta).clamp(0.5, 2.0);
-                    let view = self.session.camera.view_mut();
-                    let distance = view.position.z;
-                    let half = ((view.clip_back - view.clip_front) * 0.5).max(0.1);
-                    let new_half = (half * scale).max(2.0);
-                    view.clip_front = (distance - new_half).max(0.01);
-                    view.clip_back = (distance + new_half).max(view.clip_front + 0.1);
-                }
-            }
-        }
-
-        true
+        self.viewport.input.apply_camera_deltas(
+            &mut self.session.camera,
+            viewport_height,
+            self.session.settings.ui.mouse_wheel_scale,
+        )
     }
 
     /// Advance session-owned movie, rock, and camera animations.
@@ -911,6 +872,22 @@ impl Default for AppKernel {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn automatic_clip_scroll_expands_the_far_plane_when_near_is_clamped() {
+    let mut kernel = AppKernel::new();
+    kernel.session.camera.view_mut().position.z = 10.;
+    kernel.session.camera.set_clip_planes(0.1, 40.);
+    kernel.session.settings.ui.mouse_wheel_scale = 1.;
+    kernel
+        .viewport
+        .input
+        .handle_scroll(patinae_scene::ScrollDelta::LineDelta(0., 1.));
+    assert!(kernel.process_input(600.));
+    let view = kernel.session.camera.view();
+    assert!((view.clip_back - 41.2).abs() < 1e-4, "{view:?}");
+    assert!(view.clip_front > 0. && view.clip_front <= 0.1);
 }
 
 fn format_duration(d: std::time::Duration) -> String {

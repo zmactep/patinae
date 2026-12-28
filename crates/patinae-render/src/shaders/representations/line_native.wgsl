@@ -12,6 +12,7 @@
 // shader prepends `obj.atom_offset` to fetch global SceneStore entries.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_SCENE}}
 
 // {{INCLUDE_LINE_NATIVE}}
@@ -43,7 +44,8 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let base = scene_line_color(global_id);
-    return vec4<f32>(base.rgb, 1.0);
+    let depth = fog_view_depth(input.clip_position.z);
+    return vec4<f32>(apply_fog(base.rgb, depth), 1.0);
 }
 
 @fragment

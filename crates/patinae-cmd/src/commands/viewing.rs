@@ -4,7 +4,7 @@ use std::f32::consts::PI;
 
 use lin_alg::f32::{Mat4, Vec3};
 use patinae_algos::svd3;
-use patinae_scene::Object; // For extent() method on MoleculeObject
+use patinae_scene::Object;
 
 use crate::args::ParsedCommand;
 use crate::command::{ArgHint, Command, CommandContext, CommandRegistry, ViewerLike};
@@ -122,14 +122,10 @@ impl Command for ZoomCommand {
             visit_selection_coords(ctx.viewer, selection, |coord| {
                 radius_sq = radius_sq.max((coord - center).magnitude_squared());
             })?;
-            ctx.viewer
-                .camera_mut()
-                .zoom_to_sphere(center, radius_sq.sqrt(), buffer);
+            ctx.viewer.zoom_to_sphere(center, radius_sq.sqrt(), buffer);
         } else {
-            ctx.viewer.camera_mut().zoom_to(min, max, buffer);
+            ctx.viewer.zoom_to(min, max, buffer);
         }
-        ctx.viewer.set_viewport_image(None);
-        ctx.viewer.request_redraw();
         if !ctx.quiet {
             ctx.print(&format!(" Zoomed to \"{}\"", selection));
         }
@@ -387,10 +383,7 @@ impl Command for OrientCommand {
         }
 
         // 9. Fit the bounds already accumulated before changing the camera.
-        ctx.viewer.camera_mut().zoom_to(min, max, 0.0);
-
-        ctx.viewer.set_viewport_image(None);
-        ctx.viewer.request_redraw();
+        ctx.viewer.zoom_to(min, max, 0.0);
 
         if !ctx.quiet {
             ctx.print(&format!(" Oriented to \"{}\"", selection));
@@ -461,7 +454,7 @@ impl Command for ClipCommand {
                 "near: adjust near clipping plane",
                 "far: adjust far clipping plane",
                 "move: move both planes",
-                "slab: set slab thickness",
+                "slab: set thickness around the rotation center",
                 "atoms: clip to atoms",
             ],
             { "distance", "float", "clipping distance adjustment" },
@@ -496,42 +489,37 @@ impl Command for ClipCommand {
             .ok_or_else(|| CmdError::missing_argument("distance".to_string()))?
             as f32;
 
-        let (clip_front, clip_back) = {
-            let view = ctx.viewer.camera_mut().view_mut();
-
-            match mode.to_lowercase().as_str() {
-                "near" => {
-                    view.clip_front = (view.clip_front + distance).max(0.01);
-                }
-                "far" => {
-                    view.clip_back = (view.clip_back + distance).max(view.clip_front + 0.01);
-                }
-                "move" => {
-                    view.clip_front = (view.clip_front + distance).max(0.01);
-                    view.clip_back = (view.clip_back + distance).max(view.clip_front + 0.01);
-                }
-                "slab" => {
-                    // Set slab thickness centered on current position
-                    let center = (view.clip_front + view.clip_back) / 2.0;
-                    view.clip_front = (center - distance / 2.0).max(0.01);
-                    view.clip_back = center + distance / 2.0;
-                }
-                _ => {
-                    return Err(CmdError::invalid_arg(
-                        "mode",
-                        format!("unknown clip mode: {}", mode),
-                    ));
-                }
+        if !distance.is_finite() {
+            return Err(CmdError::invalid_arg(
+                "distance",
+                "expected a finite distance",
+            ));
+        }
+        match mode.to_ascii_lowercase().as_str() {
+            "near" => ctx.viewer.camera_mut().adjust_clip(distance, 0.),
+            "far" => ctx.viewer.camera_mut().adjust_clip(0., distance),
+            "move" => ctx.viewer.camera_mut().adjust_clip(distance, distance),
+            "slab" if distance > 0. => ctx.viewer.camera_mut().set_slab(distance),
+            "slab" => {
+                return Err(CmdError::invalid_arg(
+                    "distance",
+                    "slab thickness must be positive",
+                ))
             }
-            (view.clip_front, view.clip_back)
-        };
-
-        ctx.viewer.request_redraw();
+            _ => {
+                return Err(CmdError::invalid_arg(
+                    "mode",
+                    format!("unknown clip mode: {mode}"),
+                ))
+            }
+        }
+        ctx.viewer.set_viewport_image(None);
 
         if !ctx.quiet {
+            let view = ctx.viewer.camera().view();
             ctx.print(&format!(
                 " Clip: near={:.1}, far={:.1}",
-                clip_front, clip_back
+                view.clip_front, view.clip_back
             ));
         }
 
@@ -1283,7 +1271,9 @@ fn viewport_frames_orient_and_zoom_without_a_renderer() {
         needs_redraw: &mut false,
     };
     for command in [
+        "reset",
         "orient mol",
+        "zoom",
         "zoom mol",
         "zoom name CA",
         "zoom name CA, complete=1",
@@ -1292,9 +1282,98 @@ fn viewport_frames_orient_and_zoom_without_a_renderer() {
         executor.do_(&mut viewer, command).unwrap();
         let wide = viewer.camera().view().position.z;
         executor.do_(&mut viewer, "viewport 1080,1920").unwrap();
+        viewer.session.viewport_image = Some(patinae_scene::ViewportImage {
+            data: vec![255; 4],
+            width: 1,
+            height: 1,
+        });
+        *viewer.needs_redraw = false;
         executor.do_(&mut viewer, command).unwrap();
+        assert!(viewer.get_viewport_image().is_none(), "{command}");
+        assert!(*viewer.needs_redraw, "{command}");
         assert!(viewer.camera().view().position.z > wide * 1.7, "{command}");
         assert_eq!(viewer.viewport_size(), (1080, 1920));
+    }
+}
+
+#[test]
+fn automatic_clip_slab_centers_on_the_zoom_target_after_near_clamping() {
+    let mut viewer = patinae_scene::SessionAdapter {
+        session: &mut framing_session(),
+        render_context: None,
+        default_size: (800, 600),
+        needs_redraw: &mut false,
+    };
+    let mut executor = crate::CommandExecutor::new();
+    executor.do_(&mut viewer, "zoom index 1").unwrap();
+    let view = viewer.camera().view();
+    let pivot = view.position.z;
+    assert!(view.clip_back > 2. * pivot, "{view:?}");
+    for (command, shift) in [("clip slab, 8", 0.), ("clip move, 2", 2.)] {
+        executor.do_(&mut viewer, command).unwrap();
+        let view = viewer.camera().view();
+        assert_eq!(view.clip_front, pivot + shift - 4.);
+        assert_eq!(view.clip_back, pivot + shift + 4.);
+    }
+}
+
+#[test]
+fn automatic_clip_includes_neighbors_without_reframing_the_selection() {
+    use patinae_mol::{Atom, CoordSet, Element, ObjectMolecule, RepMask};
+    use patinae_scene::{MoleculeObject, SessionAdapter};
+
+    let mut executor = crate::CommandExecutor::new();
+    for command in [
+        "zoom name CA",
+        "zoom name CA, complete=1",
+        "zoom mol",
+        "orient name CA",
+    ] {
+        let mut viewer = SessionAdapter {
+            session: &mut framing_session(),
+            render_context: None,
+            default_size: (800, 600),
+            needs_redraw: &mut false,
+        };
+        executor.do_(&mut viewer, command).unwrap();
+        let expected = viewer.camera().current_view();
+        let r = &expected.rotation.data;
+        let along_view = Vec3::new(r[2], r[6], r[10]) * 24.;
+        let across_view = Vec3::new(r[0], r[4], r[8]) * 32.;
+        let points = [along_view, -along_view, across_view, -across_view];
+        let mut neighbor = ObjectMolecule::new("neighbor");
+        for _ in points {
+            let mut atom = Atom::new("C", Element::Carbon);
+            atom.repr.visible_reps = RepMask::SPHERES;
+            neighbor.add_atom(atom);
+        }
+        neighbor.add_coord_set(CoordSet::from_vec3(&points));
+        viewer
+            .objects_mut()
+            .add(MoleculeObject::from_raw_with_name(neighbor, "neighbor"));
+        *viewer.camera_mut() = patinae_scene::Camera::new();
+
+        executor.do_(&mut viewer, command).unwrap();
+        let view = viewer.camera().view();
+        assert_eq!(view.origin, expected.origin, "{command}");
+        assert_eq!(view.position, expected.position, "{command}");
+        assert_eq!(view.rotation.data, expected.rotation.data, "{command}");
+        let reach = 24. + Element::Carbon.vdw_radius();
+        assert!(
+            view.clip_front <= view.position.z - reach + 1e-4,
+            "{command}: {view:?}"
+        );
+        assert!(
+            view.clip_back >= view.position.z + reach - 1e-4,
+            "{command}: {view:?}"
+        );
+        let planes = (view.clip_front, view.clip_back);
+        executor.do_(&mut viewer, "turn y, 90").unwrap();
+        let view = viewer.camera().view();
+        assert_eq!((view.clip_front, view.clip_back), planes);
+        let reach = 32. + Element::Carbon.vdw_radius();
+        assert!(view.clip_front <= view.position.z - reach + 1e-4);
+        assert!(view.clip_back >= view.position.z + reach - 1e-4);
     }
 }
 

@@ -84,6 +84,7 @@ pub use scene_store::{
     SceneStoreBufferKind, SceneStoreBufferStats, SceneStoreCompactionStats,
     SceneStoreFragmentationStats, SceneStoreMemoryStats,
 };
+pub use shader_source::FOG_CURVE_WGSL;
 #[cfg(feature = "stats")]
 pub use stats::{FrameStats, FrameStatsCollector};
 pub use stats_history::FrameStatsHistory;

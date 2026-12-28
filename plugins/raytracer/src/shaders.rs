@@ -1,6 +1,7 @@
 //! Embedded WGSL sources for the raytracer plugin.
 
-pub(crate) const RAYTRACE: &str = include_str!("shaders/raytrace.wgsl");
+const RAYTRACE: &str = include_str!("shaders/raytrace.wgsl");
+const TRACE_LAYERS: &str = include_str!("shaders/trace_layers.wgsl");
 pub(crate) const EDGE_DETECT: &str = include_str!("shaders/edge_detect.wgsl");
 pub(crate) const COMPOSITE: &str = include_str!("shaders/composite.wgsl");
 pub(crate) const STANDALONE_DOWNSAMPLE: &str = include_str!("shaders/downsample_texture.wgsl");
@@ -58,8 +59,16 @@ pub(crate) fn artifact_bvh() -> String {
     expand_artifact(ARTIFACT_BVH)
 }
 
+fn with_trace_layers(source: &str) -> String {
+    [patinae_render::FOG_CURVE_WGSL, TRACE_LAYERS, source].concat()
+}
+
+pub(crate) fn raytrace() -> String {
+    with_trace_layers(RAYTRACE)
+}
+
 pub(crate) fn artifact_raytrace_output_buffer() -> String {
-    expand_artifact(ARTIFACT_RAYTRACE_OUTPUT_BUFFER)
+    with_trace_layers(&expand_artifact(ARTIFACT_RAYTRACE_OUTPUT_BUFFER))
 }
 
 fn expand_artifact(source: &str) -> String {

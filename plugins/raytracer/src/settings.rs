@@ -79,12 +79,9 @@ pub struct RaytraceSettings {
     pub shininess: f32,
     /// Background color (RGBA)
     pub bg_color: [f32; 4],
-    /// Fog start distance
-    pub fog_start: f32,
-    /// Fog end distance
-    pub fog_end: f32,
-    /// Fog density (0 = no fog)
-    pub fog_density: f32,
+    /// View-space pivot depth, half-height at the pivot, amount and start.
+    /// See [`patinae_scene::bridge::fog_parameters`].
+    pub fog: [f32; 4],
     /// Fog color (RGBA)
     pub fog_color: [f32; 4],
     /// Enable shadows
@@ -142,9 +139,7 @@ impl Default for RaytraceSettings {
             specular: 0.5,
             shininess: 40.0,
             bg_color: [0.0, 0.0, 0.0, 1.0],
-            fog_start: 0.45,
-            fog_end: 1.0,
-            fog_density: 0.0,
+            fog: patinae_render::FrameUniforms::default().fog,
             fog_color: [0.0, 0.0, 0.0, 1.0],
             ray_shadow: true,
             ray_max_passes: 25,

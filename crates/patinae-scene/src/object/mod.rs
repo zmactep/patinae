@@ -8,6 +8,7 @@
 
 mod annotation;
 mod annotation_resolver;
+mod framing;
 mod group;
 mod label;
 mod map;
@@ -54,6 +55,19 @@ use patinae_color::ColorValue;
 use patinae_mol::{AtomIndex, RepMask};
 use patinae_settings::ObjectOverrides;
 use serde::{Deserialize, Serialize};
+
+fn include_point(bounds: &mut Option<(Vec3, Vec3)>, point: Vec3) {
+    if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+        return;
+    }
+    let (min, max) = bounds.get_or_insert((point, point));
+    min.x = min.x.min(point.x);
+    min.y = min.y.min(point.y);
+    min.z = min.z.min(point.z);
+    max.x = max.x.max(point.x);
+    max.y = max.y.max(point.y);
+    max.z = max.z.max(point.z);
+}
 
 const NEXT_AFTER_MAX_RENDER_ID: u32 = RenderObjectId::MAX_PICKING_ID + 1;
 

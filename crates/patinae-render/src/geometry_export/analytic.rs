@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use patinae_mol::{AtomIndex, BondOrder, CoordSet, ObjectMolecule, RepMask};
+use patinae_mol::{bond_utils::get_bond_offsets, AtomIndex, CoordSet, ObjectMolecule, RepMask};
 use patinae_settings::ResolvedSettings;
 
 use crate::picking::{ObjectId, RepKind};
@@ -231,7 +231,7 @@ fn append_sticks(
             continue;
         };
         let offsets = if settings.stick.valence {
-            bond_offsets(bond.order)
+            get_bond_offsets(bond.order)
         } else {
             &[0.0]
         };
@@ -239,7 +239,7 @@ fn append_sticks(
         if offsets.len() > 1 {
             radius *= 0.5;
         }
-        let valence_scale = settings.stick.radius * 1.5 * settings.stick.valence_scale;
+        let valence_scale = settings.stick.valence_offset();
         let perp = if offsets.len() > 1 {
             valence_perp(input.molecule, input.coord_set, bond.atom1, bond.atom2)
                 .unwrap_or_else(|| fallback_perp(axis))
@@ -305,13 +305,13 @@ fn append_lines(
             continue;
         };
         let offsets = if settings.stick.valence {
-            bond_offsets(bond.order)
+            get_bond_offsets(bond.order)
         } else {
             &[0.0]
         };
         let mut bond_dir = [0.0, 0.0, 0.0];
         let mut perp = [0.0, 0.0, 0.0];
-        let valence_scale = settings.stick.radius * 1.5 * settings.stick.valence_scale;
+        let valence_scale = settings.stick.valence_offset();
         if offsets.len() > 1 {
             let Some(dir) = normalize3(sub3(pb, pa)) else {
                 continue;
@@ -419,15 +419,6 @@ fn effective_dots_per_atom(atom_count: u32, requested: u32) -> u32 {
     let cap_per_atom = MAX_DOT_INSTANCES / atom_count as u64;
     let cap = cap_per_atom.max(1) as u32;
     requested.min(cap)
-}
-
-fn bond_offsets(order: BondOrder) -> &'static [f32] {
-    match order {
-        BondOrder::Double => &[-0.5, 0.5],
-        BondOrder::Triple => &[-1.0, 0.0, 1.0],
-        BondOrder::Aromatic => &[-0.5, 0.5],
-        _ => &[0.0],
-    }
 }
 
 fn atom_position(coord_set: &CoordSet, atom_id: AtomIndex) -> Option<[f32; 3]> {

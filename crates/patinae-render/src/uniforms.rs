@@ -46,19 +46,19 @@ pub struct FrameUniforms {
     pub light_dirs: [[f32; 4]; MAX_LIGHTS],
     /// `(ambient, direct, reflect, specular)` for classic multi-light shading.
     pub light_intensity: [f32; 4],
-    /// `(shininess, spec_direct, spec_direct_power, depth_cue_factor)`.
+    /// `(shininess, spec_direct, spec_direct_power, _)`.
     pub light_spec: [f32; 4],
     /// `(light_count_as_f32, spec_count_as_f32, _, _)`. The shader casts
     /// to `i32` — uniform i32 is supported but mixing in `Pod` adds
     /// padding noise; floats are simpler.
     pub light_counts: [f32; 4],
-    /// `(start, end, density, _)` — fog params in view-space depth.
+    /// `(pivot_depth, half_height_at_pivot, amount, start)`.
+    /// The first two values are in view-space units. Amount and start are in [0, 1].
     pub fog: [f32; 4],
     /// `(r, g, b, _)` — fog tint (host typically passes scene `clear_color`).
     pub fog_color: [f32; 4],
-    /// `(near, far, picking_scale, scene_max_depth)`. `scene_max_depth`
-    /// rescales the WBOIT weight function so it stays scale-invariant
-    /// across small (1UBQ) and huge (3J3Q) structures.
+    /// `(near, far, picking_scale, wboit_depth_scale)`.
+    /// The depth scale is the camera's distance to the rotation pivot.
     pub clip: [f32; 4],
     /// `(width, height, 1/width, 1/height)` in physical pixels.
     pub viewport: [f32; 4],
@@ -118,8 +118,7 @@ impl FrameUniforms {
         self.depth_range = depth_range_lane(range);
     }
 
-    /// Set the scene max depth used by the WBOIT weight. Larger structures
-    /// need a larger value so the weight stays in a sensible range.
+    /// Set the reference depth for WBOIT independently of the clipping planes.
     pub fn set_scene_max_depth(&mut self, depth: f32) {
         self.clip[3] = depth.max(1.0);
     }
@@ -195,6 +194,7 @@ impl FrameUniforms {
         }
         self.clip[0] = near;
         self.clip[1] = far;
+        self.set_scene_max_depth(distance);
         self.set_depth_range(MAIN_DEPTH);
         self
     }

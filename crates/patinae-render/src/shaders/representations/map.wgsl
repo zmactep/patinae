@@ -2,6 +2,7 @@
 // from patinae-algos; no SceneStore or atom ownership is involved.
 
 // {{INCLUDE_FRAME}}
+// {{INCLUDE_FOG}}
 // {{INCLUDE_WBOIT}}
 // {{INCLUDE_LIGHTING}}
 
@@ -42,10 +43,8 @@ fn fs_main(input: VsOut) -> TranslucentOut {
     let n = normalize(input.view_normal);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, map_params.color.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
-    return write_translucent(lit, map_params.color.a, -input.view_pos.z, frame.clip.w);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
+    return write_translucent(lit, map_params.color.a, -input.view_pos.z);
 }
 
 @fragment
@@ -53,8 +52,6 @@ fn fs_opaque(input: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(input.view_normal);
     let view_dir = -input.view_pos;
     var lit = classic_lighting(n, view_dir, map_params.color.rgb);
-    lit = apply_shadow(lit, input.world_pos);
-    lit = apply_fog(lit, -input.view_pos.z);
-    lit = apply_depth_cue(lit, -input.view_pos.z);
+    lit = apply_shadow_and_fog(lit, input.world_pos, -input.view_pos.z);
     return vec4<f32>(lit, 1.0);
 }
