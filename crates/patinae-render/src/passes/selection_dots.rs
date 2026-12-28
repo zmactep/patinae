@@ -427,11 +427,9 @@ impl AtomMarkersPass {
     ) -> Result<bool, BufferSizeError> {
         let selection_changed = include_selection && selection_changed;
         if marker_bits.is_none()
-            && self.objects.get(&object_id).map_or_else(
-                || {
-                    markers.recent.is_empty()
-                        && (!selection_changed || markers.selection.copies.is_empty())
-                },
+            && self.objects.get(&object_id).map_or(
+                markers.recent.is_empty()
+                    && (!selection_changed || markers.selection.copies.is_empty()),
                 |object| {
                     object
                         .state

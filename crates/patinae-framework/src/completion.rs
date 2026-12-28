@@ -663,212 +663,206 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn test_split_by_commas() {
+    assert_eq!(
+        split_by_commas("set sphere_scale, 0.5"),
+        vec!["set sphere_scale", " 0.5"]
+    );
+    assert_eq!(
+        split_by_commas("color green, chain A"),
+        vec!["color green", " chain A"]
+    );
+    assert_eq!(split_by_commas("show cartoon"), vec!["show cartoon"]);
+    // Brackets
+    assert_eq!(
+        split_by_commas("set stick_color, [1.0, 0.5, 0.0]"),
+        vec!["set stick_color", " [1.0, 0.5, 0.0]"]
+    );
+}
 
-    #[test]
-    fn test_split_by_commas() {
-        assert_eq!(
-            split_by_commas("set sphere_scale, 0.5"),
-            vec!["set sphere_scale", " 0.5"]
-        );
-        assert_eq!(
-            split_by_commas("color green, chain A"),
-            vec!["color green", " chain A"]
-        );
-        assert_eq!(split_by_commas("show cartoon"), vec!["show cartoon"]);
-        // Brackets
-        assert_eq!(
-            split_by_commas("set stick_color, [1.0, 0.5, 0.0]"),
-            vec!["set stick_color", " [1.0, 0.5, 0.0]"]
-        );
+#[test]
+fn test_parse_input_empty() {
+    assert!(matches!(parse_input(""), ParsedInput::Empty));
+}
+
+#[test]
+fn test_parse_input_command_prefix() {
+    match parse_input("lo") {
+        ParsedInput::CommandPrefix("lo") => {}
+        _ => panic!("Expected CommandPrefix"),
+    }
+}
+
+#[test]
+fn test_parse_input_argument() {
+    match parse_input("set sphere_sc") {
+        ParsedInput::Argument {
+            command: "set",
+            arg_index: 0,
+            prefix: "sphere_sc",
+            ..
+        } => {}
+        _ => panic!("Expected Argument for arg 0"),
     }
 
-    #[test]
-    fn test_parse_input_empty() {
-        assert!(matches!(parse_input(""), ParsedInput::Empty));
+    match parse_input("set sphere_scale, ") {
+        ParsedInput::Argument {
+            command: "set",
+            arg_index: 1,
+            prefix: "",
+            ..
+        } => {}
+        _ => panic!("Expected Argument for arg 1"),
     }
 
-    #[test]
-    fn test_parse_input_command_prefix() {
-        match parse_input("lo") {
-            ParsedInput::CommandPrefix("lo") => {}
-            _ => panic!("Expected CommandPrefix"),
-        }
+    match parse_input("color green, ") {
+        ParsedInput::Argument {
+            command: "color",
+            arg_index: 1,
+            prefix: "",
+            ..
+        } => {}
+        _ => panic!("Expected Argument for arg 1"),
     }
+}
 
-    #[test]
-    fn test_parse_input_argument() {
-        match parse_input("set sphere_sc") {
-            ParsedInput::Argument {
-                command: "set",
-                arg_index: 0,
-                prefix: "sphere_sc",
-                ..
-            } => {}
-            _ => panic!("Expected Argument for arg 0"),
-        }
+#[test]
+fn test_find_path_start() {
+    assert_eq!(find_path_start("load /path/to/file"), 5);
+    assert_eq!(find_path_start("load  /path"), 6);
+    assert_eq!(find_path_start("cd ~/"), 3);
+    assert_eq!(find_path_start("ls"), 2);
+}
 
-        match parse_input("set sphere_scale, ") {
-            ParsedInput::Argument {
-                command: "set",
-                arg_index: 1,
-                prefix: "",
-                ..
-            } => {}
-            _ => panic!("Expected Argument for arg 1"),
-        }
+#[test]
+fn test_expand_tilde() {
+    let expanded = expand_tilde("~/test");
+    assert!(!expanded.starts_with('~'));
+    assert!(expanded.ends_with("/test"));
+}
 
-        match parse_input("color green, ") {
-            ParsedInput::Argument {
-                command: "color",
-                arg_index: 1,
-                prefix: "",
-                ..
-            } => {}
-            _ => panic!("Expected Argument for arg 1"),
-        }
-    }
+#[test]
+fn test_runtime_registry_settings_complete() {
+    let registry = CommandRegistry::with_builtins();
+    let setting_names = patinae_settings::setting_names();
+    let setting_name_refs: Vec<&str> = setting_names.to_vec();
+    let color_names = Vec::new();
+    let object_names = Vec::new();
+    let selection_names = Vec::new();
+    let ctx = CompletionContext {
+        command_names: &[],
+        registry: &registry,
+        setting_names: &setting_name_refs,
+        color_names: &color_names,
+        object_names: &object_names,
+        selection_names: &selection_names,
+        dynamic_settings: None,
+    };
+    let input = "set theme, sys";
+    let result = generate_completions(input, input.len(), &ctx);
+    assert_eq!(result.suggestions.len(), 1);
+    assert_eq!(result.suggestions[0].text, "system");
 
-    #[test]
-    fn test_find_path_start() {
-        assert_eq!(find_path_start("load /path/to/file"), 5);
-        assert_eq!(find_path_start("load  /path"), 6);
-        assert_eq!(find_path_start("cd ~/"), 3);
-        assert_eq!(find_path_start("ls"), 2);
-    }
-
-    #[test]
-    fn test_expand_tilde() {
-        let expanded = expand_tilde("~/test");
-        assert!(!expanded.starts_with('~'));
-        assert!(expanded.ends_with("/test"));
-    }
-
-    #[test]
-    fn test_runtime_registry_settings_complete() {
-        let registry = CommandRegistry::with_builtins();
-        let setting_names = patinae_settings::setting_names();
-        let setting_name_refs: Vec<&str> = setting_names.to_vec();
-        let color_names = Vec::new();
-        let object_names = Vec::new();
-        let selection_names = Vec::new();
-        let ctx = CompletionContext {
-            command_names: &[],
-            registry: &registry,
-            setting_names: &setting_name_refs,
-            color_names: &color_names,
-            object_names: &object_names,
-            selection_names: &selection_names,
-            dynamic_settings: None,
-        };
-        let input = "set theme, sys";
+    for (input, expected) in [
+        ("set cartoon_smooth_l", "cartoon_smooth_loops"),
+        ("set raster_a", "raster_antialias"),
+        ("set ssao_", "ssao_enabled"),
+        ("set ssao_", "ssao_radius"),
+        ("set ssao_", "ssao_intensity"),
+        ("set ssao_", "ssao_bias"),
+        ("set surface_sol", "surface_solvent"),
+        ("set mesh_", "mesh_quality"),
+        ("set mesh_", "mesh_solvent"),
+        ("set mesh_", "mesh_solvent_radius"),
+        ("set mesh_", "mesh_transparency"),
+    ] {
         let result = generate_completions(input, input.len(), &ctx);
-        assert_eq!(result.suggestions.len(), 1);
-        assert_eq!(result.suggestions[0].text, "system");
-
-        for (input, expected) in [
-            ("set cartoon_smooth_l", "cartoon_smooth_loops"),
-            ("set raster_a", "raster_antialias"),
-            ("set ssao_", "ssao_enabled"),
-            ("set ssao_", "ssao_radius"),
-            ("set ssao_", "ssao_intensity"),
-            ("set ssao_", "ssao_bias"),
-            ("set surface_sol", "surface_solvent"),
-            ("set mesh_", "mesh_quality"),
-            ("set mesh_", "mesh_solvent"),
-            ("set mesh_", "mesh_solvent_radius"),
-            ("set mesh_", "mesh_transparency"),
-        ] {
-            let result = generate_completions(input, input.len(), &ctx);
-            assert!(
-                result.suggestions.iter().any(|item| item.text == expected),
-                "{expected} missing from completion for {input}"
-            );
-        }
-
-        let result = generate_completions("set shading_mode, ", "set shading_mode, ".len(), &ctx);
-        assert!(result.suggestions.iter().any(|item| item.text == "classic"));
-        assert!(result
-            .suggestions
-            .iter()
-            .any(|item| item.text == "skripkin"));
-        assert!(result.suggestions.iter().any(|item| item.text == "full"));
+        assert!(
+            result.suggestions.iter().any(|item| item.text == expected),
+            "{expected} missing from completion for {input}"
+        );
     }
 
-    #[test]
-    fn test_dynamic_settings_complete_as_plugin_items() {
-        use patinae_cmd::DynamicSettingRegistry;
-        use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue};
+    let result = generate_completions("set shading_mode, ", "set shading_mode, ".len(), &ctx);
+    assert!(result.suggestions.iter().any(|item| item.text == "classic"));
+    assert!(result
+        .suggestions
+        .iter()
+        .any(|item| item.text == "skripkin"));
+    assert!(result.suggestions.iter().any(|item| item.text == "full"));
+}
 
-        let registry = CommandRegistry::with_builtins();
-        let setting_names = patinae_settings::setting_names();
-        let setting_name_refs: Vec<&str> = setting_names.to_vec();
-        let color_names = Vec::new();
-        let object_names = Vec::new();
-        let selection_names = Vec::new();
-        let mut dynamic_settings = DynamicSettingRegistry::new();
+#[test]
+fn test_dynamic_settings_complete_as_plugin_items() {
+    use patinae_settings::{DynamicSettingDescriptor, SettingType, SettingValue};
 
-        dynamic_settings
-            .register(
-                "test",
-                DynamicSettingDescriptor {
-                    name: "ray_max_passes".to_string(),
-                    setting_type: SettingType::Int,
-                    default: SettingValue::Int(25),
-                    min: Some(1.0),
-                    max: Some(100.0),
-                    value_hints: Vec::new(),
-                    side_effects: Vec::new(),
-                    object_overridable: false,
-                },
-            )
-            .unwrap();
-        dynamic_settings
-            .register(
-                "test",
-                DynamicSettingDescriptor {
-                    name: "rt_use_custom".to_string(),
-                    setting_type: SettingType::Bool,
-                    default: SettingValue::Bool(false),
-                    min: None,
-                    max: None,
-                    value_hints: Vec::new(),
-                    side_effects: Vec::new(),
-                    object_overridable: false,
-                },
-            )
-            .unwrap();
+    let registry = CommandRegistry::with_builtins();
+    let setting_names = patinae_settings::setting_names();
+    let setting_name_refs: Vec<&str> = setting_names.to_vec();
+    let color_names = Vec::new();
+    let object_names = Vec::new();
+    let selection_names = Vec::new();
+    let mut dynamic_settings = DynamicSettingRegistry::new();
 
-        let ctx = CompletionContext {
-            command_names: &[],
-            registry: &registry,
-            setting_names: &setting_name_refs,
-            color_names: &color_names,
-            object_names: &object_names,
-            selection_names: &selection_names,
-            dynamic_settings: Some(&dynamic_settings),
-        };
+    dynamic_settings
+        .register(
+            "test",
+            DynamicSettingDescriptor {
+                name: "test_count".to_string(),
+                setting_type: SettingType::Int,
+                default: SettingValue::Int(25),
+                min: Some(1.0),
+                max: Some(100.0),
+                value_hints: Vec::new(),
+                side_effects: Vec::new(),
+                object_overridable: false,
+            },
+        )
+        .unwrap();
+    dynamic_settings
+        .register(
+            "test",
+            DynamicSettingDescriptor {
+                name: "test_enabled".to_string(),
+                setting_type: SettingType::Bool,
+                default: SettingValue::Bool(false),
+                min: None,
+                max: None,
+                value_hints: Vec::new(),
+                side_effects: Vec::new(),
+                object_overridable: false,
+            },
+        )
+        .unwrap();
 
-        let ray = generate_completions("set ray_", "set ray_".len(), &ctx);
-        let ray_item = ray
-            .suggestions
-            .iter()
-            .find(|item| item.text == "ray_max_passes")
-            .expect("ray_max_passes missing from dynamic setting completion");
-        assert_eq!(ray_item.source, CompletionSource::Plugin);
-        assert_eq!(ray_item.description, "int");
+    let ctx = CompletionContext {
+        command_names: &[],
+        registry: &registry,
+        setting_names: &setting_name_refs,
+        color_names: &color_names,
+        object_names: &object_names,
+        selection_names: &selection_names,
+        dynamic_settings: Some(&dynamic_settings),
+    };
 
-        let rt = generate_completions("get rt_", "get rt_".len(), &ctx);
-        let rt_item = rt
-            .suggestions
-            .iter()
-            .find(|item| item.text == "rt_use_custom")
-            .expect("rt_use_custom missing from dynamic setting completion");
-        assert_eq!(rt_item.source, CompletionSource::Plugin);
-        assert_eq!(rt_item.description, "bool");
-    }
+    let count = generate_completions("set test_c", "set test_c".len(), &ctx);
+    let count_item = count
+        .suggestions
+        .iter()
+        .find(|item| item.text == "test_count")
+        .expect("test_count missing from dynamic setting completion");
+    assert_eq!(count_item.source, CompletionSource::Plugin);
+    assert_eq!(count_item.description, "int");
+
+    let enabled = generate_completions("get test_e", "get test_e".len(), &ctx);
+    let enabled_item = enabled
+        .suggestions
+        .iter()
+        .find(|item| item.text == "test_enabled")
+        .expect("test_enabled missing from dynamic setting completion");
+    assert_eq!(enabled_item.source, CompletionSource::Plugin);
+    assert_eq!(enabled_item.description, "bool");
 }
 
 // =============================================================================

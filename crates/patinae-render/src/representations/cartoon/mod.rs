@@ -67,6 +67,17 @@ use patinae_mol::DirtyFlags;
 
 use crate::memory::bytes_to_gib;
 
+#[cfg(test)]
+use crate::render_input::SceneLod;
+#[cfg(test)]
+use lin_alg::f32::Vec3;
+#[cfg(test)]
+use patinae_mol::{ColorValue, SecondaryStructure};
+#[cfg(test)]
+use patinae_settings::Settings;
+#[cfg(test)]
+use tessellation::GuidePoint;
+
 #[cfg(not(target_arch = "wasm32"))]
 const LARGE_CARTOON_BACKBONE_THRESHOLD: usize = 16_384;
 #[cfg(not(target_arch = "wasm32"))]
@@ -259,12 +270,6 @@ impl RibbonTopology {
 
 #[test]
 fn ribbon_templates_preserve_cap_ranges_and_owner_splits() {
-    use crate::render_input::SceneLod;
-    use lin_alg::f32::Vec3;
-    use patinae_mol::SecondaryStructure;
-    use patinae_settings::Settings;
-    use tessellation::GuidePoint;
-
     let settings = ResolvedSettings::resolve(&Settings::default(), None);
     let (pipeline, geom) = from_resolved_settings(&settings, SceneLod::Low, CartoonMode::Ribbon);
     let mut output = PipelineOutput::default();
@@ -393,9 +398,6 @@ fn nucleic_geometry_enabled(mode: CartoonMode, settings: &ResolvedSettings) -> b
 
 #[test]
 fn backbone_settings_do_not_cross_representation_boundaries() {
-    use crate::render_input::SceneLod;
-    use patinae_settings::Settings;
-
     let signature = |s: &Settings, mode| {
         let resolved = ResolvedSettings::resolve(s, None);
         let (p, g) = from_resolved_settings(&resolved, SceneLod::Auto, mode);
@@ -540,250 +542,236 @@ impl CartoonRep {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+fn geometry_hash_for(settings: &Settings, mode: CartoonMode) -> u64 {
+    let resolved = ResolvedSettings::resolve(settings, None);
+    let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High, mode);
+    hash_cartoon_geometry(mode, &pipeline, &geom)
+}
+
+#[test]
+fn cartoon_mode_enables_requested_nucleotide_geometry() {
+    let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+
+    assert!(nucleic_geometry_enabled(CartoonMode::Cartoon, &resolved));
+}
+
+#[test]
+fn cartoon_mode_honors_disabled_nucleotide_geometry() {
+    let mut settings = Settings::default();
+    settings.cartoon.nucleic_ladder = false;
+    let resolved = ResolvedSettings::resolve(&settings, None);
+
+    assert!(!nucleic_geometry_enabled(CartoonMode::Cartoon, &resolved));
+}
+
+#[test]
+fn ribbon_mode_never_enables_nucleotide_geometry() {
+    let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+
+    assert!(!nucleic_geometry_enabled(CartoonMode::Ribbon, &resolved));
+}
+
+#[cfg(test)]
+fn synthetic_segment(segment_id: u32, len: usize) -> BackboneSegment {
+    let guide_points = (0..len)
+        .map(|i| {
+            let x = i as f32;
+            let y = (segment_id as f32 * 0.25) + (x * 0.15).sin();
+            GuidePoint {
+                position: Vec3::new(x, y, segment_id as f32),
+                orientation: Vec3::new(0.0, 1.0, 0.0),
+                ss_type: match i % 3 {
+                    0 => SecondaryStructure::Helix,
+                    1 => SecondaryStructure::Sheet,
+                    _ => SecondaryStructure::Loop,
+                },
+                atom_idx: segment_id * 1000 + i as u32,
+            }
+        })
+        .collect();
+    BackboneSegment { guide_points }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn assert_pipeline_outputs_match(left: &PipelineOutput, right: &PipelineOutput) {
+    assert_eq!(left.total_corners, right.total_corners);
+    assert_eq!(left.compact_vertex_count, right.compact_vertex_count);
+    assert_eq!(left.runs.len(), right.runs.len());
+    assert_eq!(left.extrude_points.len(), right.extrude_points.len());
+
+    for (a, b) in left.runs.iter().zip(&right.runs) {
+        assert_eq!(a.car_type, b.car_type);
+        assert_eq!(a.sample_start, b.sample_start);
+        assert_eq!(a.sample_end, b.sample_end);
+        assert_eq!(a.vertex_offset, b.vertex_offset);
+        assert_eq!(a.compact_offset, b.compact_offset);
+        assert_eq!(a.vertex_count, b.vertex_count);
+        assert_eq!(a.body_end, b.body_end);
+        assert_eq!(a.flags, b.flags);
+    }
+
+    for (a, b) in left.extrude_points.iter().zip(&right.extrude_points) {
+        assert_eq!(a.atom_idx, b.atom_idx);
+        assert_eq!(a.tube_ring, b.tube_ring);
+        assert_eq!(a.position, b.position);
+        assert_eq!(a.orientation, b.orientation);
+    }
+}
+
+#[test]
+fn geometry_hash_changes_when_smooth_loops_changes() {
+    let base = Settings::default();
+    let mut changed = Settings::default();
+    changed.cartoon.smooth_loops = true;
+
+    assert_ne!(
+        geometry_hash_for(&base, CartoonMode::Cartoon),
+        geometry_hash_for(&changed, CartoonMode::Cartoon)
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_cartoon_segment_prep_matches_serial_output() {
+    let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+    let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
+    let segments: Vec<_> = (0..80).map(|id| synthetic_segment(id, 8)).collect();
+
+    assert!(should_parallelize_cartoon_prep(
+        8 * segments.len(),
+        segments.len()
+    ));
+    let serial = process_cartoon_segments_serial(segments.clone(), &pipeline, &geom);
+    let parallel = process_cartoon_segments_parallel(segments, &pipeline, &geom);
+
+    assert_pipeline_outputs_match(&serial, &parallel);
+}
+
+#[test]
+fn geometry_hash_changes_when_cartoon_geometry_settings_change() {
+    let base_hash = geometry_hash_for(&Settings::default(), CartoonMode::Cartoon);
+
+    let mut changed = Settings::default();
+    changed.cartoon.smooth_cycles += 1;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
+
+    let mut changed = Settings::default();
+    changed.cartoon.sampling = 3;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
+
+    let mut changed = Settings::default();
+    changed.cartoon.power = 3.0;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
+}
+
+#[test]
+fn geometry_hash_ignores_cartoon_color() {
+    let base = Settings::default();
+    let mut changed = Settings::default();
+    changed.cartoon.color = ColorValue::palette(7);
+
+    assert_eq!(
+        geometry_hash_for(&base, CartoonMode::Cartoon),
+        geometry_hash_for(&changed, CartoonMode::Cartoon)
+    );
+}
+
+#[test]
+fn ribbon_geometry_hash_changes_when_ribbon_pipeline_settings_change() {
+    let base_hash = geometry_hash_for(&Settings::default(), CartoonMode::Ribbon);
+
+    let mut changed = Settings::default();
+    changed.ribbon.sampling = 1;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
+
+    let mut changed = Settings::default();
+    changed.ribbon.power = 3.0;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
+
+    let mut changed = Settings::default();
+    changed.ribbon.power_b = 0.9;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
+
+    let mut changed = Settings::default();
+    changed.ribbon.throw = 2.0;
+    assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
+}
+
+#[test]
+fn ribbon_geometry_hash_ignores_ribbon_color() {
+    let base = Settings::default();
+    let mut changed = Settings::default();
+    changed.ribbon.color = ColorValue::palette(7);
+
+    assert_eq!(
+        geometry_hash_for(&base, CartoonMode::Ribbon),
+        geometry_hash_for(&changed, CartoonMode::Ribbon)
+    );
+}
+
+#[test]
+fn cartoon_storage_buffer_limit_uses_lower_device_limit() {
     use crate::memory::{gib_to_bytes, mib_to_bytes};
-    use crate::render_input::SceneLod;
-    use crate::representations::cartoon::tessellation::GuidePoint;
-    use lin_alg::f32::Vec3;
-    use patinae_mol::ColorValue;
-    use patinae_mol::SecondaryStructure;
-    use patinae_settings::Settings;
 
-    fn geometry_hash_for(settings: &Settings, mode: CartoonMode) -> u64 {
-        let resolved = ResolvedSettings::resolve(settings, None);
-        let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High, mode);
-        hash_cartoon_geometry(mode, &pipeline, &geom)
-    }
+    let limits = wgpu::Limits {
+        max_buffer_size: gib_to_bytes(2),
+        max_storage_buffer_binding_size: mib_to_bytes(512),
+        ..wgpu::Limits::default()
+    };
 
-    #[test]
-    fn cartoon_mode_enables_requested_nucleotide_geometry() {
-        let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+    assert_eq!(cartoon_storage_buffer_limit(limits), mib_to_bytes(512));
+}
 
-        assert!(nucleic_geometry_enabled(CartoonMode::Cartoon, &resolved));
-    }
+#[test]
+fn oversized_cartoon_storage_buffer_reports_first_excess() {
+    let buffers = [("extrude_points", 64), ("runs", 129), ("vertices", 256)];
 
-    #[test]
-    fn cartoon_mode_honors_disabled_nucleotide_geometry() {
-        let mut settings = Settings::default();
-        settings.cartoon.nucleic_ladder = false;
-        let resolved = ResolvedSettings::resolve(&settings, None);
+    assert_eq!(
+        oversized_cartoon_storage_buffer(128, &buffers),
+        Some(("runs", 129))
+    );
+    assert_eq!(oversized_cartoon_storage_buffer(256, &buffers), None);
+}
 
-        assert!(!nucleic_geometry_enabled(CartoonMode::Cartoon, &resolved));
-    }
+#[test]
+fn cartoon_estimate_buffer_bytes_is_monotonic() {
+    let base = cartoon_estimate_buffer_bytes(100, 10, 7, 32);
+    assert!(cartoon_estimate_buffer_bytes(101, 10, 7, 32).capacity >= base.capacity);
+    assert!(cartoon_estimate_buffer_bytes(100, 11, 7, 32).capacity >= base.capacity);
+    assert!(cartoon_estimate_buffer_bytes(100, 10, 8, 32).capacity >= base.capacity);
+    assert!(cartoon_estimate_buffer_bytes(100, 10, 7, 33).capacity >= base.capacity);
+}
 
-    #[test]
-    fn ribbon_mode_never_enables_nucleotide_geometry() {
-        let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+#[test]
+fn cartoon_estimate_buffer_bytes_bounds_pipeline_output() {
+    let resolved = ResolvedSettings::resolve(&Settings::default(), None);
+    let (pipeline, geom) = from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
+    let segments: Vec<_> = (0..4).map(|id| synthetic_segment(id, 12)).collect();
+    let backbone_len = segments.iter().map(BackboneSegment::len).sum::<usize>();
+    let output = process_cartoon_segments(segments, backbone_len, &pipeline, &geom);
+    let estimate = cartoon_estimate_buffer_bytes(backbone_len, 0, pipeline.sampling, geom.quality);
 
-        assert!(!nucleic_geometry_enabled(CartoonMode::Ribbon, &resolved));
-    }
+    assert!(estimate.extrude_points >= output.extrude_points.len() as u64 * ExtrudePointGpu::SIZE);
+    assert!(
+        estimate.runs >= output.runs.len() as u64 * std::mem::size_of::<RunDescriptor>() as u64
+    );
+    let mesh = cartoon_geometry_bytes(output.total_corners, u64::from(output.compact_vertex_count));
+    assert!(estimate.largest_geometry_buffer >= mesh.vertex_bytes.max(mesh.index_bytes));
+    assert!(
+        estimate.capacity
+            >= mesh.vertex_bytes + mesh.index_bytes + estimate.extrude_points + estimate.runs
+    );
+}
 
-    fn synthetic_segment(segment_id: u32, len: usize) -> BackboneSegment {
-        let guide_points = (0..len)
-            .map(|i| {
-                let x = i as f32;
-                let y = (segment_id as f32 * 0.25) + (x * 0.15).sin();
-                GuidePoint {
-                    position: Vec3::new(x, y, segment_id as f32),
-                    orientation: Vec3::new(0.0, 1.0, 0.0),
-                    ss_type: match i % 3 {
-                        0 => SecondaryStructure::Helix,
-                        1 => SecondaryStructure::Sheet,
-                        _ => SecondaryStructure::Loop,
-                    },
-                    atom_idx: segment_id * 1000 + i as u32,
-                }
-            })
-            .collect();
-        BackboneSegment { guide_points }
-    }
+#[test]
+fn cartoon_estimate_includes_integrated_nucleotide_geometry() {
+    let without_nucleotides = cartoon_estimate_buffer_bytes(100, 0, 7, 32);
+    let with_nucleotides = cartoon_estimate_buffer_bytes(100, 3, 7, 32);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn assert_pipeline_outputs_match(left: &PipelineOutput, right: &PipelineOutput) {
-        assert_eq!(left.total_corners, right.total_corners);
-        assert_eq!(left.compact_vertex_count, right.compact_vertex_count);
-        assert_eq!(left.runs.len(), right.runs.len());
-        assert_eq!(left.extrude_points.len(), right.extrude_points.len());
-
-        for (a, b) in left.runs.iter().zip(&right.runs) {
-            assert_eq!(a.car_type, b.car_type);
-            assert_eq!(a.sample_start, b.sample_start);
-            assert_eq!(a.sample_end, b.sample_end);
-            assert_eq!(a.vertex_offset, b.vertex_offset);
-            assert_eq!(a.compact_offset, b.compact_offset);
-            assert_eq!(a.vertex_count, b.vertex_count);
-            assert_eq!(a.body_end, b.body_end);
-            assert_eq!(a.flags, b.flags);
-        }
-
-        for (a, b) in left.extrude_points.iter().zip(&right.extrude_points) {
-            assert_eq!(a.atom_idx, b.atom_idx);
-            assert_eq!(a.tube_ring, b.tube_ring);
-            assert_eq!(a.position, b.position);
-            assert_eq!(a.orientation, b.orientation);
-        }
-    }
-
-    #[test]
-    fn geometry_hash_changes_when_smooth_loops_changes() {
-        let base = Settings::default();
-        let mut changed = Settings::default();
-        changed.cartoon.smooth_loops = true;
-
-        assert_ne!(
-            geometry_hash_for(&base, CartoonMode::Cartoon),
-            geometry_hash_for(&changed, CartoonMode::Cartoon)
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn parallel_cartoon_segment_prep_matches_serial_output() {
-        let resolved = ResolvedSettings::resolve(&Settings::default(), None);
-        let (pipeline, geom) =
-            from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
-        let segments: Vec<_> = (0..80).map(|id| synthetic_segment(id, 8)).collect();
-
-        assert!(should_parallelize_cartoon_prep(
-            8 * segments.len(),
-            segments.len()
-        ));
-        let serial = process_cartoon_segments_serial(segments.clone(), &pipeline, &geom);
-        let parallel = process_cartoon_segments_parallel(segments, &pipeline, &geom);
-
-        assert_pipeline_outputs_match(&serial, &parallel);
-    }
-
-    #[test]
-    fn geometry_hash_changes_when_cartoon_geometry_settings_change() {
-        let base_hash = geometry_hash_for(&Settings::default(), CartoonMode::Cartoon);
-
-        let mut changed = Settings::default();
-        changed.cartoon.smooth_cycles += 1;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
-
-        let mut changed = Settings::default();
-        changed.cartoon.sampling = 3;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
-
-        let mut changed = Settings::default();
-        changed.cartoon.power = 3.0;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Cartoon));
-    }
-
-    #[test]
-    fn geometry_hash_ignores_cartoon_color() {
-        let base = Settings::default();
-        let mut changed = Settings::default();
-        changed.cartoon.color = ColorValue::palette(7);
-
-        assert_eq!(
-            geometry_hash_for(&base, CartoonMode::Cartoon),
-            geometry_hash_for(&changed, CartoonMode::Cartoon)
-        );
-    }
-
-    #[test]
-    fn ribbon_geometry_hash_changes_when_ribbon_pipeline_settings_change() {
-        let base_hash = geometry_hash_for(&Settings::default(), CartoonMode::Ribbon);
-
-        let mut changed = Settings::default();
-        changed.ribbon.sampling = 1;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
-
-        let mut changed = Settings::default();
-        changed.ribbon.power = 3.0;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
-
-        let mut changed = Settings::default();
-        changed.ribbon.power_b = 0.9;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
-
-        let mut changed = Settings::default();
-        changed.ribbon.throw = 2.0;
-        assert_ne!(base_hash, geometry_hash_for(&changed, CartoonMode::Ribbon));
-    }
-
-    #[test]
-    fn ribbon_geometry_hash_ignores_ribbon_color() {
-        let base = Settings::default();
-        let mut changed = Settings::default();
-        changed.ribbon.color = ColorValue::palette(7);
-
-        assert_eq!(
-            geometry_hash_for(&base, CartoonMode::Ribbon),
-            geometry_hash_for(&changed, CartoonMode::Ribbon)
-        );
-    }
-
-    #[test]
-    fn cartoon_storage_buffer_limit_uses_lower_device_limit() {
-        let limits = wgpu::Limits {
-            max_buffer_size: gib_to_bytes(2),
-            max_storage_buffer_binding_size: mib_to_bytes(512),
-            ..wgpu::Limits::default()
-        };
-
-        assert_eq!(cartoon_storage_buffer_limit(limits), mib_to_bytes(512));
-    }
-
-    #[test]
-    fn oversized_cartoon_storage_buffer_reports_first_excess() {
-        let buffers = [("extrude_points", 64), ("runs", 129), ("vertices", 256)];
-
-        assert_eq!(
-            oversized_cartoon_storage_buffer(128, &buffers),
-            Some(("runs", 129))
-        );
-        assert_eq!(oversized_cartoon_storage_buffer(256, &buffers), None);
-    }
-
-    #[test]
-    fn cartoon_estimate_buffer_bytes_is_monotonic() {
-        let base = cartoon_estimate_buffer_bytes(100, 10, 7, 32);
-        assert!(cartoon_estimate_buffer_bytes(101, 10, 7, 32).capacity >= base.capacity);
-        assert!(cartoon_estimate_buffer_bytes(100, 11, 7, 32).capacity >= base.capacity);
-        assert!(cartoon_estimate_buffer_bytes(100, 10, 8, 32).capacity >= base.capacity);
-        assert!(cartoon_estimate_buffer_bytes(100, 10, 7, 33).capacity >= base.capacity);
-    }
-
-    #[test]
-    fn cartoon_estimate_buffer_bytes_bounds_pipeline_output() {
-        let resolved = ResolvedSettings::resolve(&Settings::default(), None);
-        let (pipeline, geom) =
-            from_resolved_settings(&resolved, SceneLod::High, CartoonMode::Cartoon);
-        let segments: Vec<_> = (0..4).map(|id| synthetic_segment(id, 12)).collect();
-        let backbone_len = segments.iter().map(BackboneSegment::len).sum::<usize>();
-        let output = process_cartoon_segments(segments, backbone_len, &pipeline, &geom);
-        let estimate =
-            cartoon_estimate_buffer_bytes(backbone_len, 0, pipeline.sampling, geom.quality);
-
-        assert!(
-            estimate.extrude_points >= output.extrude_points.len() as u64 * ExtrudePointGpu::SIZE
-        );
-        assert!(
-            estimate.runs >= output.runs.len() as u64 * std::mem::size_of::<RunDescriptor>() as u64
-        );
-        let mesh =
-            cartoon_geometry_bytes(output.total_corners, u64::from(output.compact_vertex_count));
-        assert!(estimate.largest_geometry_buffer >= mesh.vertex_bytes.max(mesh.index_bytes));
-        assert!(
-            estimate.capacity
-                >= mesh.vertex_bytes + mesh.index_bytes + estimate.extrude_points + estimate.runs
-        );
-    }
-
-    #[test]
-    fn cartoon_estimate_includes_integrated_nucleotide_geometry() {
-        let without_nucleotides = cartoon_estimate_buffer_bytes(100, 0, 7, 32);
-        let with_nucleotides = cartoon_estimate_buffer_bytes(100, 3, 7, 32);
-
-        assert!(
-            with_nucleotides.capacity - without_nucleotides.capacity
-                >= 3 * MAX_VERTICES_PER_NUCLEOTIDE * StdVertex::SIZE
-        );
-    }
+    assert!(
+        with_nucleotides.capacity - without_nucleotides.capacity
+            >= 3 * MAX_VERTICES_PER_NUCLEOTIDE * StdVertex::SIZE
+    );
 }
 
 fn hash_backbone(bb: &[BackboneAtom]) -> u64 {

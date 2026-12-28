@@ -9,6 +9,8 @@
 //! this module keeps the planning logic deterministic and applies the resulting
 //! changes only at the initialization boundary.
 
+#[cfg(test)]
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -65,226 +67,224 @@ impl ConfigStatus {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
+#[derive(Default)]
+struct FakePythonEnvironment {
+    current_exe: Option<PathBuf>,
+    vars: BTreeMap<String, OsString>,
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+    read_dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
+    probes: BTreeMap<PathBuf, PythonProbe>,
+}
 
-    #[derive(Default)]
-    struct FakePythonEnvironment {
-        current_exe: Option<PathBuf>,
-        vars: BTreeMap<String, OsString>,
-        files: BTreeSet<PathBuf>,
-        dirs: BTreeSet<PathBuf>,
-        read_dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
-        probes: BTreeMap<PathBuf, PythonProbe>,
+#[cfg(test)]
+impl PythonEnvironment for FakePythonEnvironment {
+    fn current_exe(&self) -> Option<PathBuf> {
+        self.current_exe.clone()
     }
 
-    impl PythonEnvironment for FakePythonEnvironment {
-        fn current_exe(&self) -> Option<PathBuf> {
-            self.current_exe.clone()
-        }
-
-        fn var_os(&self, key: &str) -> Option<OsString> {
-            self.vars.get(key).cloned()
-        }
-
-        fn is_file(&self, path: &Path) -> bool {
-            self.files.contains(path)
-        }
-
-        fn is_dir(&self, path: &Path) -> bool {
-            self.dirs.contains(path)
-        }
-
-        fn read_dir_paths(&self, path: &Path) -> Vec<PathBuf> {
-            self.read_dirs.get(path).cloned().unwrap_or_default()
-        }
-
-        fn probe_python(&self, cmd: &Path) -> Option<PythonProbe> {
-            self.probes.get(cmd).cloned()
-        }
+    fn var_os(&self, key: &str) -> Option<OsString> {
+        self.vars.get(key).cloned()
     }
 
-    fn probe(
-        version: &str,
-        base_prefix: &str,
-        base_exec_prefix: &str,
-        prefix: &str,
-        site_packages: Option<&str>,
-    ) -> PythonProbe {
-        PythonProbe {
-            version: version.to_string(),
-            base_prefix: PathBuf::from(base_prefix),
-            base_exec_prefix: PathBuf::from(base_exec_prefix),
-            prefix: PathBuf::from(prefix),
-            site_packages: site_packages.map(PathBuf::from),
-        }
+    fn is_file(&self, path: &Path) -> bool {
+        self.files.contains(path)
     }
 
-    fn venv_python(venv: &str) -> PathBuf {
-        let venv = PathBuf::from(venv);
-        if cfg!(target_os = "windows") {
-            venv.join("Scripts").join("python.exe")
-        } else {
-            venv.join("bin/python3")
-        }
+    fn is_dir(&self, path: &Path) -> bool {
+        self.dirs.contains(path)
     }
 
-    fn expected_windows_path_prepend(path: &str) -> Option<PathBuf> {
-        if cfg!(target_os = "windows") {
-            Some(PathBuf::from(path))
-        } else {
-            None
-        }
+    fn read_dir_paths(&self, path: &Path) -> Vec<PathBuf> {
+        self.read_dirs.get(path).cloned().unwrap_or_default()
     }
 
-    #[test]
-    fn existing_pythonhome_returns_ready_without_updates() {
-        let mut env = FakePythonEnvironment::default();
-        env.vars
-            .insert("PYTHONHOME".to_string(), OsString::from("/custom/python"));
-
-        let plan = plan_python_environment("3.11", &env);
-
-        assert_eq!(plan, PythonEnvPlan::ready_without_updates());
+    fn probe_python(&self, cmd: &Path) -> Option<PythonProbe> {
+        self.probes.get(cmd).cloned()
     }
+}
 
-    #[test]
-    fn missing_python_returns_no_python() {
-        let env = FakePythonEnvironment::default();
-
-        let plan = plan_python_environment("3.11", &env);
-
-        assert_eq!(plan.status, ConfigStatus::NoPython);
-        assert!(!plan.has_process_updates());
+#[cfg(test)]
+fn probe(
+    version: &str,
+    base_prefix: &str,
+    base_exec_prefix: &str,
+    prefix: &str,
+    site_packages: Option<&str>,
+) -> PythonProbe {
+    PythonProbe {
+        version: version.to_string(),
+        base_prefix: PathBuf::from(base_prefix),
+        base_exec_prefix: PathBuf::from(base_exec_prefix),
+        prefix: PathBuf::from(prefix),
+        site_packages: site_packages.map(PathBuf::from),
     }
+}
 
-    #[test]
-    fn wrong_python_version_is_skipped() {
-        let mut env = FakePythonEnvironment::default();
-        env.probes.insert(
-            PathBuf::from("python3"),
-            probe("3.10", "/python310", "/python310", "/python310", None),
-        );
-
-        let plan = plan_python_environment("3.11", &env);
-
-        assert_eq!(plan.status, ConfigStatus::NoPython);
+#[cfg(test)]
+fn venv_python(venv: &str) -> PathBuf {
+    let venv = PathBuf::from(venv);
+    if cfg!(target_os = "windows") {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin/python3")
     }
+}
 
-    #[test]
-    fn venv_site_packages_are_added_to_pythonpath() {
-        let mut env = FakePythonEnvironment::default();
-        env.vars
-            .insert("VIRTUAL_ENV".to_string(), OsString::from("/venv"));
-        env.probes.insert(
-            venv_python("/venv"),
-            probe(
-                "3.11",
-                "/python311",
-                "/python311",
-                "/venv",
-                Some("/venv/lib/python3.11/site-packages"),
-            ),
-        );
-
-        let plan = plan_python_environment("3.11", &env);
-
-        assert_eq!(plan.status, ConfigStatus::Ready);
-        assert_eq!(plan.python_home.as_deref(), Some("/python311"));
-        assert_eq!(
-            plan.pythonpath_prepend,
-            vec![PathBuf::from("/venv/lib/python3.11/site-packages")]
-        );
-        assert_eq!(
-            plan.windows_path_prepend,
-            expected_windows_path_prepend("/python311")
-        );
+#[cfg(test)]
+fn expected_windows_path_prepend(path: &str) -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        Some(PathBuf::from(path))
+    } else {
+        None
     }
+}
 
-    #[test]
-    fn pythonhome_uses_base_and_exec_prefix() {
-        let mut env = FakePythonEnvironment::default();
-        env.probes.insert(
-            PathBuf::from("python3"),
-            probe("3.11", "/python311", "/python311-exec", "/python311", None),
-        );
+#[test]
+fn existing_pythonhome_returns_ready_without_updates() {
+    let mut env = FakePythonEnvironment::default();
+    env.vars
+        .insert("PYTHONHOME".to_string(), OsString::from("/custom/python"));
 
-        let plan = plan_python_environment("3.11", &env);
-        let sep = if cfg!(target_os = "windows") {
-            ';'
-        } else {
-            ':'
-        };
+    let plan = plan_python_environment("3.11", &env);
 
-        assert_eq!(
-            plan.python_home,
-            Some(format!("/python311{sep}/python311-exec"))
-        );
-    }
+    assert_eq!(plan, PythonEnvPlan::ready_without_updates());
+}
 
-    #[test]
-    fn bundled_app_paths_have_highest_priority() {
-        let mut env = FakePythonEnvironment {
-            current_exe: Some(PathBuf::from(
-                "/Applications/Patinae.app/Contents/MacOS/patinae",
-            )),
-            ..FakePythonEnvironment::default()
-        };
-        let bundled_python =
-            PathBuf::from("/Applications/Patinae.app/Contents/Resources/python/bin/python3");
-        let bundled_lib =
-            PathBuf::from("/Applications/Patinae.app/Contents/Resources/python-venv/lib");
-        let bundled_python_lib = bundled_lib.join("python3.11");
-        let bundled_site_packages = bundled_python_lib.join("site-packages");
-        env.files.insert(bundled_python.clone());
-        env.dirs.insert(bundled_lib.clone());
-        env.dirs.insert(bundled_site_packages.clone());
-        env.read_dirs.insert(bundled_lib, vec![bundled_python_lib]);
-        env.probes.insert(
-            bundled_python,
-            probe(
-                "3.11",
-                "/bundle/python",
-                "/bundle/python",
-                "/bundle/python",
-                None,
-            ),
-        );
-        env.probes.insert(
-            PathBuf::from("python3"),
-            probe(
-                "3.11",
-                "/system/python",
-                "/system/python",
-                "/system/python",
-                None,
-            ),
-        );
+#[test]
+fn missing_python_returns_no_python() {
+    let env = FakePythonEnvironment::default();
 
-        let plan = plan_python_environment("3.11", &env);
+    let plan = plan_python_environment("3.11", &env);
 
-        assert_eq!(plan.python_home.as_deref(), Some("/bundle/python"));
-        assert_eq!(plan.pythonpath_prepend, vec![bundled_site_packages]);
-    }
+    assert_eq!(plan.status, ConfigStatus::NoPython);
+    assert!(!plan.has_process_updates());
+}
 
-    #[test]
-    fn probe_stdout_is_parsed() {
-        let stdout = b"3.11\n/base\n/exec\n/venv\n/venv/site-packages\n";
+#[test]
+fn wrong_python_version_is_skipped() {
+    let mut env = FakePythonEnvironment::default();
+    env.probes.insert(
+        PathBuf::from("python3"),
+        probe("3.10", "/python310", "/python310", "/python310", None),
+    );
 
-        let parsed = parse_python_probe_stdout(stdout).expect("probe output should parse");
+    let plan = plan_python_environment("3.11", &env);
 
-        assert_eq!(
-            parsed,
-            probe(
-                "3.11",
-                "/base",
-                "/exec",
-                "/venv",
-                Some("/venv/site-packages")
-            )
-        );
-    }
+    assert_eq!(plan.status, ConfigStatus::NoPython);
+}
+
+#[test]
+fn venv_site_packages_are_added_to_pythonpath() {
+    let mut env = FakePythonEnvironment::default();
+    env.vars
+        .insert("VIRTUAL_ENV".to_string(), OsString::from("/venv"));
+    env.probes.insert(
+        venv_python("/venv"),
+        probe(
+            "3.11",
+            "/python311",
+            "/python311",
+            "/venv",
+            Some("/venv/lib/python3.11/site-packages"),
+        ),
+    );
+
+    let plan = plan_python_environment("3.11", &env);
+
+    assert_eq!(plan.status, ConfigStatus::Ready);
+    assert_eq!(plan.python_home.as_deref(), Some("/python311"));
+    assert_eq!(
+        plan.pythonpath_prepend,
+        vec![PathBuf::from("/venv/lib/python3.11/site-packages")]
+    );
+    assert_eq!(
+        plan.windows_path_prepend,
+        expected_windows_path_prepend("/python311")
+    );
+}
+
+#[test]
+fn pythonhome_uses_base_and_exec_prefix() {
+    let mut env = FakePythonEnvironment::default();
+    env.probes.insert(
+        PathBuf::from("python3"),
+        probe("3.11", "/python311", "/python311-exec", "/python311", None),
+    );
+
+    let plan = plan_python_environment("3.11", &env);
+    let sep = if cfg!(target_os = "windows") {
+        ';'
+    } else {
+        ':'
+    };
+
+    assert_eq!(
+        plan.python_home,
+        Some(format!("/python311{sep}/python311-exec"))
+    );
+}
+
+#[test]
+fn bundled_app_paths_have_highest_priority() {
+    let mut env = FakePythonEnvironment {
+        current_exe: Some(PathBuf::from(
+            "/Applications/Patinae.app/Contents/MacOS/patinae",
+        )),
+        ..FakePythonEnvironment::default()
+    };
+    let bundled_python =
+        PathBuf::from("/Applications/Patinae.app/Contents/Resources/python/bin/python3");
+    let bundled_lib = PathBuf::from("/Applications/Patinae.app/Contents/Resources/python-venv/lib");
+    let bundled_python_lib = bundled_lib.join("python3.11");
+    let bundled_site_packages = bundled_python_lib.join("site-packages");
+    env.files.insert(bundled_python.clone());
+    env.dirs.insert(bundled_lib.clone());
+    env.dirs.insert(bundled_site_packages.clone());
+    env.read_dirs.insert(bundled_lib, vec![bundled_python_lib]);
+    env.probes.insert(
+        bundled_python,
+        probe(
+            "3.11",
+            "/bundle/python",
+            "/bundle/python",
+            "/bundle/python",
+            None,
+        ),
+    );
+    env.probes.insert(
+        PathBuf::from("python3"),
+        probe(
+            "3.11",
+            "/system/python",
+            "/system/python",
+            "/system/python",
+            None,
+        ),
+    );
+
+    let plan = plan_python_environment("3.11", &env);
+
+    assert_eq!(plan.python_home.as_deref(), Some("/bundle/python"));
+    assert_eq!(plan.pythonpath_prepend, vec![bundled_site_packages]);
+}
+
+#[test]
+fn probe_stdout_is_parsed() {
+    let stdout = b"3.11\n/base\n/exec\n/venv\n/venv/site-packages\n";
+
+    let parsed = parse_python_probe_stdout(stdout).expect("probe output should parse");
+
+    assert_eq!(
+        parsed,
+        probe(
+            "3.11",
+            "/base",
+            "/exec",
+            "/venv",
+            Some("/venv/site-packages")
+        )
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
